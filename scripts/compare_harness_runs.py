@@ -1,4 +1,4 @@
-"""Summarize matched runs for the RepoMap, guardrail, and compaction ablations."""
+"""Summarize matched runs for the RepoMap, guardrail, compaction, and Explorer ablations."""
 
 from __future__ import annotations
 
@@ -36,6 +36,19 @@ def analyze(
         events = read_jsonl(directory / result["trajectory"])
         paths = set(re.findall(r"^\+\+\+ b/(.+)$", row["patch"], re.MULTILINE))
         paths.update(re.findall(r"^--- a/(.+)$", row["patch"], re.MULTILINE))
+        exploration_reports = [
+            event["payload"] for event in events
+            if event["event_type"] == "explorer_finished" and event["payload"]["status"] == "ok"
+        ]
+        reported_paths = set()
+        for payload in exploration_reports:
+            report_data = json.loads(payload["report"])
+            locations = [
+                *report_data["related_symbols"],
+                *(entry for candidate in report_data["root_cause_candidates"] for entry in candidate["evidence"]),
+            ]
+            reported_paths.update(location["path"].removeprefix("./") for location in locations)
+        explorer_turns = [event for event in events if event["event_type"] == "explorer_llm_response"]
         location_step = min(
             (event["step"] for event in events if event["event_type"] == "action"
              and event["payload"]["tool"] in {"view_file", "edit_file"}
@@ -74,6 +87,15 @@ def analyze(
             "score_status": score["status"],
             "agent_status": result["status"],
             "first_gold_file_tool_step": location_step,
+            "parent_steps": result.get("steps", 0),
+            "explorer_steps": len(explorer_turns),
+            "explorer_calls": sum(event["event_type"] == "explorer_started" for event in events),
+            "explorer_reports": len(exploration_reports),
+            "explorer_gold_files_reported": len(paths & reported_paths),
+            "gold_files": len(paths),
+            "explorer_cost_usd": sum(
+                event["usage"]["cost_usd"] for event in explorer_turns if event.get("usage")
+            ),
             "empty_patch": result.get("patch_chars") == 0,
             "loop_detected": result["status"] == "loop_detected",
             "has_passing_test_after_last_observed_edit": last_passing_test > last_edit,
@@ -120,6 +142,12 @@ def analyze(
         "compacted_instances": sum(r["compactions"] > 0 for r in instances),
         "repo_map_calls": sum(r["repo_map_calls"] for r in instances),
         "repo_map_instances": sum(r["repo_map_calls"] > 0 for r in instances),
+        "mean_parent_steps": mean(r["parent_steps"] for r in instances),
+        "mean_total_steps": mean(r["parent_steps"] + r["explorer_steps"] for r in instances),
+        "explorer_steps": sum(r["explorer_steps"] for r in instances),
+        "explorer_calls": sum(r["explorer_calls"] for r in instances),
+        "explorer_reports": sum(r["explorer_reports"] for r in instances),
+        "explorer_cost_usd": sum(r["explorer_cost_usd"] for r in instances),
         "instances": instances,
         **infrastructure_failures(list(scored.values()), noise_ids),
     }

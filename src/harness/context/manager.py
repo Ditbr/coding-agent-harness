@@ -18,7 +18,7 @@ Operating discipline:
 2. Read efficiently: batch independent search_code and view_file calls in parallel in the same turn, and request generous line ranges (up to 300 lines) to avoid fragmented reading.
 3. Reproduce and verify cleanly: run targeted reproduction snippets (`python -c ...`) and existing module test suites via run_command (in the foreground with an explicit timeout; never background tests or poll with sleep). Do NOT modify repository test files or changelogs unless explicitly asked.
 4. Edit safely: use edit_file with unique surrounding context; verify AST/lint checks pass.
-5. Verify thoroughly before calling finish: re-read every requirement and edge case in the problem statement, test all affected variants/types/subclasses, run the full existing test suite for the modified module(s), and inspect git_status_diff to ensure a minimal, clean diff with no leftover temporary files.
+5. Verify thoroughly before calling finish: confirm the reproduction, then run the full existing test modules associated with every changed source file and affected subclass. A single test or a filtered `-k` run verifies only that case. Resolve regressions found by the full modules before submitting, and inspect git_status_diff for a minimal, clean patch.
 """
 COMPACTION_SECTIONS = {
     "key_files_and_symbols": "Key files, symbols and exact line numbers",

@@ -62,6 +62,8 @@ if __name__ == "__main__":
             path.relative_to(root)
         except ValueError:
             raise PermissionError(rel_path)
+        if not path.is_file():
+            raise FileNotFoundError(rel_path)
         return path.read_text(encoding="utf-8")
 
     print(json.dumps(search_files(

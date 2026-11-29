@@ -191,10 +191,32 @@ class DockerSandboxRuntime(SandboxRuntime):
         return res.stdout
 
     def read_file(self, rel_path: str) -> str:
-        res = self._execute(f"cat -- {shlex.quote(rel_path)}", 30, full_output=True)
+        res = self._workspace_file(rel_path, read=True)
         if res.exit_code != 0:
             raise FileNotFoundError(f"Failed to read {rel_path}: {res.stderr}")
         return res.stdout
+
+    def _workspace_file(self, rel_path: str, *, read: bool) -> CommandResult:
+        script = """
+import sys
+from pathlib import Path
+
+root = Path.cwd()
+relative = Path(sys.argv[1])
+if relative.is_absolute():
+    raise SystemExit("Expected a repository-relative path")
+path = (root / relative).resolve()
+try:
+    path.relative_to(root)
+except ValueError:
+    raise SystemExit("Path escapes the repository")
+if not path.is_file():
+    raise SystemExit("Expected a regular file")
+if sys.argv[2] == "read":
+    sys.stdout.buffer.write(path.read_bytes())
+"""
+        args = ["python3", "-c", script, rel_path, "read" if read else "exists"]
+        return self._execute(shlex.join(args), 30 if read else 10, full_output=read)
 
     def write_file(self, rel_path: str, content: str) -> None:
         script = (
@@ -204,7 +226,7 @@ class DockerSandboxRuntime(SandboxRuntime):
         self._checked_command(f"python3 -c {shlex.quote(script)} {shlex.quote(rel_path)}", stdin=content)
 
     def file_exists(self, rel_path: str) -> bool:
-        return self.run_command(f"test -f {shlex.quote(rel_path)}", timeout=10).exit_code == 0
+        return self._workspace_file(rel_path, read=False).exit_code == 0
 
     def list_files(self, rel_dir: str = ".") -> list[str]:
         paths = self._checked_command(
@@ -254,6 +276,9 @@ for raw_path in paths:
             retry_timeout=True,
         )
 
+    def apply_patch(self, patch: str) -> None:
+        self._checked_command("git apply --whitespace=nowarn -", stdin=patch)
+
     def checkpoint(self, label: str) -> str:
         diff = self.git_diff() if self.base_commit else self._checked_command("git diff --binary")
         self._checkpoints[label] = diff
@@ -269,4 +294,4 @@ for raw_path in paths:
             self._checked_command("git checkout -- . && git clean -fd")
         patch = self._checkpoints[label]
         if patch.strip():
-            self._checked_command("git apply --whitespace=nowarn -", stdin=patch)
+            self.apply_patch(patch)

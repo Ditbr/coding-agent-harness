@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def run_instance(
     instance: AgentTask, llm: OpenAICompatibleClient, cfg: HarnessConfig, output: Path,
     with_repomap: bool = False, with_verification: bool = False, with_repomap_tool: bool = False,
+    with_explorer: bool = False, explorer_mode: str | None = None,
 ) -> tuple[Prediction, dict]:
     run_id = output.name
     trajectory = Path("trajectories") / f"{instance.instance_id}.jsonl"
@@ -55,7 +56,9 @@ def run_instance(
                 )
                 if with_repomap else ""
             )
-            controller = AgentController(llm, runtime, tools, stream, config=cfg)
+            controller = AgentController(
+                llm, runtime, tools, stream, config=cfg, enable_explorer=with_explorer, explorer_mode=explorer_mode,
+            )
             result = controller.run(
                 instance.problem_statement, instance.instance_id, run_id=run_id, repo_map=repo_map,
             )
@@ -101,6 +104,8 @@ def main() -> int:
     parser.add_argument("--pipefail", action="store_true")
     parser.add_argument("--with-repomap", action="store_true")
     parser.add_argument("--with-repomap-tool", action="store_true", help="Expose the on-demand get_repo_map tool")
+    parser.add_argument("--with-explorer", action="store_true", help="Expose the read-only explore_codebase tool")
+    parser.add_argument("--explorer-mode", choices=("preflight", "tool"), help="Run Explorer before the agent or on demand")
     parser.add_argument("--with-loop-recovery", action="store_true")
     parser.add_argument("--with-verification", action="store_true")
     parser.add_argument("--with-compaction", action="store_true")
@@ -153,6 +158,9 @@ def main() -> int:
         inputs.append("semantic-compaction")
     if args.with_repomap_tool:
         inputs.append("on-demand-repomap")
+    explorer_mode = args.explorer_mode or ("tool" if args.with_explorer else None)
+    if explorer_mode:
+        inputs.extend(["readonly-explorer-v3", explorer_mode])
     fingerprint = input_fingerprint(inputs)
     manifest = output / "inputs.json"
     if args.resume and manifest.is_file():
@@ -162,7 +170,7 @@ def main() -> int:
         # Restore legacy paired exports. A result without a prediction is rerun.
         results_path = output / "results.jsonl"
         predictions_path = output / "predictions.jsonl"
-        if (args.with_verification or args.with_compaction or args.with_repomap_tool) and (
+        if (args.with_verification or args.with_compaction or args.with_repomap_tool or explorer_mode) and (
             results_path.exists() or predictions_path.exists() or any(records.iterdir())
         ):
             parser.error("A guarded or compacted run requires a matching manifest to resume")
@@ -197,6 +205,7 @@ def main() -> int:
     def run_and_checkpoint(item: AgentTask) -> tuple[Prediction, dict]:
         prediction, outcome = run_instance(
             item, llm, cfg, output, args.with_repomap, args.with_verification, args.with_repomap_tool,
+            args.with_explorer, explorer_mode,
         )
         write_json(records / f"{item.instance_id}.json", {"prediction": prediction.to_dict(), "result": outcome})
         return prediction, outcome
