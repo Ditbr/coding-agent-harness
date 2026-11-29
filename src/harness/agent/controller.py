@@ -7,8 +7,8 @@ import uuid
 from dataclasses import dataclass, field
 
 from harness.config import HarnessConfig
-from harness.context.manager import ContextManager
-from harness.events.schema import Action, Event, EventType, Observation
+from harness.context.manager import DEFAULT_SYSTEM_PROMPT, ContextManager
+from harness.events.schema import Action, Event, EventType, Observation, TokenUsage
 from harness.events.stream import EventStream
 from harness.llm.client import LLMClient
 from harness.runtime.base import SandboxRuntime
@@ -47,7 +47,39 @@ class AgentController:
         self.tools = tools
         self.event_stream = event_stream if event_stream is not None else EventStream()
         self.config = config if config is not None else HarnessConfig()
-        self.context = context if context is not None else ContextManager(config=self.config.context)
+        system_prompt = DEFAULT_SYSTEM_PROMPT
+        if self.tools.has("get_repo_map"):
+            system_prompt += (
+                "\nUse get_repo_map on demand before editing a base class, shared helper, or multi-file issue "
+                "to enumerate sibling subclasses, callers, and cross-file references so no related path is missed.\n"
+            )
+        self.context = context if context is not None else ContextManager(system_prompt, config=self.config.context)
+
+    def _compact_context(self, rid: str, instance_id: str, step: int, tools: list[dict]) -> TokenUsage | None:
+        before = self.context.estimated_request_tokens(tools)
+        usage = None
+        try:
+            messages = self.context.compaction_messages(self.runtime.git_diff())
+            response = self.llm.chat(messages=messages)
+            usage = response.usage
+            if response.finish_reason == "length" or response.tool_calls:
+                raise ValueError("Expected a complete summary without tool calls")
+            snapshot = self.context.compact(response.content)
+        except (RuntimeError, OSError, ValueError) as exc:
+            self.context.defer_compaction()
+            self.event_stream.publish(Event(
+                rid, instance_id, step, EventType.ERROR,
+                {"message": f"Context compaction deferred: {exc}", "phase": "compaction"}, usage=usage,
+            ))
+        else:
+            self.event_stream.publish(Event(
+                rid, instance_id, step, EventType.COMPACTION, {
+                    "summary": snapshot,
+                    "estimated_tokens_before": before,
+                    "estimated_tokens_after": self.context.estimated_request_tokens(tools),
+                }, usage=usage,
+            ))
+        return usage
 
     def _budget_notice(self, remaining_steps: int, had_successful_edit: bool) -> str:
         verifying = self.tools.has("run_test")
@@ -101,21 +133,21 @@ class AgentController:
         steps_taken = 0
         had_successful_edit = False
         recovered_signatures: dict[str, int] = {}
+        consecutive_empty_stops = 0
         tool_schemas = self.tools.schemas()
 
         for step in range(1, self.config.max_steps + 1):
             steps_taken = step
             if self.context.should_compact(tool_schemas):
-                before = self.context.estimated_request_tokens(tool_schemas)
-                snapshot = self.context.summarize_progress(self.event_stream.events, self.runtime.git_diff())
-                self.context.compact(snapshot, initial_user)
-                self.event_stream.publish(Event(
-                    rid, instance_id, step, EventType.COMPACTION, {
-                        "summary": snapshot,
-                        "estimated_tokens_before": before,
-                        "estimated_tokens_after": self.context.estimated_request_tokens(tool_schemas),
-                    },
-                ))
+                if usage := self._compact_context(rid, instance_id, step, tool_schemas):
+                    total_cost += usage.cost_usd
+                    total_prompt += usage.prompt_tokens
+                    total_cached += usage.cached_tokens
+                    total_completion += usage.completion_tokens
+                if total_cost >= self.config.max_cost_usd:
+                    status = "budget_exceeded"
+                    summary = f"Stopped: cost ${total_cost:.4f} reached ceiling ${self.config.max_cost_usd:.4f}."
+                    break
             response = self.llm.chat(messages=self.context.build_messages(), tools=tool_schemas)
             total_cost += response.usage.cost_usd
             total_prompt += response.usage.prompt_tokens
@@ -143,6 +175,7 @@ class AgentController:
 
             if not response.tool_calls:
                 if response.finish_reason == "length":
+                    consecutive_empty_stops = 0
                     nudge = (
                         "Your previous response hit the output token limit before emitting a tool call. "
                         "Keep your reasoning concise and emit your next tool call immediately."
@@ -152,6 +185,19 @@ class AgentController:
                     self.event_stream.publish(Event(
                         rid, instance_id, step, EventType.ERROR,
                         {"message": "Truncated response (finish_reason=length) without tool calls; nudged to continue."},
+                    ))
+                    continue
+                if not response.content.strip() and consecutive_empty_stops < 3 and step < self.config.max_steps:
+                    consecutive_empty_stops += 1
+                    nudge = (
+                        "Your previous response had no text and no tool calls. Continue working on the task by "
+                        "calling a tool (or call finish explicitly once your fix is verified)."
+                        + self._budget_notice(self.config.max_steps - step, had_successful_edit)
+                    )
+                    self.context.add_user_message(nudge)
+                    self.event_stream.publish(Event(
+                        rid, instance_id, step, EventType.ERROR,
+                        {"message": "Empty response without tool calls; nudged to continue."},
                     ))
                     continue
                 summary = response.content.strip() or "Completed without further tool calls."
@@ -169,6 +215,7 @@ class AgentController:
                 status = "finished"
                 break
 
+            consecutive_empty_stops = 0
             finished_flag = False
             loop_flag = False
             remaining_steps = self.config.max_steps - step

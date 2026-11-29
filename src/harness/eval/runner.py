@@ -25,6 +25,19 @@ NETWORK_FAILURES = re.compile(
 )
 
 
+EVALUATION_INTERRUPTED = frozenset({"evaluation_error", "timeout", "missing_prediction"})
+
+
+def infrastructure_failures(rows: list[dict], noise_ids: set[str] | frozenset[str]) -> dict[str, list[dict]]:
+    failures: dict[str, list[dict]] = {"clean_infra_failures": [], "noise_infra_failures": []}
+    for row in rows:
+        if row["status"] in EVALUATION_INTERRUPTED:
+            iid = row["instance_id"]
+            key = "noise_infra_failures" if iid in noise_ids else "clean_infra_failures"
+            failures[key].append({"instance_id": iid, "status": row["status"]})
+    return failures
+
+
 def network_failure_evidence(path: Path) -> list[str]:
     if not path.is_file():
         return []

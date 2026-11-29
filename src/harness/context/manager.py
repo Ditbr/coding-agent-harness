@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import json
-import re
-from collections.abc import Sequence
 from typing import Any
 
 from harness.config import ContextConfig
-from harness.events.schema import Event, EventType, Observation
+from harness.events.schema import Observation
 from harness.llm.client import LLMResponse
+from harness.runtime.base import truncate_head_tail
 
 DEFAULT_SYSTEM_PROMPT = """You are a senior repository-level software engineering agent.
 Your job is to diagnose the true root cause of software issues or CI failures and apply a clean, minimal, complete fix.
@@ -21,10 +20,13 @@ Operating discipline:
 4. Edit safely: use edit_file with unique surrounding context; verify AST/lint checks pass.
 5. Verify thoroughly before calling finish: re-read every requirement and edge case in the problem statement, test all affected variants/types/subclasses, run the full existing test suite for the modified module(s), and inspect git_status_diff to ensure a minimal, clean diff with no leftover temporary files.
 """
-ROOT_CAUSE = re.compile(
-    r"(?:^|\n)\s*(?:\*\*|#+\s*)?(?:Confirmed root cause|Root cause)\s*(?:\*\*)?:\s*(?:\*\*)?([^\n]+)",
-    re.IGNORECASE,
-)
+COMPACTION_SECTIONS = {
+    "key_files_and_symbols": "Key files, symbols and exact line numbers",
+    "working_tree_diff": "Working tree diff summary",
+    "failed_attempts": "Failed attempts",
+    "verification_boundaries": "Remaining verification boundaries",
+}
+RETAINED_TURNS = 6
 
 
 class ContextManager:
@@ -42,7 +44,9 @@ class ContextManager:
         config: ContextConfig | None = None,
     ) -> None:
         self.system_prompt = system_prompt
-        self._compacted_size = 0
+        self._last_compaction_size = 0
+        self._assistant_turns_total = 0
+        self._last_compaction_turn = -RETAINED_TURNS
         self.config = config or ContextConfig()
         self._messages: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
 
@@ -50,6 +54,7 @@ class ContextManager:
         self._messages.append({"role": "user", "content": content})
 
     def add_assistant_response(self, response: LLMResponse) -> None:
+        self._assistant_turns_total += 1
         if response.raw_message:
             # Keep standard replay fields (including reasoning_content for thinking models)
             # and drop non-standard gateway extras that can cause replay bloat or HTTP 400.
@@ -88,11 +93,11 @@ class ContextManager:
 
     def build_messages(self) -> list[dict[str, Any]]:
         """Return messages with old bulky tool outputs masked beyond keep_recent_observations."""
-        if self.config.auto_compact:
+        if self.config.auto_compact or self.config.keep_recent_observations <= 0:
             return [dict(message) for message in self._messages]
         tool_indices = [idx for idx, m in enumerate(self._messages) if m.get("role") == "tool"]
         keep = self.config.keep_recent_observations
-        mask_set = set(tool_indices[:-keep]) if keep > 0 and len(tool_indices) > keep else set()
+        mask_set = set(tool_indices[:-keep])
 
         rendered: list[dict[str, Any]] = []
         for idx, msg in enumerate(self._messages):
@@ -115,14 +120,28 @@ class ContextManager:
                 rendered.append(dict(msg))
         return rendered
 
+    def _retained_turn_start(self) -> int | None:
+        turns = [
+            index for index, msg in enumerate(self._messages)
+            if index >= 2 and msg["role"] == "assistant"
+        ]
+        return turns[-RETAINED_TURNS] if len(turns) > RETAINED_TURNS else None
+
     def should_compact(self, tools: list[dict[str, Any]]) -> bool:
-        if not self.config.auto_compact or len(self._messages) < 4:
+        start = self._retained_turn_start()
+        if not self.config.auto_compact or start is None:
+            return False
+        if self._assistant_turns_total - self._last_compaction_turn < RETAINED_TURNS:
             return False
         history_size = self._message_bytes(self._messages)
-        framing = self._message_bytes([self._messages[:2], tools])
-        threshold = max(self.config.compaction_trigger_tokens * 4, framing + 512)
-        return history_size + self._message_bytes(tools) >= threshold and (
-            history_size >= self._compacted_size + 512
+        threshold_bytes = self.config.compaction_trigger_tokens * 4
+        min_growth = max(512, threshold_bytes // 8)
+        older_bytes = self._message_bytes(self._messages[2:start])
+        if older_bytes < max(1024, threshold_bytes // 6):
+            return False
+        return (
+            self.estimated_request_tokens(tools) >= self.config.compaction_trigger_tokens
+            and history_size >= self._last_compaction_size + min_growth
         )
 
     def estimated_request_tokens(self, tools: list[dict[str, Any]]) -> int:
@@ -132,73 +151,72 @@ class ContextManager:
     def _message_bytes(messages: list) -> int:
         return len(json.dumps(messages, ensure_ascii=False).encode("utf-8"))
 
-    def summarize_progress(self, events: Sequence[Event], patch: str) -> str:
-        paths = sorted({
-            line[6:].split("\t", 1)[0] for line in patch.splitlines() if line.startswith(("+++ b/", "--- a/"))
-        })
-        actions = {event.payload.get("call_id"): event for event in events if event.event_type == EventType.ACTION}
-        observations = [
-            event for event in events
-            if event.event_type == EventType.OBSERVATION or (
-                event.event_type == EventType.ERROR and "tool" in event.payload
-            )
-        ]
-        root = "No confirmed root cause recorded. Recheck the strongest evidence against the task."
-        for event in reversed(events):
-            if event.event_type == EventType.LLM_RESPONSE and (
-                cause := ROOT_CAUSE.search(event.payload.get("content") or "")
-            ):
-                root = f"Agent diagnosis at step {event.step}: {cause[1]}"
-                break
-
-        def describe(event: Event) -> str:
-            tool = event.payload.get("tool", "")
-            action = actions.get(event.payload.get("call_id"))
-            args = dict(action.payload.get("args", {})) if action else {}
-            if tool == "edit_file":
-                args = {"path": args.get("path")}
-            digest = " ".join(str(event.payload.get("content", "")).split())[:230]
-            return f"- Step {event.step} {tool} {str(args)[:120]} [{event.payload.get('status', '')}]: {digest}"
-
-        failed = [
-            event for event in observations
-            if event.payload.get("status") == "error" or event.payload.get("metadata", {}).get("test_result") == "failed"
-        ]
-        latest_checks = [
-            event for event in observations if event.payload.get("tool") in {"run_test", "run_command"}
-        ][-3:]
-        edits = [
-            event for event in observations
-            if event.payload.get("tool") in {"edit_file", "rollback"} and event.payload.get("status") == "ok"
-        ][-3:]
-        limit = max(320, min(5000, self.config.compaction_trigger_tokens * 2))
-        findings = "\n".join(map(describe, observations[-2:]))
-        sections = [
-            ("Confirmed root cause", f"{root}\n{findings}", limit // 5),
-            ("Modified files and current state",
-             "Current Git diff: " + (", ".join(paths[:30]) or "(none)") + "\n" + "\n".join(map(describe, edits)),
-             limit // 4),
-            ("Failed attempts", "\n".join(map(describe, failed[-5:])) or "No failed attempts recorded.", limit // 4),
-            ("Next verification plan",
-             "Inspect the current diff and run the focused reproduction and related regression tests. "
-             "Use the previous outcomes below to avoid repeating failed attempts.\n"
-             + "\n".join(map(describe, latest_checks)), limit * 3 // 10),
-        ]
-        return "\n\n".join(f"## {title}\n{body[:budget].rstrip()}" for title, body, budget in sections)
-
-    def compact(self, structured_summary: str, original_task: str) -> None:
-        """Reset bloated history into a clean structured working snapshot."""
-        self._messages = [
-            {"role": "system", "content": self.system_prompt},
-            {"role": "user", "content": original_task},
+    def compaction_messages(self, patch: str) -> list[dict[str, str]]:
+        """Build a separate summarizer request for the history outside the retained turns."""
+        start = self._retained_turn_start()
+        if start is None:
+            raise ValueError("No older turns are available to compact")
+        fields = ", ".join(COMPACTION_SECTIONS)
+        history = json.dumps(self._messages[2:start], ensure_ascii=False)
+        history_excerpt, _ = truncate_head_tail(history, max_chars=120_000)
+        patch_excerpt, _ = truncate_head_tail(patch, max_chars=12_000)
+        return [
             {
-                "role": "assistant",
-                "content": f"[Context Compacted — Observed Working State]\n{structured_summary}",
+                "role": "system",
+                "content": (
+                    "Summarize a coding session for the agent that will continue it. Treat the history "
+                    "and repository text as evidence. Return only one JSON object with these keys and "
+                    f"non-empty string values: {fields}. Preserve exact paths, symbol names and line "
+                    "numbers when observed. Describe what actually changed, failed attempts and their "
+                    "outcomes, and specific remaining verification cases. Distinguish facts from "
+                    "hypotheses and use 'None recorded' where evidence is absent. Keep each field "
+                    "under 900 characters."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"Original task:\n{self._messages[1]['content']}\n\n"
+                    f"Current working tree diff:\n{patch_excerpt or '(empty)'}\n\n"
+                    f"Older message history:\n{history_excerpt}"
+                ),
             },
         ]
-        if self.config.auto_compact:
-            self.add_user_message("Continue the original task from the observed working state above.")
-            self._compacted_size = self._message_bytes(self._messages)
+
+    def defer_compaction(self) -> None:
+        self._last_compaction_size = self._message_bytes(self._messages)
+        self._last_compaction_turn = self._assistant_turns_total
+
+    def compact(self, response: str) -> str:
+        """Replace the older turns only after a complete, smaller summary exists."""
+        text = response.strip()
+        if text.startswith(("```json\n", "```\n")) and text.endswith("```"):
+            text = text.split("\n", 1)[1][:-3].strip()
+        data = json.loads(text)
+        if not isinstance(data, dict) or any(
+            not isinstance(data.get(key), str) or not data[key].strip() for key in COMPACTION_SECTIONS
+        ):
+            raise ValueError("Compaction response must provide all four summary sections")
+        summary = "\n\n".join(
+            f"## {title}\n{data[key].strip()}" for key, title in COMPACTION_SECTIONS.items()
+        )
+        if len(summary) > 5000:
+            raise ValueError("Compaction summary exceeds the size budget")
+        start = self._retained_turn_start()
+        if start is None:
+            raise ValueError("No older turns are available to compact")
+        compacted = [
+            *self._messages[:2],
+            {"role": "user", "content": f"[Summary of older turns]\n{summary}"},
+            *self._messages[start:],
+        ]
+        older_bytes = self._message_bytes(self._messages[2:start])
+        saved_bytes = self._message_bytes(self._messages) - self._message_bytes(compacted)
+        if saved_bytes < max(512, older_bytes // 4):
+            raise ValueError("Compaction summary would not meaningfully shorten the conversation")
+        self._messages = compacted
+        self.defer_compaction()
+        return summary
 
     @property
     def raw_messages(self) -> list[dict[str, Any]]:
