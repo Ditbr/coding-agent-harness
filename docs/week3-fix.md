@@ -241,7 +241,7 @@
   1. 在系统提示词验证规则中明确要求：提交前除跑通目标复现外，**必须运行被修改文件对应的完整既有测试模块**（禁止只跑单个 `-k` 用例即提交）；
   2. 在 Day 6 的 **Best-of-3 + 独立 Sandbox Verifier** 中，把「修改文件关联模块的既有测试零回归」作为核心硬筛选条件，自动淘汰引入 P2P 回归的候选补丁。
 - **验收标准**：`matplotlib-25960`、`sympy-14248` 回归清零并转化为官方 PASS，30 题冲击 ≥ 23/30（去噪 ≥ 22/26 = 84.6%）。
-- 提示要求先确认复现，再按改动源码运行完整相关既有模块。候选筛选在两个独立工作树中比较补丁前后的模块失败清单。筛选阶段只读取仓库内代码和测试。真实 Matplotlib 旧候选因 7 项新增失败被淘汰，选出的替代补丁通过官方评分。SymPy 已接入镜像自带的原生测试器，定向复评另存。 [候选筛选](../scripts/select_verified_patches.py) · [Matplotlib 评分](../runs/week3/day5/regression-selector-score/summary.json) · [复评日志](../runs/week3/day5/regression-selector-native.log)
+- 提示要求先确认复现，再按改动源码运行完整相关既有模块。候选筛选在两个独立工作树中比较补丁前后的模块失败清单。筛选阶段只读取仓库内代码和测试。真实 Matplotlib 旧候选因 7 项新增失败被淘汰，选出的替代补丁通过官方评分。SymPy 原生模块筛选淘汰了两个回归候选，替代补丁的官方 P2P 失败归零，两个目标用例仍失败。 [候选筛选](../scripts/select_verified_patches.py) · [筛选明细](../runs/week3/day5/regression-selector-native/decisions.json) · [官方复评](../runs/week3/day5/regression-selector-native-score/summary.json)
 
 ---
 
