@@ -19,8 +19,10 @@ except ModuleNotFoundError as exc:
 
 from harness.agent.controller import AgentController
 from harness.config import ContextConfig, HarnessConfig
+from harness.context.manager import COMPACTION_SECTIONS, ContextManager
 from harness.eval.models import Prediction
-from harness.events.schema import EventType, ToolCallRequest
+from harness.eval.runner import infrastructure_failures
+from harness.events.schema import EventType, Observation, TokenUsage, ToolCallRequest
 from harness.events.stream import EventStream
 from harness.llm.client import LLMResponse, MockLLMClient
 from harness.repomap.mapper import RepoMapper
@@ -39,6 +41,49 @@ def load_script(name):
     script = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(script)
     return script
+
+
+def test_audited_timeouts_do_not_block_day3_acceptance(monkeypatch, tmp_path):
+    script = load_script("report_week3_day3")
+    monkeypatch.chdir(tmp_path)
+    plan = tmp_path / "docs/week3-plan.md"
+    plan.parent.mkdir()
+    original = (
+        "- [ ] **实验 A · 纯 Harness 增益拆因\n"
+        "- [ ] **实验 B · 零前缀破坏全缓存验证\n"
+        "Day 3 评测正在后台运行。 [后台日志](../runs/week3/day3/run.log)\n"
+    )
+    plan.write_text(original, encoding="utf-8")
+    noisy = {"instance_id": "audited", "resolved": False, "status": "timeout"}
+    clean = {"instance_id": "clean", "resolved": False, "status": "missing_prediction"}
+    failures = infrastructure_failures([noisy, clean], {"audited"})
+    assert failures["noise_infra_failures"] == [{"instance_id": "audited", "status": "timeout"}]
+    assert failures["clean_infra_failures"] == [{"instance_id": "clean", "status": "missing_prediction"}]
+    noisy_category, _ = script.classify(noisy, {}, {}, {}, {}, {}, [], noise_ids={"audited"})
+    clean_category, _ = script.classify(clean, {}, {}, {}, {}, {}, [], noise_ids={"audited"})
+    assert noisy_category == "噪声题超时"
+    assert clean_category == "评测中断"
+    script.update_week_plan({"variant": {"audited": {"category": noisy_category}, "clean": {"category": clean_category}}})
+    assert plan.read_text(encoding="utf-8") == original
+    script.update_week_plan({"variant": {"audited": {"category": noisy_category}}})
+    assert plan.read_text(encoding="utf-8").count("- [x]") == 2
+
+
+def test_default_context_replays_entire_prefix_and_allows_legacy_masking(monkeypatch):
+    monkeypatch.delenv("HARNESS_KEEP_RECENT_OBSERVATIONS", raising=False)
+    config = HarnessConfig.from_env().context
+    assert config.keep_recent_observations == 0
+    assert config.compaction_trigger_tokens == 65_000 and not config.auto_compact
+    ctx = ContextManager(config=config)
+    ctx.add_user_message("Fix it")
+    for index in range(18):
+        ctx.add_observation(Observation("view_file", "ok", "line " * 900, call_id=str(index)))
+    original = ctx.build_messages()
+    ctx.add_observation(Observation("view_file", "ok", "more", call_id="more"))
+    assert ctx.build_messages()[:-1] == original
+    assert all("Observation masked" not in msg["content"] for msg in original)
+    monkeypatch.setenv("HARNESS_KEEP_RECENT_OBSERVATIONS", "16")
+    assert HarnessConfig.from_env().context.keep_recent_observations == 16
 
 
 def test_audit_recovers_django_empty_subtest_failures_from_log(tmp_path):
@@ -355,25 +400,45 @@ def test_late_budget_notice_tracks_current_worktree_after_rollback():
     assert "smallest fix" in observations[-1]["content"]
 
 
-def test_context_compacts_completed_tool_turns_and_preserves_prefix():
+@pytest.mark.parametrize("valid_summary", [True, False])
+def test_context_compacts_completed_tool_turns_and_preserves_prefix(valid_summary):
     runtime = Mock()
     runtime.git_diff.return_value = "+++ b/code.py\n"
     runtime.run_command.return_value = CommandResult("x" * 1600, "", 0, 10)
     cfg = HarnessConfig(context=ContextConfig(auto_compact=True, compaction_trigger_tokens=150))
-    llm = MockLLMClient([
-        LLMResponse(tool_calls=[ToolCallRequest("a", "run_command", {"command": "test"})]),
-        LLMResponse(tool_calls=[ToolCallRequest("b", "run_command", {"command": "check"})]),
-        LLMResponse(content="finished"),
-    ])
+    summary = {key: "code.py:42 tracks the affected symbol" for key in COMPACTION_SECTIONS}
+    if not valid_summary:
+        summary.pop("working_tree_diff")
+    llm = MockLLMClient(
+        [
+            LLMResponse(tool_calls=[ToolCallRequest(str(index), "run_command", {"command": f"check {index}"})])
+            for index in range(7)
+        ] + [
+            LLMResponse(content=json.dumps(summary), usage=TokenUsage(prompt_tokens=100, completion_tokens=25)),
+            LLMResponse(content="finished"),
+        ],
+    )
     controller = AgentController(llm, runtime, build_default_tool_registry(runtime), config=cfg)
-    controller.run("fix problem")
-    assert len(llm.calls[-1]["messages"]) == 4
-    assert llm.calls[-1]["messages"][:2] == llm.calls[0]["messages"]
-    assert "code.py" in llm.calls[-1]["messages"][2]["content"]
-    event = next(e for e in controller.event_stream.events if e.event_type == EventType.COMPACTION)
-    assert event.payload["estimated_tokens_before"] > event.payload["estimated_tokens_after"]
-    for heading in ("Confirmed root cause", "Modified files and current state", "Failed attempts", "Next verification plan"):
-        assert f"## {heading}" in event.payload["summary"]
+    result = controller.run("fix problem")
+    assert result.status == "finished" and result.steps == 8
+    assert result.total_prompt_tokens == 100 and result.total_completion_tokens == 25
+    summary_call, resumed = llm.calls[-2:]
+    assert summary_call["tools"] is None and "+++ b/code.py" in summary_call["messages"][1]["content"]
+    assert resumed["messages"][:2] == llm.calls[0]["messages"]
+    offsets = [i for i, m in enumerate(resumed["messages"]) if m["role"] == "assistant"]
+    suffix = resumed["messages"][offsets[-6]:]
+    assert suffix[:-2] == llm.calls[6]["messages"][-10:]
+    assert suffix[-1]["tool_call_id"] == "6"
+    events = [e for e in controller.event_stream.events if e.event_type == EventType.COMPACTION]
+    if valid_summary:
+        assert len(events) == 1 and len(offsets) == 6
+        assert "code.py:42" in resumed["messages"][2]["content"]
+        assert events[0].payload["estimated_tokens_before"] > events[0].payload["estimated_tokens_after"]
+        assert all(f"## {heading}" in events[0].payload["summary"] for heading in COMPACTION_SECTIONS.values())
+    else:
+        assert not events and len(offsets) == 7
+        assert resumed["messages"][offsets[0] + 1]["tool_call_id"] == "0"
+        assert any(e.payload.get("phase") == "compaction" for e in controller.event_stream.events)
 
 
 def test_batch_does_not_expose_grading_inputs_to_verification(monkeypatch, tmp_path):
@@ -439,6 +504,22 @@ def test_ranked_map_follows_symbol_references(tmp_path):
     assert "important_helper" in result
     assert len(result) <= 128
 
+    runtime = LocalWorkspaceRuntime(tmp_path)
+    assert not build_default_tool_registry(runtime).has("get_repo_map")
+    tools = build_default_tool_registry(runtime, repo_map_query="requested_flow", repo_map_max_tokens=32)
+    llm = MockLLMClient([
+        LLMResponse(tool_calls=[
+            ToolCallRequest("map", "get_repo_map", {"focus_files": ["./logic.py"], "query": "helper", "max_tokens": 999}),
+        ]),
+        LLMResponse(content="done"),
+    ])
+    assert AgentController(llm, runtime, tools).run("Trace requested_flow").status == "finished"
+    assert [msg["role"] for msg in llm.calls[0]["messages"]] == ["system", "user"]
+    assert "get_repo_map on demand" in llm.calls[0]["messages"][0]["content"]
+    assert llm.calls[0]["messages"][1]["content"] == "Trace requested_flow"
+    observation = llm.calls[1]["messages"][-1]["content"]
+    assert observation.startswith("logic.py:") and len(observation) <= 128
+
 
 def test_optional_loop_recovery_allows_a_different_action():
     runtime = Mock()
@@ -456,3 +537,47 @@ def test_optional_loop_recovery_allows_a_different_action():
     assert runtime.run_command.call_count == 3
     assert any("This call was skipped" in e.payload.get("content", "")
                for e in controller.event_stream.events if e.event_type == EventType.ERROR)
+
+
+def test_compaction_cooldown_prevents_consecutive_thrashing():
+    runtime = Mock()
+    runtime.git_diff.return_value = "+++ b/code.py\n"
+    # Large observations so even the 6 retained turns stay above the trigger threshold.
+    runtime.run_command.return_value = CommandResult("y" * 2400, "", 0, 10)
+    cfg = HarnessConfig(
+        max_steps=14,
+        context=ContextConfig(auto_compact=True, compaction_trigger_tokens=150),
+    )
+    summary = {key: "code.py:10 tracks key symbol" for key in COMPACTION_SECTIONS}
+    responses = [
+        LLMResponse(tool_calls=[ToolCallRequest(str(i), "run_command", {"command": f"step {i}"})])
+        for i in range(7)
+    ] + [
+        # Step 8 triggers first compaction; Steps 8..12 must respect the 6-turn cooldown.
+        LLMResponse(content=json.dumps(summary), usage=TokenUsage(prompt_tokens=80, completion_tokens=20)),
+    ] + [
+        LLMResponse(tool_calls=[ToolCallRequest(str(i), "run_command", {"command": f"step {i}"})])
+        for i in range(7, 12)
+    ] + [
+        LLMResponse(content="done"),
+    ]
+    controller = AgentController(
+        MockLLMClient(responses), runtime, build_default_tool_registry(runtime), config=cfg,
+    )
+    result = controller.run("fix problem")
+    assert result.status == "finished"
+    compactions = [e for e in controller.event_stream.events if e.event_type == EventType.COMPACTION]
+    assert len(compactions) == 1
+
+
+def test_compaction_rejects_negligible_savings():
+    from harness.context.manager import ContextManager
+
+    ctx = ContextManager(config=ContextConfig(auto_compact=True, compaction_trigger_tokens=100))
+    ctx.add_user_message("fix problem")
+    for idx in range(7):
+        ctx.add_assistant_response(LLMResponse(tool_calls=[ToolCallRequest(str(idx), "run_command", {"command": f"c{idx}"})]))
+        ctx.add_observation(Observation("run_command", "ok", "z" * 400, call_id=str(idx)))
+    bloated_summary = {key: "w" * 350 for key in COMPACTION_SECTIONS}
+    with pytest.raises(ValueError, match="meaningfully shorten"):
+        ctx.compact(json.dumps(bloated_summary))

@@ -9,7 +9,7 @@ from pathlib import Path
 from statistics import mean, median
 
 from harness.eval.artifacts import write_json
-from harness.eval.runner import read_jsonl
+from harness.eval.runner import infrastructure_failures, read_jsonl
 
 TEST_RUNNER = re.compile(r"\bpytest\b|\bunittest\b|tests/runtests\.py|\bbin/test\b")
 PASS_OUTPUT = re.compile(r"\b[1-9]\d* passed\b|^OK$", re.MULTILINE)
@@ -22,6 +22,7 @@ def analyze(
     rows: list[dict],
     *,
     pricing: tuple[float, float, float, str] | None = None,
+    noise_ids: set[str] | frozenset[str] = frozenset(),
 ) -> dict:
     scored = {row["instance_id"]: row for row in json.loads(report.read_text())["instances"]}
     results = {row["instance_id"]: row for row in read_jsonl(directory / "results.jsonl")}
@@ -77,6 +78,14 @@ def analyze(
             "loop_detected": result["status"] == "loop_detected",
             "has_passing_test_after_last_observed_edit": last_passing_test > last_edit,
             "compactions": sum(event["event_type"] == "compaction" for event in events),
+            "compaction_deferrals": sum(
+                event["event_type"] == "error" and event["payload"].get("phase") == "compaction"
+                for event in events
+            ),
+            "repo_map_calls": sum(
+                event["event_type"] == "action" and event["payload"].get("tool") == "get_repo_map"
+                for event in events
+            ),
         })
     count = len(instances)
     found = [r["first_gold_file_tool_step"] for r in instances if r["first_gold_file_tool_step"] is not None]
@@ -107,7 +116,12 @@ def analyze(
             for r in instances
         ),
         "compactions": sum(r["compactions"] for r in instances),
+        "compaction_deferrals": sum(r["compaction_deferrals"] for r in instances),
+        "compacted_instances": sum(r["compactions"] > 0 for r in instances),
+        "repo_map_calls": sum(r["repo_map_calls"] for r in instances),
+        "repo_map_instances": sum(r["repo_map_calls"] > 0 for r in instances),
         "instances": instances,
+        **infrastructure_failures(list(scored.values()), noise_ids),
     }
     if pricing is not None:
         in_p, cache_p, out_p, currency = pricing
@@ -134,6 +148,7 @@ def main() -> None:
         help="Variant run and score report. Repeat to compare several variants.",
     )
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--noise-audit", type=Path)
     parser.add_argument("--input-price", type=float, help="Uncached input price per 1M tokens")
     parser.add_argument("--cached-price", type=float, help="Cached input price per 1M tokens")
     parser.add_argument("--output-price", type=float, help="Output price per 1M tokens")
@@ -149,8 +164,17 @@ def main() -> None:
     variant_names = [directory.name for directory, _ in args.variant]
     if len(set(variant_names)) != len(variant_names):
         parser.error("Variant run directories must have distinct names")
-    comparison = {"baseline": analyze(*args.baseline, rows, pricing=pricing)}
-    variants = {directory.name: analyze(directory, report, rows, pricing=pricing) for directory, report in args.variant}
+    noise_ids: set[str] = set()
+    if args.noise_audit:
+        audit = json.loads(args.noise_audit.read_text(encoding="utf-8"))
+        if not {row["instance_id"] for row in rows} <= {row["instance_id"] for row in audit["instances"]}:
+            parser.error("--noise-audit does not cover every instance in the dataset")
+        noise_ids = set(audit["external_noise_ids"])
+    comparison = {"baseline": analyze(*args.baseline, rows, pricing=pricing, noise_ids=noise_ids)}
+    variants = {
+        directory.name: analyze(directory, report, rows, pricing=pricing, noise_ids=noise_ids)
+        for directory, report in args.variant
+    }
     if len(variants) == 1:
         comparison["variant"] = next(iter(variants.values()))
     else:

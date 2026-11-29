@@ -14,7 +14,12 @@ from pathlib import Path
 
 from harness.eval.artifacts import input_fingerprint, write_json
 from harness.eval.models import Prediction
-from harness.eval.runner import network_failure_evidence, read_jsonl, write_predictions_jsonl
+from harness.eval.runner import (
+    infrastructure_failures,
+    network_failure_evidence,
+    read_jsonl,
+    write_predictions_jsonl,
+)
 from harness.runtime.docker_env import docker_environment
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -278,6 +283,8 @@ def main() -> int:
     if args.mode != "predictions":
         write_predictions_jsonl(control, Path("predictions.jsonl"))
     summary = evaluate(args, rows, predictions)
+    failures = infrastructure_failures(summary["instances"], excluded)
+    summary.update(failures)
     if args.noise_audit:
         remaining = [r for r in summary["instances"] if r["instance_id"] not in excluded]
         resolved = sum(r["resolved"] for r in remaining)
@@ -289,7 +296,7 @@ def main() -> int:
     print(f"{args.mode}: {summary['resolved']}/{summary['total']} ({summary['pass_at_1']:.1%})")
     if not summary.get("sanity_passed", True):
         return 1
-    return int(any(r["status"] in {"evaluation_error", "timeout"} for r in summary["instances"]))
+    return int(bool(failures["clean_infra_failures"]))
 
 
 if __name__ == "__main__":

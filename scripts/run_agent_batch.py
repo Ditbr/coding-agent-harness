@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def run_instance(
     instance: AgentTask, llm: OpenAICompatibleClient, cfg: HarnessConfig, output: Path,
-    with_repomap: bool = False, with_verification: bool = False,
+    with_repomap: bool = False, with_verification: bool = False, with_repomap_tool: bool = False,
 ) -> tuple[Prediction, dict]:
     run_id = output.name
     trajectory = Path("trajectories") / f"{instance.instance_id}.jsonl"
@@ -46,6 +46,8 @@ def run_instance(
             tools = build_default_tool_registry(
                 runtime, enable_verification=with_verification,
                 enable_checkpoints=cfg.recover_tool_loops or with_verification, repo=instance.repo,
+                repo_map_query=instance.problem_statement if with_repomap_tool else None,
+                repo_map_max_tokens=cfg.context.repo_map_max_tokens,
             )
             repo_map = (
                 RepoMapper(runtime).build_ranked_map(
@@ -98,11 +100,14 @@ def main() -> int:
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--pipefail", action="store_true")
     parser.add_argument("--with-repomap", action="store_true")
+    parser.add_argument("--with-repomap-tool", action="store_true", help="Expose the on-demand get_repo_map tool")
     parser.add_argument("--with-loop-recovery", action="store_true")
     parser.add_argument("--with-verification", action="store_true")
     parser.add_argument("--with-compaction", action="store_true")
     parser.add_argument("--compaction-tokens", type=int)
     args = parser.parse_args()
+    if args.with_repomap and args.with_repomap_tool:
+        parser.error("Choose either --with-repomap or --with-repomap-tool")
     cfg = HarnessConfig.from_env()
     if cfg.llm.api_key in {"", "your-api-key-here"}:
         parser.error("Set LLM_API_KEY before running the agent")
@@ -145,7 +150,9 @@ def main() -> int:
     if args.with_verification:
         inputs.append("worktree-verification")
     if args.with_compaction:
-        inputs.append("structured-compaction")
+        inputs.append("semantic-compaction")
+    if args.with_repomap_tool:
+        inputs.append("on-demand-repomap")
     fingerprint = input_fingerprint(inputs)
     manifest = output / "inputs.json"
     if args.resume and manifest.is_file():
@@ -155,7 +162,7 @@ def main() -> int:
         # Restore legacy paired exports. A result without a prediction is rerun.
         results_path = output / "results.jsonl"
         predictions_path = output / "predictions.jsonl"
-        if (args.with_verification or args.with_compaction) and (
+        if (args.with_verification or args.with_compaction or args.with_repomap_tool) and (
             results_path.exists() or predictions_path.exists() or any(records.iterdir())
         ):
             parser.error("A guarded or compacted run requires a matching manifest to resume")
@@ -188,7 +195,9 @@ def main() -> int:
     llm = OpenAICompatibleClient(cfg.llm)
 
     def run_and_checkpoint(item: AgentTask) -> tuple[Prediction, dict]:
-        prediction, outcome = run_instance(item, llm, cfg, output, args.with_repomap, args.with_verification)
+        prediction, outcome = run_instance(
+            item, llm, cfg, output, args.with_repomap, args.with_verification, args.with_repomap_tool,
+        )
         write_json(records / f"{item.instance_id}.json", {"prediction": prediction.to_dict(), "result": outcome})
         return prediction, outcome
 

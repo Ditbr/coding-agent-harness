@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import ast
 from difflib import SequenceMatcher
+from pathlib import PurePosixPath
 
 from harness.events.schema import Observation
+from harness.repomap.mapper import RepoMapper
 from harness.runtime.base import SandboxRuntime, truncate_head_tail
 from harness.tools.registry import ToolRegistry, ToolSpec
 from harness.tools.verification import VerificationGate
@@ -47,6 +49,7 @@ def _find_whitespace_tolerant_span(lines: list[str], target_lines: list[str]) ->
 def build_default_tool_registry(
     runtime: SandboxRuntime, *, enable_verification: bool = False,
     enable_checkpoints: bool = False, repo: str = "",
+    repo_map_query: str | None = None, repo_map_max_tokens: int = 1500,
 ) -> ToolRegistry:
     registry = ToolRegistry()
     gate = VerificationGate(runtime, repo) if enable_verification else None
@@ -368,6 +371,39 @@ def build_default_tool_registry(
                 "target": {"type": "string"}, "timeout": {"type": "integer", "default": 120},
             }, "required": ["target"]},
             gate.run_test,
+        ))
+
+    if repo_map_query is not None:
+        mapper = RepoMapper(runtime)
+
+        def get_repo_map(
+            focus_files: list[str] | None = None, query: str = "", max_tokens: int = 1500,
+        ) -> Observation:
+            paths = [PurePosixPath(path) for path in focus_files or []]
+            if any(path.is_absolute() or ".." in path.parts or path == PurePosixPath(".") for path in paths):
+                return Observation("get_repo_map", "error", "Focus files must be repository-relative file paths.")
+            if max_tokens <= 0:
+                return Observation("get_repo_map", "error", "max_tokens must be positive.")
+            result = mapper.build_ranked_map(
+                query=f"{repo_map_query}\n{query}",
+                focus_files=[path.as_posix() for path in paths],
+                max_tokens=min(max_tokens, repo_map_max_tokens),
+            )
+            return Observation("get_repo_map", "ok", result)
+
+        registry.register(ToolSpec(
+            "get_repo_map",
+            (
+                "Return a compact ranked map of Python classes, methods, sibling subclasses, and cross-file "
+                "references around focus_files or query. Call this before editing a base class, shared helper, "
+                "or multi-module issue to ensure no sibling classes or callers are missed."
+            ),
+            {"type": "object", "properties": {
+                "focus_files": {"type": "array", "items": {"type": "string"}, "default": []},
+                "query": {"type": "string", "default": ""},
+                "max_tokens": {"type": "integer", "minimum": 1, "default": 1500},
+            }},
+            get_repo_map,
         ))
 
     return registry

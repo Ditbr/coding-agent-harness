@@ -47,7 +47,7 @@ class RepoMapper:
             import tree_sitter_python
             from tree_sitter import Language, Parser
         except ImportError as exc:
-            raise RuntimeError("Install the repomap extra to use --with-repomap") from exc
+            raise RuntimeError("Install the repomap extra to use the ranked repository map") from exc
 
         parser = Parser(Language(tree_sitter_python.language()))
         definitions: dict[str, list[tuple[str, str]]] = {}

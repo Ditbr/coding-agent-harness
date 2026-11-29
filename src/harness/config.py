@@ -70,9 +70,9 @@ class SandboxConfig:
 
 @dataclass(slots=True)
 class ContextConfig:
-    keep_recent_observations: int = 16
+    keep_recent_observations: int = 0
     mask_threshold_chars: int = 3000
-    compaction_trigger_tokens: int = 18_000
+    compaction_trigger_tokens: int = 65_000
     repo_map_max_tokens: int = 1500
     auto_compact: bool = False
 
@@ -101,7 +101,7 @@ class HarnessConfig:
                 cmd_timeout_seconds=int(os.getenv("SANDBOX_CMD_TIMEOUT", "60")),
             ),
             context=ContextConfig(
-                keep_recent_observations=int(os.getenv("HARNESS_KEEP_RECENT_OBSERVATIONS", "16")),
+                keep_recent_observations=int(os.getenv("HARNESS_KEEP_RECENT_OBSERVATIONS", "0")),
                 mask_threshold_chars=int(os.getenv("HARNESS_MASK_THRESHOLD_CHARS", "3000")),
             ),
             max_steps=int(os.getenv("HARNESS_MAX_STEPS", "40")),
