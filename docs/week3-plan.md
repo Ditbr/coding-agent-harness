@@ -71,12 +71,16 @@ Day 3 四组官方评测、拆因报告与复盘已完成（26 道干净题 100%
 
 ### Day 5：只读 Explorer Subagent（单写多读解耦）+ 剩余 6 题定向攻关
 
-- [ ] **实现 `src/harness/agent/explorer.py`**：
+- [x] **实现 `src/harness/agent/explorer.py`**：
   - 遵循 Cognition 单写多读架构：主 Agent 通过 `explore_codebase(question: str, entry_hints: list[str] = [])` 派发只读子 Agent；
   - 子 Agent 使用独立上下文（上限 8 步），仅注册 `search_code`、`view_file`、`get_repo_map` 三个只读工具（严禁写文件与执行命令），输出结构化定位报告（根因候选 + 精确文件与行号 + 涉及子类/调用方清单）；
   - 子 Agent 的 Token / 费用与步骤事件完整归入主轨迹 `EventStream`（支持独立审计与回放）。
-- [ ] **补齐单元测试**：Mock 测试验证只读权限边界、子 Agent 独立上下文不污染主对话、Token 计费汇总准确。
+- [x] **补齐单元测试**：Mock 测试验证只读权限边界、子 Agent 独立上下文、8 步上限、结构化报告重试、Token 汇总和父任务费用熔断。
+  - 2026-11-29 全套测试 60 项通过。另用真实网关验证 Explorer 读取两个示例模块，并返回含文件路径和行号的报告。
 - [ ] **定向攻关剩余 6 道干净失败题**：在 `django-13212`、`django-13401`、`matplotlib-25960`、`matplotlib-26466`、`pytest-10356`、`sympy-14248` 上实测 Explorer 带来的定位完整度提升，并跑全量 30 题消融（`--with-explorer`）。
+  - 2026-11-29 使用同一冻结题集和 Day 3 全前缀配置开启 Explorer。六题优先生成并独立评分，随后评估全量 30 题。[运行日志](../runs/week3/day5/run.log)
+  - 比较额外记录父任务步数、Explorer 步数和费用、定位报告数量与官方补丁文件覆盖数。文件覆盖是定位指标，通过率以 SWE-bench 评分为准。 [比较脚本](../scripts/compare_harness_runs.py)
+  - 原批跑全量 22/30，六题 1/6，Explorer 调用为 0。新增 `--explorer-mode preflight` 后，分开保存两版试跑。新版先导必须全员触发且优于历史及同配置六题对照，才扩展到两组 30 题。 [新版验证日志](../runs/week3/day5/preflight-v3.log)
 
 ---
 
