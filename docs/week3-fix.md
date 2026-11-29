@@ -19,6 +19,10 @@
 | **`FIX-023`** | P0 | Harness / Context | `DONE` | Day 4 收口 | 语义压缩新增 6 轮冷却、旧段 25% 净缩减门禁与 65K 安全阀；`sklearn-25102` 压缩 `19→2` 次、缓存 `34.1%→84.8%`，与 `django-13794` 双双恢复 PASS |
 | **`FIX-024`** | P1 | Harness / Controller | `DONE` | Day 4 收口 | 空文本零工具 `stop` 响应自动纠偏（最多 3 次）；`pytest-7324` 消除第 5 步空补丁早退（32 步正常产出补丁，缓存 94.7%） |
 | **`FIX-025`** | P2 | Harness / RepoMap | `DONE` | Day 4 收口 | 强化 `get_repo_map` 基类/多子类场景引导，4 题复验中 `sklearn-25102` 主动调用并通过（触发率 1/4） |
+| **`FIX-026`** | P0 | Harness / Explorer | `IN_PROGRESS` | Day 5 补修 | 前置探索已实测触发，独立报告请求已通过网关联调，正式六题复验在运行 |
+| **`FIX-027`** | P1 | Harness / Verification | `IN_PROGRESS` | Day 5 ~ Day 6 | 提示已补齐整模块验证，候选筛选已接入干净沙箱，定向官方验收待完成 |
+| **`FIX-028`** | P1 | Eval / Infra | `DONE` | Day 5 收口 | 已卸载重复保活，脚本加完成哨兵和进程互斥 |
+| **`FIX-029`** | P2 | Repo / Git | `DONE` | Day 5 收口 | Explorer、路径边界、候选验证和文档分批固化，65 项测试通过 |
 
 ---
 
@@ -186,3 +190,82 @@
 | `django__django-13212` | `unresolved`（F2P 3/5） | `unresolved`（F2P 3/5, P2P_fail=0） | 缓存 **95.6%**、0 误压缩，仍属多 validator 遗漏（归入 Day 5 Explorer / Day 6 Best-of-3） |
 
 证据：[4 题复验批跑](../runs/week3/day4-fix-recheck/results.jsonl) · [官方评分](../runs/week3/day4-fix-recheck-score/summary.json)
+
+---
+
+## 五、Day 5 实测复盘与新增待修项（`FIX-026` ~ `FIX-029`）
+
+> 统一口径：冻结 30 题集、`deepseek-flash`、`--max-steps 40 --thinking enabled --pipefail --with-loop-recovery --with-explorer`、新版 26 题去噪审计与统一 CNY 费率（¥2 / ¥0.2 / ¥2）。
+
+### 1. 代码完成度与实验结果评价
+
+- **代码实现质量**：新增 [src/harness/agent/explorer.py](../src/harness/agent/explorer.py)（只读 3 工具白名单、独立上下文、8 步上限、JSON 报告路径/行号强校验、事件流与父任务费用熔断联动）及 [tests/test_explorer.py](../tests/test_explorer.py)，并顺手补齐了 `DockerSandboxRuntime` / `LocalWorkspaceRuntime` 的文件路径穿越防护（`_workspace_file`）；全套测试增至 **60/60 通过**、`ruff` **0 告警**。
+- **实验结果评价（关键结论：零触发空转，尚未测出 Explorer 真实收益）**：
+
+| 实验组 | 30 题 Pass@1 | 26 题去噪 | `explorer_calls` | 缓存命中率 | 30 题费用 | 空补丁 / 循环 | 对比全前缀基线 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `ablation-fullprefix`（基线） | 22/30 (73.3%) | 21/26 (80.8%) | 0 | 97.68% | ¥8.02 | 0 / 0 | 基准 |
+| `day5/explorer-30` | 22/30 (73.3%) | 21/26 (80.8%) | **0（0/30 题）** | 94.92% | ¥9.22 | 0 / 0 | +1 (`pytest-7324`) / -1 (`matplotlib-25960`)，纯随机波动 |
+| `day5/hard6`（6 题定向） | 1/6 (16.7%) | — | **0（0/6 题）** | — | — | 0 / 0 | 仅 `django-13401` 通过；`matplotlib-25960`（F2P 1/1, P2P 挂 7）与 `sympy-14248`（F2P 2/2, P2P 挂 1）均死于回归 |
+
+### <a id="fix-026"></a>FIX-026 · `explore_codebase` 在 30 题中触发率为 `0/30`（空转消融）
+
+- **状态**：`IN_PROGRESS` | **优先级**：`P0` | **类别**：Harness / Explorer | **目标阶段**：Week 3 Day 5 补修
+- **相关位置**：`src/harness/agent/explorer.py`（L75–L105）、`src/harness/agent/controller.py`（L61–L66、L148–L166）、`scripts/run_agent_batch.py`
+- **现象与证据**：
+  - `runs/week3/day5/comparison.json` 显示 `explorer_calls=0`、`explorer_steps=0`、`explorer_reports=0`；扫描 30 条轨迹文件 `explore_codebase` 出现次数为 `0/30`。
+  - 额外注册 `explore_codebase` 工具却从未被调用，反使缓存命中率从 `97.68%` 略降至 `94.92%`、费用从 `¥8.02` 增至 `¥9.22`。
+- **根因**：
+  1. 主 Agent 自身已具备 `search_code` + 300 行 `view_file` + 全前缀记忆，且 `DEFAULT_SYSTEM_PROMPT` 第 2 条明确引导直接并行调用 `search_code`/`view_file`，文末一句软提示无法改变模型工具选择习惯；
+  2. `Explorer.__init__` 向 `build_default_tool_registry` 传入了空的 `repo_map_query=""`，未能把父任务问题描述作为子 Agent `get_repo_map` 的默认种子。
+- **建议修复**：
+  1. 新增 **`--explorer-mode preflight|tool`**：
+     - **`preflight`（推荐主推消融）**：主 Agent 首轮之前自动运行 1 次只读 Explorer（输入 `problem_statement`，上限 6~8 步），产出结构化「根因候选 + 兄弟子类/调用方影响面 + 关联测试文件」，作为静态初始上下文注入主 Agent——100% 保证触发、零主对话探索污染、且保持主 Agent 97%+ 全前缀缓存；
+     - **`tool`（按需委派增强）**：将 `explore_codebase` 引导前置到系统提示核心流程（明确要求在编辑共享基类/多子类代码前先委派影响面审计），并把父任务 `task_prompt` 透传给 `Explorer` 作为 `repo_map_query` 种子。
+  2. 优化子 Agent 格式容错与超时控制，在 `hard6`（6 题）先跑小规模验证确认触发率与收益后再跑全量 30 题。
+- **验收标准**：`preflight` 触发率 100%（或 `tool` 模式触发率 ≥ 40%），`hard6` 实测较 `1/6` 明确提升，30 题消融真正测出 Explorer 独立贡献。
+- 已实现两种模式，父任务描述为仓库图提供查询种子。真实试跑确认探索在父任务第 0 步触发。网关曾在读预算用尽后返回伪工具调用文本，已用独立 JSON 报告请求解决，并在原失败轨迹的读取结果上验证行号证据。新版六题采用独立目录，只有在先导结果优于历史与同配置对照时才启动 30 题实测。 [复验日志](../runs/week3/day5/preflight-v3.log)
+
+---
+
+### <a id="fix-027"></a>FIX-027 · `matplotlib-25960` 与 `sympy-14248` 目标 F2P 全过却死于 P2P 回归
+
+- **状态**：`IN_PROGRESS` | **优先级**：`P1` | **类别**：Harness / Verification | **目标阶段**：Week 3 Day 5 ~ Day 6
+- **相关位置**：`runs/week3/day5/hard6-score/summary.json`、`src/harness/context/manager.py`、`src/harness/eval/selector.py`（Day 6 待建）
+- **现象与证据**：
+  - `day5/hard6-score` 中：`matplotlib__matplotlib-25960` 目标 F2P **1/1 全过**，但 **7 个 P2P 回归失败**；`sympy__sympy-14248` 目标 F2P **2/2 全过**，但 **1 个 P2P 回归失败**。
+  - 加上 Day 3/4 数据，剩余干净硬骨头已收敛为两类：① **多点遗漏**（`django-13212` F2P 3/5、`matplotlib-26466`、`pytest-10356`）；② **修对但引入回归**（`matplotlib-25960`、`sympy-14248`）。
+- **根因**：
+  - 模型在验证阶段常仅运行单个复现脚本或 `-k` 单用例，未运行修改文件对应测试模块的完整套件，导致隐性 P2P 回归漏网。
+- **建议修复**：
+  1. 在系统提示词验证规则中明确要求：提交前除跑通目标复现外，**必须运行被修改文件对应的完整既有测试模块**（禁止只跑单个 `-k` 用例即提交）；
+  2. 在 Day 6 的 **Best-of-3 + 独立 Sandbox Verifier** 中，把「修改文件关联模块的既有测试零回归」作为核心硬筛选条件，自动淘汰引入 P2P 回归的候选补丁。
+- **验收标准**：`matplotlib-25960`、`sympy-14248` 回归清零并转化为官方 PASS，30 题冲击 ≥ 23/30（去噪 ≥ 22/26 = 84.6%）。
+- 提示要求先确认复现，再按改动源码运行完整相关既有模块。候选筛选在两个独立工作树中比较补丁前后的模块失败清单。筛选阶段只读取仓库内代码和测试。真实 Matplotlib 旧候选因 7 项新增失败被淘汰，选出的替代补丁通过官方评分。SymPy 已接入镜像自带的原生测试器，定向复评另存。 [候选筛选](../scripts/select_verified_patches.py) · [Matplotlib 评分](../runs/week3/day5/regression-selector-score/summary.json) · [复评日志](../runs/week3/day5/regression-selector-native.log)
+
+---
+
+### <a id="fix-028"></a>FIX-028 · `runs/week3/day5/run.sh` 完成后仍持续循环重启
+
+- **状态**：`DONE` | **优先级**：`P1` | **类别**：Eval / Infra | **目标阶段**：Week 3 Day 5 收口
+- **相关位置**：`runs/week3/day5/run.sh`、`runs/week3/day5/run.log`
+- **现象与证据**：
+  - `runs/week3/day5/run.log` 显示 `19:35:21` 已完成全量评分与对比，随后在 `19:35:31`、`19:35:46`、`19:35:51`、`19:36:02`、`19:36:12` 每 ~10 秒反复重启执行 `--resume`。
+- **根因**：
+  - 外层保活机制（如 `launchd` / 守护循环）在脚本正常退出 `0` 后仍在不断重拉，且脚本自身无完成哨兵文件拦截。
+- **建议修复**：
+  1. 排查并卸载/停止针对 `runs/week3/day5/run.sh` 的重复保活任务；
+  2. 后续长跑脚本统一写入 `$day/.done` 完成哨兵与 `flock`/PID 互斥检查，已完成的批跑不再重复拉起。
+- **验收标准**：`ps aux | grep day5` 无残留进程，`run.log` 不再持续增长。
+- 已卸载 `local.coding-harness.week3-day5` 的重复保活。完成批次设置了 `.done`。新入口用系统文件锁避免并发重复执行。已有进程持锁或批次已完成时，入口在读取环境配置前静默退出。原日志大小保持不变。 [可复用入口](../scripts/run_week3_day5.sh)
+
+---
+
+### <a id="fix-029"></a>FIX-029 · 收口并提交 Day 5 Explorer 代码、容器路径安全加固与 60 项测试
+
+- **状态**：`DONE` | **优先级**：`P2` | **类别**：Repo / Git | **目标阶段**：Week 3 Day 5 收口
+- **相关位置**：`src/harness/agent/explorer.py`、`tests/test_explorer.py`、`src/harness/runtime/docker.py`、`src/harness/runtime/local.py` 及相关修改文件（共 11 个文件）
+- **建议修复**：
+  - 完成 `FIX-026`（Explorer 真正触发实测）与 `FIX-028`（停掉重复循环脚本）后，全量跑通 `pytest -v && ruff check src tests scripts && git diff --check`，按代码与文档拆分 Commit 推送双端。
+- **验收标准**：工作区干净，GitHub 与 Gitee 同步到最新 Day 5 里程碑。
+- 代码提交 `b3ca305` 固化了 Explorer、路径边界、候选筛选和任务入口。真实前置触发与独立报告已验证，65 项测试、Ruff 和 `git diff --check` 通过。全量表现仍按 `FIX-026` 和 `FIX-027` 的实测验收。

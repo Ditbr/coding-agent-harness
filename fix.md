@@ -47,6 +47,10 @@
 | [FIX-023](docs/week3-fix.md#fix-023) | P0 | Harness / Context | `DONE` | Week 3 Day 4 收口 | 语义压缩新增 6 轮冷却、旧段 25% 缩减门禁与 65K 安全阀；`sklearn-25102` 压缩 19→2 次、缓存 34.1%→84.8% 并与 `django-13794` 双双恢复 PASS |
 | [FIX-024](docs/week3-fix.md#fix-024) | P1 | Harness / Controller | `DONE` | Week 3 Day 4 收口 | 空文本零工具 `stop` 响应自动纠偏；`pytest-7324` 消除第 5 步空补丁早退（32 步正常产出补丁，缓存 94.7%） |
 | [FIX-025](docs/week3-fix.md#fix-025) | P2 | Harness / RepoMap | `DONE` | Week 3 Day 4 收口 | 强化 `get_repo_map` 基类/多子类场景引导，复验中 `sklearn-25102` 主动调用并通过（触发率 1/4） |
+| [FIX-026](docs/week3-fix.md#fix-026) | P0 | Harness / Explorer | `IN_PROGRESS` | Week 3 Day 5 补修 | 前置探索已实测触发，独立报告请求已通过网关联调，正式六题复验在运行 |
+| [FIX-027](docs/week3-fix.md#fix-027) | P1 | Harness / Verification | `IN_PROGRESS` | Week 3 Day 5~6 | 提示已补齐整模块验证，候选筛选已接入干净沙箱，定向官方验收待完成 |
+| [FIX-028](docs/week3-fix.md#fix-028) | P1 | Eval / Infra | `DONE` | Week 3 Day 5 收口 | 已卸载重复保活，脚本加完成哨兵和进程互斥 |
+| [FIX-029](docs/week3-fix.md#fix-029) | P2 | Repo / Git | `DONE` | Week 3 Day 5 收口 | Explorer、路径边界、候选验证和文档分批固化，65 项测试通过 |
 
 ---
 
