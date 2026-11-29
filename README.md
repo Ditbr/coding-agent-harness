@@ -114,7 +114,10 @@ python scripts/run_swebench_eval.py --dataset data/swebench_verified_30.jsonl \
 | `--with-loop-recovery` | 跳过第一次触发循环保护的调用，建议调整操作，提供 checkpoint 和 rollback。 |
 | `--with-verification` | 用仓库工作树验证业务补丁。`run_test` 和 `run_command` 均可记录测试结果，证据绑定到业务源码差异。提交前清理既有测试修改和新增临时文件。该选项同时启用 pipefail。 |
 | `--with-repomap` | 使用 Tree-sitter Python 解析和 Personalized PageRank 生成仓库图，需安装 `.[repomap]`。 |
-| `--with-compaction` | 保留原任务前缀，在 `--compaction-tokens` 阈值（默认 18,000 个估算 Token）触发时，用结构化摘要压缩历史。轨迹记录压缩前后的估算量。 |
+| `--with-repomap-tool` | 注册只读 `get_repo_map`，按问题描述、查询和焦点文件生成局部仓库图。首次模型请求只包含工具定义与调用指引。 |
+| `--with-compaction` | 达到 `--compaction-tokens` 阈值（默认 65,000 个估算 Token）时单独请求 LLM 汇总旧历史，原样保留最近六轮，带 6 轮冷却与 25% 净缩减门禁。摘要不合格或收益不足时保留完整上下文。 |
+
+默认保留完整消息前缀。将 `HARNESS_KEEP_RECENT_OBSERVATIONS` 设为正数可复现历史滑动遮蔽实验。
 
 `scripts/compare_harness_runs.py` 读取基线和消融组的批跑与评测产物，报告 Pass@1、首次用 `view_file` 或 `edit_file` 命中金标准文件的步数、空补丁数、缓存命中率、Token 和成本。可重复传入 `--variant RUN SCORE` 生成成组对比报告。
 
