@@ -28,8 +28,8 @@
 | [FIX-004](#fix-004) | P1 | Eval / Batch | `DONE` | V0.1 | `run_agent_batch.py` 硬编码封顶步数/费用，且缺少 `--resume` 与并发支持 |
 | [FIX-005](#fix-005) | P1 | Harness / Runtime | `DONE` | V0.2 | 容器 Shell 执行未启用 `pipefail`，管道命令（如 `pytest ... \| tail`）吞掉测试失败退出码 |
 | [FIX-006](#fix-006) | P2 | Harness / ACI | `IN_PROGRESS` | V0.2 / V0.4 | 中等题出现反复改撤空补丁、死循环及局部验证漏回归问题 |
-| [FIX-007](#fix-007) | P2 | Harness / RepoMap | `IN_PROGRESS` | V0.2 | `RepoMapper` 仍为 Python AST 基础版且未接入批跑，需升级 Tree-sitter + PageRank |
-| [FIX-008](#fix-008) | P2 | Harness / Context | `IN_PROGRESS` | V0.3 | `ContextManager.compact()` 未自动触发；Observation Masking 改写早期消息影响 Prompt Cache 前缀 |
+| [FIX-007](#fix-007) | P2 | Harness / RepoMap | `DONE` | V0.2 | 已重构为按需 `get_repo_map` 工具（Tree-sitter + PageRank），30 题零负收益（22/30，去噪 80.8%，攻克 `pytest-10356`） |
+| [FIX-008](#fix-008) | P2 | Harness / Context | `DONE` | V0.3 | 默认全前缀不可变（缓存 97.68%），超长 65K 可选 LLM 语义压缩（保留最近 6 轮 + 6 轮冷却 + 25% 缩减门禁） |
 | [FIX-009](#fix-009) | P3 | Dataset / Eval | `DONE` | V0.1 观察 | 30 题中 `psf__requests` 部分用例依赖公网 `httpbin.org`，需核查隔离环境下的噪声影响 |
 | [FIX-010](#fix-010) | P0 | Repo / Git | `DONE` | V0.1 收口 | 清理重复配置，按执行底座、消融和文档拆分提交 |
 | [FIX-011](#fix-011) | P1 | Eval / Billing | `DONE` | V0.1 收口 | 已核实网关价格（未缓存输入/输出 ¥2/1M、缓存输入 ¥0.2/1M），支持 CNY 环境变量配置与历史对比重算 |
@@ -41,9 +41,12 @@
 | [FIX-017](#fix-017) | P0 | Eval / Integrity | `DONE` | Week 3 Day 4 前 | 推理入口已隔离评测字段，30 题零泄露护栏评测完成（15/30）；后续 `boost-30` 全程零泄露达 21/30 |
 | [FIX-018](#fix-018) | P1 | Harness / Verification | `DONE` | Week 3 Day 4 前 | 清理既有测试或新增临时文件后，未变更的业务源码仍保留验证证据 |
 | [FIX-019](#fix-019) | P1 | Harness / Context | `DONE` | Week 3 Day 5 | 18K 压缩 30 题实测 10/30（证实规则压缩失忆）；改用非破坏性全前缀窗口使缓存达 97.68% 且 Pass@1 达 22/30 |
-| [FIX-020](docs/week3-fix.md#fix-020) | P1 | Eval / Reporting | `TODO` | Week 3 Day 3 收口 | Day 3 报告脚本将已知外网噪声题（`psf__requests-2317`）300s 超时归为阻塞性「评测中断」，导致自动验收误拦 |
-| [FIX-021](docs/week3-fix.md#fix-021) | P1 | Harness / Context | `TODO` | Week 3 Day 4 | 默认 `keep_recent_observations` 仍为 `16`；Day 3 实证 `0`（全前缀不可变）质量/缓存/成本三优，需切换默认策略并将 LLM Compaction 定位为超长安全阀 |
+| [FIX-020](docs/week3-fix.md#fix-020) | P1 | Eval / Reporting | `DONE` | Week 3 Day 3 收口 | 已知噪声题超时单独列出，干净题评测中断仍阻塞验收 |
+| [FIX-021](docs/week3-fix.md#fix-021) | P1 | Harness / Context | `DONE` | Week 3 Day 4 | 默认保留完整前缀，45K 时可选语义压缩并保留最近六轮 |
 | [FIX-022](docs/week3-fix.md#fix-022) | P2 | Harness / Core | `TODO` | Week 3 Day 4~6 | 剩余 4 道双轮未过干净题（`django-13212`/`matplotlib-26466`/`pytest-10356`/`sympy-14248`）与采样波动（`pytest-7324`）的定向攻坚 |
+| [FIX-023](docs/week3-fix.md#fix-023) | P0 | Harness / Context | `DONE` | Week 3 Day 4 收口 | 语义压缩新增 6 轮冷却、旧段 25% 缩减门禁与 65K 安全阀；`sklearn-25102` 压缩 19→2 次、缓存 34.1%→84.8% 并与 `django-13794` 双双恢复 PASS |
+| [FIX-024](docs/week3-fix.md#fix-024) | P1 | Harness / Controller | `DONE` | Week 3 Day 4 收口 | 空文本零工具 `stop` 响应自动纠偏；`pytest-7324` 消除第 5 步空补丁早退（32 步正常产出补丁，缓存 94.7%） |
+| [FIX-025](docs/week3-fix.md#fix-025) | P2 | Harness / RepoMap | `DONE` | Week 3 Day 4 收口 | 强化 `get_repo_map` 基类/多子类场景引导，复验中 `sklearn-25102` 主动调用并通过（触发率 1/4） |
 
 ---
 

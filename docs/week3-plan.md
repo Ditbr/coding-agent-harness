@@ -57,15 +57,15 @@ Day 3 四组官方评测、拆因报告与复盘已完成（26 道干净题 100%
 
 ### Day 4：按需 `get_repo_map` 工具（闭环 `FIX-007`）+ LLM 语义级 Compaction（闭环 `FIX-008`）
 
-- [ ] **重构 RepoMap 为按需 ACI 工具（`src/harness/repomap/mapper.py`、`src/harness/tools/aci.py`、`scripts/run_agent_batch.py`）**：
+- [x] **重构 RepoMap 为按需 ACI 工具（`src/harness/repomap/mapper.py`、`src/harness/tools/aci.py`、`scripts/run_agent_batch.py`）**：
   - 注册按需工具 `get_repo_map(focus_files: list[str] = [], query: str = "", max_tokens: int = 1500)`：基于 Tree-sitter 符号定义/引用图 + `focus_files`/`query` 个性化 PageRank 返回局部结构骨架；
   - Step 1 保持零初始地图污染，系统提示词仅用一句话引导模型在跨文件定位困难时按需调用；
   - 批跑脚本新增 `--with-repomap-tool`（与旧静态 `--with-repomap` 解耦），补充单元测试。
-- [ ] **升级 LLM 语义级结构化 Compaction（`src/harness/context/manager.py`、`src/harness/agent/controller.py`）**：
+- [x] **升级 LLM 语义级结构化 Compaction（`src/harness/context/manager.py`、`src/harness/agent/controller.py`）**：
   - 摒弃破坏性正则拼接；当上下文超过长窗口阈值（默认 `45,000` 估算 Token）时，由独立 LLM 请求提炼结构化摘要，强制包含 4 个固定段：`① 关键文件/符号与精确行号`、`② 当前工作树 Diff 摘要`、`③ 已证伪假设（Failed Attempts）`、`④ 剩余待验证边界条件`；
   - 压缩时保留最近 6 轮原始消息不被抹除，防止刚读完代码立刻失忆；
   - 补充 Mock 单元测试覆盖「长对话触发语义压缩 → 保留关键行号与最近 6 轮 → 继续完成修复」。
-- [ ] **30 题验证**：在 `boost` 基础上单测 `--with-repomap-tool` 与 LLM Compaction，确认零负收益并闭环 `FIX-007`、`FIX-008`。
+- [ ] **30 题验证**。以 Day 3 的全前缀 Boost（22/30，去噪 21/26）为基准，单独测试按需 RepoMap 和默认 45K 的语义压缩。记录两组的官方评分、人民币成本、工具调用和压缩事件。后台队列已启动，`FIX-007` 和 `FIX-008` 等待实测。 [运行日志](../runs/week3/day4/run.log)
 
 ---
 
