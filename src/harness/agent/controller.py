@@ -6,6 +6,8 @@ import json
 import uuid
 from dataclasses import dataclass, field
 
+from harness.agent.explorer import TOOL_NAME as EXPLORER_TOOL
+from harness.agent.explorer import Explorer
 from harness.config import HarnessConfig
 from harness.context.manager import DEFAULT_SYSTEM_PROMPT, ContextManager
 from harness.events.schema import Action, Event, EventType, Observation, TokenUsage
@@ -41,17 +43,30 @@ class AgentController:
         event_stream: EventStream | None = None,
         context: ContextManager | None = None,
         config: HarnessConfig | None = None,
+        *,
+        enable_explorer: bool = False,
+        explorer_mode: str | None = None,
     ) -> None:
         self.llm = llm
         self.runtime = runtime
         self.tools = tools
         self.event_stream = event_stream if event_stream is not None else EventStream()
         self.config = config if config is not None else HarnessConfig()
+        self.explorer_mode = explorer_mode or ("tool" if enable_explorer else None)
+        if self.explorer_mode not in {None, "preflight", "tool"}:
+            raise ValueError("Explorer mode must be preflight or tool")
         system_prompt = DEFAULT_SYSTEM_PROMPT
         if self.tools.has("get_repo_map"):
             system_prompt += (
                 "\nUse get_repo_map on demand before editing a base class, shared helper, or multi-file issue "
                 "to enumerate sibling subclasses, callers, and cross-file references so no related path is missed.\n"
+            )
+        if self.explorer_mode == "tool":
+            system_prompt = system_prompt.replace(
+                "Operating discipline:\n",
+                "Operating discipline:\n"
+                "Before editing shared base classes, helpers, or sibling implementations, call explore_codebase "
+                "to audit callers, subclasses, and related tests. Verify its evidence before editing.\n",
             )
         self.context = context if context is not None else ContextManager(system_prompt, config=self.config.context)
 
@@ -113,8 +128,6 @@ class AgentController:
         initial_user = task_prompt
         if repo_map:
             initial_user = f"{task_prompt}\n\n## Repository Map\n```text\n{repo_map}\n```"
-        self.context.add_user_message(initial_user)
-
         self.event_stream.publish(Event(
             run_id=rid,
             instance_id=instance_id,
@@ -134,9 +147,47 @@ class AgentController:
         had_successful_edit = False
         recovered_signatures: dict[str, int] = {}
         consecutive_empty_stops = 0
-        tool_schemas = self.tools.schemas()
+        tools = self.tools
+        explorer_step = 0
+        explorer_call_id = "explorer-preflight"
+        if self.explorer_mode:
+            def record_exploration(
+                event_type: EventType, child_step: int, payload: dict, usage: TokenUsage | None,
+            ) -> None:
+                nonlocal total_cost, total_prompt, total_cached, total_completion
+                if usage is not None:
+                    total_cost += usage.cost_usd
+                    total_prompt += usage.prompt_tokens
+                    total_cached += usage.cached_tokens
+                    total_completion += usage.completion_tokens
+                self.event_stream.publish(Event(
+                    rid, instance_id, explorer_step, event_type,
+                    {**payload, "parent_call_id": explorer_call_id, "explorer_step": child_step,
+                     "mode": self.explorer_mode}, usage=usage,
+                ))
+
+            explorer = Explorer(
+                self.llm, self.runtime, record_exploration,
+                lambda: self.config.max_cost_usd - total_cost,
+                self.config.context.repo_map_max_tokens, repo_map_query=task_prompt,
+            )
+            if self.explorer_mode == "tool":
+                tools = tools.with_tool(explorer.tool_spec())
+            else:
+                report = explorer.explore(task_prompt[:8000])
+                if report.status == "ok":
+                    initial_user += (
+                        "\n\nRead-only preflight evidence. Verify these findings against the repository "
+                        "before editing.\n" + report.content
+                    )
+        self.context.add_user_message(initial_user)
+        tool_schemas = tools.schemas()
 
         for step in range(1, self.config.max_steps + 1):
+            if total_cost >= self.config.max_cost_usd:
+                status = "budget_exceeded"
+                summary = f"Stopped: cost ${total_cost:.4f} reached ceiling ${self.config.max_cost_usd:.4f}."
+                break
             steps_taken = step
             if self.context.should_compact(tool_schemas):
                 if usage := self._compact_context(rid, instance_id, step, tool_schemas):
@@ -221,6 +272,7 @@ class AgentController:
             remaining_steps = self.config.max_steps - step
             num_calls = len(response.tool_calls)
             for tc_idx, tc in enumerate(response.tool_calls):
+                explorer_step, explorer_call_id = step, tc.call_id
                 action = Action(tool=tc.name, args=tc.arguments, call_id=tc.call_id, thought=response.content)
                 self.event_stream.publish(Event(
                     run_id=rid,
@@ -269,7 +321,7 @@ class AgentController:
                         call_id=tc.call_id,
                     )
                 else:
-                    obs = self.tools.execute(tc.name, tc.arguments, call_id=tc.call_id)
+                    obs = tools.execute(tc.name, tc.arguments, call_id=tc.call_id)
                 if tc.name == "edit_file" and obs.status == "ok":
                     had_successful_edit = True
                 if not obs.metadata.get("finished") and tc_idx == num_calls - 1:
@@ -283,13 +335,18 @@ class AgentController:
                     payload=obs.to_dict(),
                 ))
 
+                if tc.name == EXPLORER_TOOL and total_cost >= self.config.max_cost_usd:
+                    status = "budget_exceeded"
+                    summary = f"Stopped: cost ${total_cost:.4f} reached ceiling ${self.config.max_cost_usd:.4f}."
+                    break
+
                 if obs.metadata.get("finished"):
                     status = "finished"
                     summary = str(obs.metadata.get("summary", ""))
                     finished_flag = True
                     break
 
-            if finished_flag or loop_flag:
+            if finished_flag or loop_flag or status == "budget_exceeded":
                 break
 
         patch = self.runtime.git_diff()

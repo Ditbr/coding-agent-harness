@@ -69,6 +69,8 @@ class LocalWorkspaceRuntime(SandboxRuntime):
 
     def read_file(self, rel_path: str) -> str:
         target = self._resolve_safe(rel_path)
+        if not target.is_file():
+            raise FileNotFoundError(rel_path)
         return target.read_text(encoding="utf-8")
 
     def write_file(self, rel_path: str, content: str) -> None:

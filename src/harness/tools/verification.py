@@ -164,11 +164,13 @@ def _decode_git_path(raw: str) -> str:
 @dataclass
 class PatchChanges:
     source: str = ""
+    source_paths: set[str] = field(default_factory=set)
+    non_source_paths: set[str] = field(default_factory=set)
     existing_tests: set[str] = field(default_factory=set)
     new_artifacts: set[str] = field(default_factory=set)
 
 
-def _patch_changes(patch: str) -> PatchChanges:
+def patch_changes(patch: str) -> PatchChanges:
     """Classify diff sections by their workspace paths, before any hunk content."""
     changes = PatchChanges()
     source = []
@@ -187,6 +189,10 @@ def _patch_changes(patch: str) -> PatchChanges:
                 paths.update(_decode_git_path(name)[2:] for name in names.groups() if name)
         for name in paths:
             path = PurePosixPath(name)
+            if _is_source_path(path):
+                changes.source_paths.add(name)
+            else:
+                changes.non_source_paths.add(name)
             if added and _is_artifact(path):
                 changes.new_artifacts.add(name)
             elif not added and _is_test_path(path):
@@ -212,7 +218,7 @@ class VerificationGate:
     def _execute_test(
         self, command: str, targets: tuple[str, ...], timeout: int,
     ) -> tuple[CommandResult, dict]:
-        source = _patch_changes(self.runtime.git_diff()).source
+        source = patch_changes(self.runtime.git_diff()).source
         result = self.runtime.run_command(command, timeout=timeout)
         output = result.combined_output
         failed = bool(TEST_FAILURE.search(output))
@@ -231,7 +237,7 @@ class VerificationGate:
                     self.verified_patch = None
             elif passed:
                 outcome = "passed"
-                if source and source == _patch_changes(self.runtime.git_diff()).source:
+                if source and source == patch_changes(self.runtime.git_diff()).source:
                     self.verified_patch = self.patch_digest(source)
         return result, {
             "test": True,
@@ -275,7 +281,7 @@ class VerificationGate:
         patch = self.runtime.git_diff()
         if not patch.strip():
             return "The working tree has no patch. Apply a fix before finishing."
-        changes = _patch_changes(patch)
+        changes = patch_changes(patch)
         if changes.existing_tests or changes.new_artifacts:
             actions = []
             if changes.existing_tests:

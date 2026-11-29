@@ -21,6 +21,11 @@ class EventType(str, Enum):
     CHECKPOINT = "checkpoint"
     TASK_FINISHED = "task_finished"
     ERROR = "error"
+    EXPLORER_STARTED = "explorer_started"
+    EXPLORER_LLM_RESPONSE = "explorer_llm_response"
+    EXPLORER_ACTION = "explorer_action"
+    EXPLORER_OBSERVATION = "explorer_observation"
+    EXPLORER_FINISHED = "explorer_finished"
 
 
 @dataclass(slots=True)

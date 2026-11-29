@@ -47,6 +47,17 @@ class ToolRegistry:
     def has(self, name: str) -> bool:
         return name in self._tools
 
+    def select(self, *names: str) -> ToolRegistry:
+        selected = ToolRegistry()
+        for name in names:
+            selected.register(self._tools[name])
+        return selected
+
+    def with_tool(self, spec: ToolSpec) -> ToolRegistry:
+        extended = self.select(*self._tools)
+        extended.register(spec)
+        return extended
+
     def execute(self, name: str, arguments: dict[str, Any], call_id: str = "") -> Observation:
         if name not in self._tools:
             available = ", ".join(self._tools.keys())
