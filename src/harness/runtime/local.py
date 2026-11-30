@@ -96,6 +96,20 @@ class LocalWorkspaceRuntime(SandboxRuntime):
         self._checkpoints[label] = diff
         return diff
 
+    def apply_patch(self, patch: str) -> None:
+        if not patch.strip():
+            return
+        proc = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn", "-"],
+            cwd=self.workspace_root,
+            input=patch,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"Failed to apply patch: {proc.stderr.strip()}")
+
     def rollback(self, label: str) -> None:
         if label not in self._checkpoints:
             raise KeyError(f"Unknown checkpoint: {label}")
@@ -104,13 +118,7 @@ class LocalWorkspaceRuntime(SandboxRuntime):
             raise RuntimeError(f"Failed to reset working tree: {reset_res.combined_output}")
         saved_patch = self._checkpoints[label]
         if saved_patch.strip():
-            proc = subprocess.run(
-                ["git", "apply", "--whitespace=nowarn", "-"],
-                cwd=self.workspace_root,
-                input=saved_patch,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            if proc.returncode != 0:
-                raise RuntimeError(f"Failed to restore checkpoint '{label}': {proc.stderr}")
+            try:
+                self.apply_patch(saved_patch)
+            except RuntimeError as exc:
+                raise RuntimeError(f"Failed to restore checkpoint '{label}': {exc}") from exc

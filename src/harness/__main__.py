@@ -1,61 +1,214 @@
-"""CLI entry point for coding-agent-harness."""
+"""Full-featured CLI entry point for coding-agent-harness."""
 
 from __future__ import annotations
 
 import argparse
 import sys
+from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
-from harness.agent.controller import AgentController
+from harness.agent.controller import AgentController, AgentRunResult
 from harness.config import HarnessConfig
+from harness.eval.selector import source_candidate
 from harness.events.stream import EventStream, JsonlTrajectoryLogger
 from harness.llm.client import OpenAICompatibleClient
 from harness.repomap.mapper import RepoMapper
+from harness.runtime.base import SandboxRuntime
+from harness.runtime.docker import DockerSandboxRuntime
 from harness.runtime.local import LocalWorkspaceRuntime
 from harness.tools.aci import build_default_tool_registry
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="coding-harness", description="Repo-level Coding Agent Harness CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_map = sub.add_parser("repomap", help="Generate an AST repository skeleton map")
+    p_map = sub.add_parser("repomap", help="Generate a ranked Tree-sitter + PageRank repository map")
     p_map.add_argument("--repo", type=Path, default=Path("."), help="Path to local repository")
+    p_map.add_argument("--query", type=str, default="", help="Keywords or issue summary to personalize ranking")
+    p_map.add_argument("--focus", action="append", default=[], help="Focus file path (repeatable)")
     p_map.add_argument("--max-tokens", type=int, default=1500)
+    p_map.add_argument("--ast-only", action="store_true", help="Use lightweight stdlib AST fallback instead of PageRank")
 
-    p_solve = sub.add_parser("solve", help="Run the agent against a local repository and task prompt")
-    p_solve.add_argument("--repo", type=Path, required=True, help="Path to target Git repository")
+    p_solve = sub.add_parser("solve", help="Run the agent against a local or Docker repository")
+    p_solve.add_argument("--backend", choices=("local", "docker"), default="local")
+    p_solve.add_argument("--repo", type=Path, help="Path to target Git repository (required for local backend)")
+    p_solve.add_argument("--image", type=str, help="Docker image (required for docker backend)")
+    p_solve.add_argument("--workdir", type=str, default="/testbed", help="Container working directory")
+    p_solve.add_argument("--platform", type=str, default=None, help="Optional Docker platform (e.g. linux/amd64)")
+    p_solve.add_argument("--base-commit", type=str, default=None, help="Optional expected Git base commit")
     p_solve.add_argument("--task", type=str, required=True, help="Issue description or CI failure prompt")
     p_solve.add_argument("--instance-id", type=str, default="local")
-    p_solve.add_argument("--with-repomap", action="store_true", help="Attach AST repo map to initial prompt")
+    p_solve.add_argument("--thinking", choices=("", "disabled", "enabled"), default=None)
+    p_solve.add_argument("--max-steps", type=int, default=None)
+    p_solve.add_argument("--max-cost", type=float, default=None)
+    p_solve.add_argument("--pipefail", action=argparse.BooleanOptionalAction, default=True)
+    p_solve.add_argument("--with-loop-recovery", action="store_true")
+    p_solve.add_argument("--with-verification", action="store_true")
+    p_solve.add_argument("--with-repomap", action="store_true", help="Attach static RepoMap to initial prompt")
+    p_solve.add_argument("--with-repomap-tool", action="store_true", help="Register on-demand get_repo_map tool")
+    p_solve.add_argument("--with-explorer", action="store_true", help="Enable on-demand read-only Explorer tool")
+    p_solve.add_argument("--explorer-mode", choices=("preflight", "tool"), default=None)
+    p_solve.add_argument("--with-compaction", action="store_true")
+    p_solve.add_argument("--compaction-tokens", type=int, default=None)
+    p_solve.add_argument("--best-of", type=int, default=1, help="Run K independent attempts and select the best patch")
+    p_solve.add_argument("--output-patch", type=Path, default=None, help="Optional file path to write final git diff")
+    return parser
 
+
+def _make_runtime(args: argparse.Namespace, cfg: HarnessConfig) -> SandboxRuntime:
+    if args.backend == "docker":
+        return DockerSandboxRuntime(
+            image=args.image,
+            workdir=args.workdir,
+            config=cfg.sandbox,
+            host_mount=str(args.repo.resolve()) if args.repo else None,
+            platform=args.platform,
+            base_commit=args.base_commit,
+        )
+    return LocalWorkspaceRuntime(args.repo, config=cfg.sandbox)
+
+
+def _select_best_attempt(attempts: list[tuple[int, AgentRunResult, str]]) -> tuple[int, AgentRunResult, str]:
+    """Select the strongest attempt from Best-of-K CLI runs using clean source patches & consensus."""
+    valid = [(idx, res, patch) for idx, res, patch in attempts if patch.strip()]
+    if not valid:
+        return attempts[0]
+    counts = Counter(patch for _, _, patch in valid)
+    return min(
+        valid,
+        key=lambda item: (
+            item[1].status != "finished",
+            -counts[item[2]],
+            len(item[2]),
+            item[0],
+        ),
+    )
+
+
+def _run_repomap(args: argparse.Namespace) -> int:
+    with LocalWorkspaceRuntime(args.repo) as rt:
+        mapper = RepoMapper(rt)
+        if args.ast_only:
+            print(mapper.build_map(focus_files=args.focus or None, max_tokens=args.max_tokens))
+        else:
+            try:
+                print(mapper.build_ranked_map(
+                    query=args.query, focus_files=args.focus or None, max_tokens=args.max_tokens,
+                ))
+            except RuntimeError:
+                print(mapper.build_map(focus_files=args.focus or None, max_tokens=args.max_tokens))
+    return 0
+
+
+def _run_solve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    if args.backend == "local" and not args.repo:
+        parser.error("--repo is required when --backend=local")
+    if args.backend == "docker" and not args.image:
+        parser.error("--image is required when --backend=docker")
+    if args.best_of < 1:
+        parser.error("--best-of must be at least 1")
+    if args.max_steps is not None and args.max_steps < 1:
+        parser.error("--max-steps must be positive")
+    if args.max_cost is not None and args.max_cost <= 0:
+        parser.error("--max-cost must be positive")
+
+    cfg = HarnessConfig.from_env()
+    if not cfg.llm.api_key:
+        print("Error: LLM_API_KEY is not set. Copy .env.example and export LLM_API_KEY first.", file=sys.stderr)
+        return 2
+
+    cfg.sandbox.backend = args.backend
+    cfg.sandbox.pipefail = args.pipefail
+    if args.max_steps is not None:
+        cfg.max_steps = args.max_steps
+    if args.max_cost is not None:
+        cfg.max_cost_usd = args.max_cost
+    if args.thinking is not None:
+        cfg.llm.thinking = args.thinking
+    cfg.recover_tool_loops = args.with_loop_recovery
+    cfg.context.auto_compact = args.with_compaction
+    if args.compaction_tokens is not None:
+        cfg.context.compaction_trigger_tokens = args.compaction_tokens
+    explorer_mode = args.explorer_mode or ("tool" if args.with_explorer else None)
+
+    attempts: list[tuple[int, AgentRunResult, str]] = []
+    for attempt in range(1, args.best_of + 1):
+        attempt_llm_cfg = replace(
+            cfg.llm,
+            temperature=0.0 if attempt == 1 else max(cfg.llm.temperature, 0.4),
+        )
+        attempt_cfg = replace(cfg, llm=attempt_llm_cfg)
+        attempt_id = args.instance_id if args.best_of == 1 else f"{args.instance_id}-attempt-{attempt}"
+        with _make_runtime(args, attempt_cfg) as rt:
+            checkpoint_label = None
+            if args.backend == "local" and args.best_of > 1:
+                checkpoint_label = f"cli-best-of-{attempt}"
+                rt.checkpoint(checkpoint_label)
+            try:
+                stream = EventStream()
+                traj_path = attempt_cfg.trajectories_dir / f"{attempt_id}.jsonl"
+                stream.subscribe(JsonlTrajectoryLogger(traj_path))
+                repo_name = args.repo.name if args.repo else (args.image or args.instance_id)
+                tools = build_default_tool_registry(
+                    rt,
+                    enable_verification=args.with_verification,
+                    repo=repo_name,
+                    repo_map_query=args.task if args.with_repomap_tool else None,
+                    repo_map_max_tokens=attempt_cfg.context.repo_map_max_tokens,
+                )
+                llm = OpenAICompatibleClient(attempt_cfg.llm)
+                repo_map = ""
+                if args.with_repomap:
+                    mapper = RepoMapper(rt)
+                    try:
+                        repo_map = mapper.build_ranked_map(
+                            query=args.task, max_tokens=attempt_cfg.context.repo_map_max_tokens,
+                        )
+                    except RuntimeError:
+                        repo_map = mapper.build_map(max_tokens=attempt_cfg.context.repo_map_max_tokens)
+                controller = AgentController(
+                    llm=llm,
+                    runtime=rt,
+                    tools=tools,
+                    event_stream=stream,
+                    config=attempt_cfg,
+                    explorer_mode=explorer_mode,
+                )
+                result = controller.run(task_prompt=args.task, instance_id=attempt_id, repo_map=repo_map)
+                cleaned_patch, _ = source_candidate(result.patch)
+                attempts.append((attempt, result, cleaned_patch))
+            finally:
+                if checkpoint_label is not None:
+                    rt.rollback(checkpoint_label)
+
+    best_idx, best_result, best_patch = _select_best_attempt(attempts)
+    if args.backend == "local" and args.best_of > 1 and best_patch.strip():
+        with _make_runtime(args, cfg) as rt:
+            rt.apply_patch(best_patch)
+    if args.output_patch is not None:
+        args.output_patch.parent.mkdir(parents=True, exist_ok=True)
+        args.output_patch.write_text(best_patch, encoding="utf-8")
+
+    tag = f" best={best_idx}/{args.best_of}" if args.best_of > 1 else ""
+    print(
+        f"[{best_result.status}]{tag} steps={best_result.steps} "
+        f"cost=${best_result.total_cost_usd:.4f} patch_chars={len(best_patch)}"
+    )
+    print(best_result.summary)
+    if best_patch:
+        print("\n--- Generated Git Diff ---\n" + best_patch)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
-
     if args.command == "repomap":
-        with LocalWorkspaceRuntime(args.repo) as rt:
-            print(RepoMapper(rt).build_map(max_tokens=args.max_tokens))
-        return 0
-
+        return _run_repomap(args)
     if args.command == "solve":
-        cfg = HarnessConfig.from_env()
-        if not cfg.llm.api_key:
-            print("Error: LLM_API_KEY is not set. Copy .env.example and export LLM_API_KEY first.", file=sys.stderr)
-            return 2
-        with LocalWorkspaceRuntime(args.repo, config=cfg.sandbox) as rt:
-            stream = EventStream()
-            traj_path = cfg.trajectories_dir / f"{args.instance_id}.jsonl"
-            stream.subscribe(JsonlTrajectoryLogger(traj_path))
-            tools = build_default_tool_registry(rt)
-            llm = OpenAICompatibleClient(cfg.llm)
-            repo_map = RepoMapper(rt).build_map(max_tokens=cfg.context.repo_map_max_tokens) if args.with_repomap else ""
-            controller = AgentController(llm=llm, runtime=rt, tools=tools, event_stream=stream, config=cfg)
-            result = controller.run(task_prompt=args.task, instance_id=args.instance_id, repo_map=repo_map)
-            print(f"[{result.status}] steps={result.steps} cost=${result.total_cost_usd:.4f} trajectory={traj_path}")
-            print(result.summary)
-            if result.patch:
-                print("\n--- Generated Git Diff ---\n" + result.patch)
-        return 0
-
+        return _run_solve(args, parser)
     return 1
 
 
