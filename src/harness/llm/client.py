@@ -129,7 +129,8 @@ class OpenAICompatibleClient(LLMClient):
         return self._chat(messages, tools, self.config.thinking, self.config.max_tokens)
 
     def chat_report(self, messages: list[dict[str, Any]]) -> LLMResponse:
-        thinking = "disabled" if self.config.thinking else ""
+        # The gateway rejects disabled thinking for GLM-5.3-Flash.
+        thinking = "disabled" if self.config.thinking and self.config.model != "glm-5.3-flash" else ""
         return self._chat(messages, None, thinking, min(self.config.max_tokens, 4096))
 
     def _chat(
