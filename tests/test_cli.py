@@ -129,3 +129,64 @@ def test_cli_solve_requires_repo_or_image_per_backend():
         cli.main(["solve", "--backend", "local", "--task", "x"])
     with pytest.raises(SystemExit):
         cli.main(["solve", "--backend", "docker", "--task", "x"])
+
+
+def test_local_best_of_preserves_user_changes_and_exports_new_source(monkeypatch, tmp_path):
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setenv("HARNESS_TRAJECTORIES_DIR", str(tmp_path / "traj"))
+    repo = _init_repo(tmp_path / "repo")
+    original = (repo / "app.py").read_text(encoding="utf-8")
+    (repo / "app.py").write_text(original + "# staged\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
+    (repo / "app.py").write_text(original + "# staged\n# unstaged\n", encoding="utf-8")
+    (repo / "draft.py").write_text("# user draft\n", encoding="utf-8")
+    (repo / ".git" / "info" / "exclude").write_text("*.cache\n", encoding="utf-8")
+    (repo / "user.cache").write_text("user cache\n", encoding="utf-8")
+    staged_before = subprocess.check_output(["git", "diff", "--cached"], cwd=repo)
+    unstaged_before = subprocess.check_output(["git", "diff"], cwd=repo)
+    new_source = "VALUES = [\n" + "    'complete patch data',\n" * 500 + "]\n"
+    attempts = []
+
+    def fake_controller_cls(runtime, **kwargs):
+        def run(**kwargs):
+            assert runtime.read_file("draft.py") == "# user draft\n"
+            assert runtime.read_file("app.py") == original + "# staged\n# unstaged\n"
+            assert runtime.git_diff() == ""
+            attempts.append(kwargs["instance_id"])
+            if len(attempts) == 1:
+                (repo / "draft.py").unlink()
+                runtime.write_file("app.py", "# losing attempt\n")
+                runtime.write_file("discard.py", "# losing attempt\n")
+                subprocess.run(["git", "add", "app.py", "discard.py"], cwd=repo, check=True)
+                status = "max_steps"
+            else:
+                assert not runtime.file_exists("discard.py")
+                assert subprocess.check_output(["git", "diff", "--cached"], cwd=repo) == staged_before
+                runtime.write_file("new_module.py", new_source)
+                status = "finished"
+            return AgentRunResult(
+                run_id="test", instance_id=kwargs["instance_id"], status=status, summary="test",
+                steps=1, total_cost_usd=0, total_prompt_tokens=0, total_cached_tokens=0,
+                total_completion_tokens=0, patch=runtime.git_diff(),
+            )
+
+        return Mock(run=run)
+
+    monkeypatch.setattr(cli, "AgentController", fake_controller_cls)
+    monkeypatch.setattr(cli, "OpenAICompatibleClient", Mock())
+    patch_out = tmp_path / "winner.diff"
+    assert cli.main([
+        "solve", "--repo", str(repo), "--task", "add a module",
+        "--best-of", "2", "--output-patch", str(patch_out),
+    ]) == 0
+
+    patch = patch_out.read_text(encoding="utf-8")
+    assert (repo / "new_module.py").read_text(encoding="utf-8") == new_source
+    assert patch.count("+    'complete patch data',\n") == 500
+    assert patch.count("diff --git ") == 1
+    assert "new_module.py" in patch
+    assert (repo / "draft.py").read_text(encoding="utf-8") == "# user draft\n"
+    assert (repo / "user.cache").read_text(encoding="utf-8") == "user cache\n"
+    assert not (repo / "discard.py").exists()
+    assert subprocess.check_output(["git", "diff", "--cached"], cwd=repo) == staged_before
+    assert subprocess.check_output(["git", "diff"], cwd=repo) == unstaged_before

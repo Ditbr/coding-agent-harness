@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -17,7 +19,8 @@ class LocalWorkspaceRuntime(SandboxRuntime):
     def __init__(self, workspace_root: Path | str, config: SandboxConfig | None = None) -> None:
         self.workspace_root = Path(workspace_root).resolve()
         self.config = config or SandboxConfig(backend="local")
-        self._checkpoints: dict[str, str] = {}
+        self._checkpoints: dict[str, tuple[str, str]] = {}
+        self._patch_base: str | None = None
 
     def start(self) -> None:
         if not self.workspace_root.exists():
@@ -87,38 +90,60 @@ class LocalWorkspaceRuntime(SandboxRuntime):
     def list_files(self, rel_dir: str = ".") -> list[str]:
         return list(workspace_files(self.workspace_root, self._resolve_safe(rel_dir)))
 
-    def git_diff(self) -> str:
-        res = self.run_command("git diff", timeout=30)
-        return res.stdout
+    def _git(self, *args: str, index: Path | None = None, stdin: bytes = b"", required: bool = True) -> str:
+        proc = subprocess.run(
+            ["git", *args], cwd=self.workspace_root, capture_output=True, input=stdin,
+            env=None if index is None else {**os.environ, "GIT_INDEX_FILE": str(index)},
+            timeout=30, check=False,
+        )
+        if proc.returncode != 0 and required:
+            raise RuntimeError(f"git {args[0]} failed: {proc.stderr.decode('utf-8', 'replace').strip()}")
+        return proc.stdout.decode("utf-8", "surrogateescape")
 
-    def checkpoint(self, label: str) -> str:
-        diff = self.git_diff()
-        self._checkpoints[label] = diff
-        return diff
+    def _snapshot_worktree(self, index: Path, staged: str) -> str:
+        # Seed from the real index so tracked paths stay tracked even when ignored.
+        self._git("read-tree", staged, index=index)
+        self._git("add", "-A", "--", ".", index=index)
+        return self._git("write-tree", index=index).strip()
+
+    def _diff_snapshot(self, worktree: str) -> str:
+        base = self._patch_base or self._git("rev-parse", "--verify", "HEAD", required=False).strip()
+        if not base:
+            base = self._git("mktree").strip()
+        return self._git("diff", "--binary", "--no-ext-diff", "--no-textconv", base, worktree, "--", ".")
+
+    def git_diff(self) -> str:
+        if not self._git("rev-parse", "--show-toplevel", required=False):
+            return ""
+        with tempfile.TemporaryDirectory() as directory:
+            staged = self._git("write-tree").strip()
+            worktree = self._snapshot_worktree(Path(directory) / "index", staged)
+            return self._diff_snapshot(worktree)
+
+    def checkpoint(self, label: str, *, as_patch_base: bool = False) -> str:
+        with tempfile.TemporaryDirectory() as directory:
+            staged = self._git("write-tree").strip()
+            worktree = self._snapshot_worktree(Path(directory) / "index", staged)
+        self._checkpoints[label] = (staged, worktree)
+        if as_patch_base:
+            self._patch_base = worktree
+            return ""
+        return self._diff_snapshot(worktree)
 
     def apply_patch(self, patch: str) -> None:
-        if not patch.strip():
-            return
-        proc = subprocess.run(
-            ["git", "apply", "--whitespace=nowarn", "-"],
-            cwd=self.workspace_root,
-            input=patch,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"Failed to apply patch: {proc.stderr.strip()}")
+        if patch.strip():
+            self._git("apply", "--whitespace=nowarn", "-", stdin=patch.encode("utf-8", "surrogateescape"))
 
     def rollback(self, label: str) -> None:
         if label not in self._checkpoints:
             raise KeyError(f"Unknown checkpoint: {label}")
-        reset_res = self.run_command("git checkout -- . && git clean -fd", timeout=30)
-        if reset_res.exit_code != 0:
-            raise RuntimeError(f"Failed to reset working tree: {reset_res.combined_output}")
-        saved_patch = self._checkpoints[label]
-        if saved_patch.strip():
-            try:
-                self.apply_patch(saved_patch)
-            except RuntimeError as exc:
-                raise RuntimeError(f"Failed to restore checkpoint '{label}': {exc}") from exc
+        saved_index, saved_worktree = self._checkpoints[label]
+        current_index = self._git("write-tree").strip()
+        with tempfile.TemporaryDirectory() as directory:
+            index = Path(directory) / "index"
+            current_worktree = self._snapshot_worktree(index, current_index)
+            if current_worktree != saved_worktree:
+                # Index attempt-created files so restore can remove paths absent from the checkpoint.
+                self._git("restore", f"--source={saved_worktree}", "--worktree", "--", ".", index=index)
+        if current_index != saved_index:
+            self._git("restore", f"--source={saved_index}", "--staged", "--", ".")
