@@ -5,7 +5,7 @@
 
 ---
 
-## 一、Week 3 问题总览（Day 1 ~ Day 5）
+## 一、Week 3 问题总览（Day 1 ~ Day 6）
 
 | ID | 优先级 | 类别 | 状态 | 阶段 | 问题与修复摘要 |
 | :--- | :---: | :--- | :---: | :---: | :--- |
@@ -25,6 +25,11 @@
 | **`FIX-029`** | P2 | Repo / Git | `DONE` | Day 5 收口 | Explorer、路径边界、候选验证和文档分批固化推送双端（`88d89fb`），65 项测试与 Ruff 全绿 |
 | **`FIX-030`** | P1 | Harness / Explorer | `DONE` | Day 6 前置 | 报告校验失败原因回传，report-only 请求关闭深度思考，字符上限升至 6000，六题实跑 6/6 出报告 |
 | **`FIX-031`** | P0 | Harness / Verification | `IN_PROGRESS` | Day 6 | 已接入零回归与基线失败 → 候选通过两道门禁，30 题官方评测待验证 |
+| **`FIX-032`** | P1 | Infra / Docker | `IN_PROGRESS` | Day 6 后 / Day 7 | Windows `.wslconfig` 已重启生效（`CPUs=24`、`Mem=19.53 GiB`），本地 `.env` 已调至 `4C/4G`；待下轮 6~8 并发官方评测实测验收（及可选 WSL2 本地直连） |
+| **`FIX-033`** | P1 | Harness / Prompt | `IN_PROGRESS` | Day 7 / Week 4 | `run_command` 占总耗时 19.2%（出现 3×121s 卡死、70s 外网超时与顺带跑 30+ 无关模块）；收紧测试范围约束与 `-x` 首错即停 |
+| **`FIX-034`** | P2 | Harness / Runtime | `DONE` | Day 7 / Week 5 | 每次工具调用拉起 `docker` CLI 且同轮只读工具串行执行；升级为复用常驻 Docker SDK 长连接 + 同轮只读工具线程池并发 |
+| **`FIX-035`** | P2 | Eval / Best-of-K | `IN_PROGRESS` | Day 6 收口 / Week 4 | Best-of-3 全量无差别跑 3 路耗时高；引入双门禁早停（Early Exit）与分层采样，省去 30%~50% 冗余采样 |
+| **`FIX-036`** | P0 | Harness / Verification | `IN_PROGRESS` | Day 6 收口 | 双门禁筛选器采用“无法验证即弃权交空补丁（fail-closed）”，致 `archived` 3 候选池 18/30 弃权、12 道原基线 PASS 误杀（10/30，放行精确率 10/12=83.3%）；需改为分层排序与非空兜底 |
 
 ---
 
@@ -314,3 +319,109 @@
 - **验收标准**：在 `sympy-14248`、`matplotlib-25960` 等硬骨头与 30 题全量 Best-of-3 评测中，双门控 Verifier 既拦截 P2P 回归、又拒绝未通过复现验证的半成品补丁，推动 30 题 Pass@1 突破 `22/30`（目标 ≥ `24/30`，去噪 ≥ `23/26`）。
 
 - **实现与验证**：同一份独立复现在干净基线上必须明确失败，在零回归候选上必须全部通过。异常、超时和基线已通过会阻止候选入选。Best-of-3 入口采用两路 full-prefix 和一路 preflight Explorer。两题 Docker 复验中，Matplotlib 拦下有 7 项回归的候选并选中通过复现的候选 3。SymPy 拦下两个回归候选，并因复现失败拒绝零回归的候选 3，最终弃选。两题官方复评 1/2，Matplotlib 通过。30 题官方评测和提分目标待验证。 [批跑入口](../scripts/run_best_of_k.py) · [复现清单](../tests/fixtures/selector_reproducers.json) · [双门禁判定](../runs/week3/day6/fix-030-031/decisions.json) · [官方评分](../runs/week3/day6/fix-030-031/summary.json)
+
+---
+
+## 六、非 API 执行提速与宿主机资源配额优化（`FIX-032` ~ `FIX-035`）
+
+> 性能剖析基线：采样 Day 6 `runs/week3/day6/best-of-3/preflight` 前 19 题真实轨迹（累计墙钟 `10,454.6s`，均单题 `550.2s`）：
+> - **LLM 请求 + 18 RPM 排队**：`72.2%`（主 Agent `65.4%` + Explorer `6.8%`）
+> - **`tool:run_command`**：`19.2%`（`2,012s`，469 次调用，均耗 `4.29s`，最慢 3 次 `121s`）
+> - **轻量读写工具跨隧道开销**：`7.9%`（`821s`，`view_file` 均 `1.86s`、`explorer_observation` 均 `2.07s`、`edit_file` 均 `2.29s`、`search_code` 均 `1.68s`）
+> - **容器启停等其他开销**：`0.7%`
+
+### <a id="fix-032"></a>FIX-032 · Windows 16C32T/32GB 宿主机配额未吃满且跨隧道轻量工具均耗 1.7~2.3s
+
+- **状态**：`IN_PROGRESS` | **优先级**：`P1` | **类别**：Infra / Docker | **目标阶段**：Week 3 Day 6 跑完后 / Day 7
+- **相关位置**：Windows `C:\Users\<USER>\.wslconfig`、`src/harness/config.py`（L59–L68）、`.env`、`scripts/run_swebench_eval.py`
+- **现象与证据**：
+  - 远端 Windows 宿主机为 **16 物理核 / 32 线程 / 32 GB 内存**，但 `docker info` 实测 WSL2 仅分配 **11.68 GiB** 内存；单沙箱容器默认锁死 `SANDBOX_CPU_CORES=2.0`、`SANDBOX_MEMORY_LIMIT=2g`（4 并发仅占 8/32 线程）；
+  - 经 Mac → 阿里云 → Windows SSH 隧道执行 `view_file`/`search_code`/`edit_file` 单次均耗 `1.7~2.3s`（前 19 题累计 `821s`）。
+- **建议修复**：
+  1. 等当前 Day 6 流水线结束后，调整 Windows `.wslconfig` 为 `memory=20GB`、`processors=24`、`swap=4GB`（留 12 GB / 8 线程给宿主机）并执行 `wsl --shutdown` 重启 Docker Desktop；
+  2. 不调 API 的评测与双门禁验证阶段（`run_swebench_eval.py`、`evaluate.py`）将 `--workers` 提升至 **`6 ~ 8`**（吃满 16 物理核与 20 GB 内存，评测耗时减半）；
+  3. Agent 4 并发批跑时，`.env` 单容器配额放宽至 `SANDBOX_CPU_CORES=4.0`、`SANDBOX_MEMORY_LIMIT=4g`；
+  4. 大规模批跑（如 Week 4 50 题）支持直接在 Windows WSL2 本地运行控制脚本直连本机 Docker，将单次工具调用延迟从 `~2.0s` 降至 `~0.15s`。
+- **验收标准**：`docker info` 显示 WSL2 内存约 20 GB，30 题官方评测 6~8 并发稳定无 OOM 且总耗时较 4 并发明显下降。
+
+- **实施与验证**：已提供 Windows 配额脚本和 WSL2 Docker 直连入口。筛选与评分默认 6 并发，WSL2 Agent 入口默认 4 并发、每容器 4 核/4 GB。**2026-11-30 12:23 Windows 已重启生效**：Mac 端经 `win-docker` 实测 `docker info` 返回 **`CPUs=24`、`MemTotal=20,969,086,976`（19.53 GiB，由 11.68 GiB 提升 +67%）、`Running=0`、`Server=29.9.3`**，本地 `.env` 已同步 `SANDBOX_CPU_CORES=4.0`、`SANDBOX_MEMORY_LIMIT=4g`。剩余待下一轮 6~8 并发 30 题官方评测实测验收无 OOM 与耗时收益后结项。 [配额脚本](../scripts/configure_wsl_resources.ps1) · [直连入口](../scripts/wsl_benchmark.sh)
+
+---
+
+### <a id="fix-033"></a>FIX-033 · `run_command` 存在 121s 超时卡死与过度全量测试，占总耗时 19.2%
+
+- **状态**：`IN_PROGRESS` | **优先级**：`P1` | **类别**：Harness / Prompt | **目标阶段**：Week 3 Day 7 / Week 4
+- **相关位置**：`src/harness/context/manager.py`（`DEFAULT_SYSTEM_PROMPT`）、`src/harness/tools/aci.py`
+- **现象与证据**：
+  - Day 6 `preflight` 前 19 题中 `run_command` 累计消耗 `2,012s`（占总耗时 **19.2%**）：
+    - `django__django-13212` 连续 3 次单条 `run_command` 耗时 **`121s`**（共 6 分钟）；
+    - `django__django-13401` 验证阶段一口气运行了 **30+ 个完整 Django 测试模块**；
+    - `psf__requests-1724 / 2931 / 6028` 在断网容器内运行含 `httpbin.org` 的外网测试，4 次卡满 **`69~70s`** 触发强杀。
+- **建议修复**：
+  1. 在系统提示词中细化验证范围纪律：保留「运行修改文件直接对应的完整既有测试模块」（维持 `FIX-027` 零回归防线），但明确**禁止顺带扫几十个无关模块**，优先使用 `-x`（首错即停）快速定位失败，在断网容器内跳过明显依赖公网 DNS/HTTP 的外网用例；
+  2. 为 `run_command` 补充合理的默认超时提示，避免无上限拉长单次等待。
+- **验收标准**：同题集上不损失 P2P 零回归覆盖率的前提下，`run_command` 累计耗时下降 ≥ 30%，消除无意义 120s 级卡死。
+
+- **实施与验证**：提示词把首错诊断和最终完整模块验证分开。离线外网用例要求记录覆盖缺口，同一条命令超时后先缩小范围。工具默认使用运行时配置的秒数并拒绝非正超时。同题集命令累计耗时的降幅待复跑。
+
+---
+
+### <a id="fix-034"></a>FIX-034 · `DockerSandboxRuntime` 每次调用拉起 CLI 子进程且同轮只读工具串行执行
+
+- **状态**：`DONE` | **优先级**：`P2` | **类别**：Harness / Runtime | **目标阶段**：Week 3 Day 7 / Week 5
+- **相关位置**：`src/harness/runtime/docker.py`、`src/harness/agent/controller.py`
+- **现象与证据**：
+  - 每次 `view_file` / `search_code` / `edit_file` 均通过 `subprocess.run(["docker", "exec", ...])` 拉起独立 `docker` CLI 进程并新建连接；
+  - 当 LLM 在同一轮批量发出多个只读 `tool_calls` 时，控制器按顺序串行执行，放大跨隧道延迟。
+- **建议修复**：
+  1. 在 `DockerSandboxRuntime` 支持复用常驻 `docker.DockerClient` 的 HTTP keep-alive 长连接执行 `exec_run`（保留 CLI 回退路径与全部超时/进程组强杀语义）；
+  2. 在 `AgentController` 对同一轮中纯只读工具集合（`view_file`、`search_code`、`get_repo_map`）使用线程池并发执行，并保持返回 `Observation` 与事件流顺序与原始 `tool_calls` 严格一致（确保前缀确定性）。
+- **验收标准**：单测验证并发只读工具返回顺序确定性与异常隔离；远端隧道下批量 5 个 `view_file` 调用墙钟耗时压缩至原来的 `1/3` 以下。
+
+- **实施与验证**：Docker SDK 复用 Engine API 连接，同轮独立只读工具并发，按调用顺序提交观察结果，保持写入和混合轮次串行。真实隧道上五次读取耗时从 CLI 串行 5.084s 降至 SDK 串行 2.636s、SDK 并发 0.722s（约原耗时的 14%，读取内容逐项一致）。真实容器确认标准输出、标准错误、退出码和超时强杀。
+
+---
+
+### <a id="fix-035"></a>FIX-035 · Best-of-K 全量无差别跑满 K 路采样，缺少双门禁早停与分层调度
+
+- **状态**：`IN_PROGRESS` | **优先级**：`P2` | **类别**：Eval / Best-of-K | **目标阶段**：Week 3 Day 6 收口 / Week 4
+- **相关位置**：`scripts/run_best_of_k.py`、`src/harness/eval/selector.py`
+- **现象与证据**：
+  - 当前 Best-of-3 对全部 30 题无差别跑齐 3 路完整 40 步采样（共 90 次 Agent 运行），在单 Key 20 RPM 约束下每多跑 1 路需额外等待 ~1.5 小时，而其中 20+ 题在第 1 路即可高置信通过。
+- **建议修复**：
+  1. 为 `run_best_of_k.py` 新增可选 `--early-exit`（按需分层采样模式）：第 1 路（`fullprefix`）完成后立即跑双门禁验证（独立复现转绿 + 关联模块零回归），已高置信通过的题目直接锁定、跳过第 2/3 路；仅对未通过双门禁或复现未验证的题目自动补跑第 2 路与 `preflight` Explorer 第 3 路；
+  2. 保留全量固定 K 路模式以支持严谨对照消融。
+- **验收标准**：在 30 题 Best-of-3 评测中，开启早停后总采样耗时与费用下降 **30% ~ 50%**，同时最终官方 Pass@1 与全量 K=3 持平。
+
+- **实施与验证**：可选 `--early-exit` 只锁定双门均通过的候选，剩余实例才进入下一路。固定三路模式保留，报告记录各路样本数、费用和累计 Agent 秒数。受控调度测试验证 2 题仅采样 4 次（固定模式 6 次）。按归档池的候选门禁记录回放，预计 60/90 次采样。实跑成本与官方 Pass@1 等效性待验证。
+
+---
+
+### <a id="fix-036"></a>FIX-036 · 双门禁筛选器“无法验证即弃权交空补丁”造成严重误杀（`archived` 仅 `10/30`）
+
+- **状态**：`IN_PROGRESS` | **优先级**：`P0` | **类别**：Harness / Verification | **目标阶段**：Week 3 Day 6 收口
+- **相关位置**：`scripts/select_verified_patches.py`（L67–L97）、`src/harness/eval/selector.py`（L32–L129）、`runs/week3/day6/best-of-3/evaluate.py`、`runs/week3/day6/best-of-3/archived/decisions.json`、`runs/week3/day6/best-of-3/archived/comparison.json`
+- **现象与证据**：
+  - Day 6 `Stage 2/4` 在已归档 3 候选池（`ablation-fullprefix` 22/30 + `day4-repomap-tool` 22/30 + `day5/explorer-30` 22/30）上执行双门禁筛选与官方评分，结果仅 **`10/30（33.3%，去噪 10/26 = 38.5%）`**，较单路 `fullprefix` 基线倒退 12 题。
+  - **高精确率、极低召回率**：筛选器实际放行选出的 **12 题中，官方 PASS 达 10/12（83.3%）**；但其余 **18 题全部因 `selected=None` 被直接输出空补丁（`""`）**，直接扔掉了 12 道原本基线已 PASS 的题目：
+    - **3 题 `independent_reproducer_unavailable`**：自动复现生成失败（`django-13315`、`matplotlib-25311`、`scikit-learn-14496`），`evaluate.py` 直接输出空补丁；
+    - **3 题 `baseline_unverified`**：既有模块基线测试输出被截断、超时或解析返回 `None`（`django-13401`、`matplotlib-25287`、`scikit-learn-25102`），3 个候选全部被拒；
+    - **2 题 `no_existing_test_modules`**：`related_modules()` 文件名启发式未匹配到既有测试模块（`django-13112`、`psf__requests-2931`），3 个候选全部被拒；
+    - **3 题 `reproduction_failed`**：LLM 自动生成的复现脚本本身断言过严或跑偏（`sympy-13372`、`sympy-13551`、`sympy-14531`），把 3 个正确补丁全部毙掉；
+    - **1 题 `pytest-dev__pytest-7205`**：候选 1 命中 `non_source_changes`，候选 2/3 命中 `regression`，最终输出空补丁。
+- **根因**：
+  1. [select_verified_patches.py](../scripts/select_verified_patches.py) 与 [evaluate.py](../runs/week3/day6/best-of-3/evaluate.py) 将双门禁设计为**全阻断一票否决（fail-closed abstention）**——只要自动复现缺失、复现写偏或既有模块启发式/解析异常，就直接丢弃全部非空候选并提交空补丁，把验证器的自身盲区转化成了 100% 必败；
+  2. `selector.py` 在 `no_existing_test_modules` / `baseline_unverified` 时提前返回，连独立复现检查（`reproducers`）都未执行。
+- **建议修复**：
+  1. **分离门禁评估信号**：在 `verify_candidate()` 中将「既有模块零回归状态（`clean` / `unverified` / `regression`）」与「独立复现状态（`passed` / `failed` / `unavailable`）」解耦独立评估，不再因 `no_existing_test_modules` 或 `baseline_unverified` 跳过复现检查；
+  2. **升级为分层排序与非空安全兜底（Tiered Ranking，禁止对存在合法非空候选的题目弃权交空补丁）**：
+     - **Tier 1（最高优先）**：双门全过（零回归 `clean` + 复现 `passed`）；
+     - **Tier 2**：复现 `passed` 且无确认回归（含既有模块 `no_existing_test_modules` / `baseline_unverified`）；
+     - **Tier 3**：既有模块零回归 `clean`（当复现不可用或自动复现未通过时），按跨候选源码路径共识 + 补丁精简度排序；
+     - **Tier 4（安全兜底）**：所有验证器均无法确认（`unverified` / 复现不可用）或全员受限时，优先淘汰已证实 `regression` 的候选，从剩余非空源码候选中按多候选共识与主基线（`candidate 1`）优先级兜底输出，保留全量 `decisions.json` 证据链；
+  3. 同步改进 `selector.py` 对 Django / Matplotlib / scikit-learn 测试输出解析（降低 `baseline_unverified` 比例）与 `related_modules` 召回，并补充单测覆盖 4 级分层排序与非空兜底；
+  4. 代码修复后直接复用已生成的 `archived` 与 `preflight-all` 候选池重跑筛选与官方评分验证。
+- **验收标准**：`archived` 3 候选池官方 Pass@1 消除误杀并达到 **≥ 22/30（去噪 ≥ 21/26）**，`preflight-all` 3 候选池冲击 **≥ 23~24/30（去噪 ≥ 22~23/26）**，0 无故弃权空补丁。
+
+- **实施与验证**：回归和复现信号独立记录。四级排序优先保留验证证据，证据不足时仍择优提交合法源码补丁。Tier 2 在证据打平时优先主候选。混合补丁先剔除非源码段，再对剩余源码重新应用和验证，移除的路径写入判定记录。
+- **官方复评**：归档池与 Preflight 池均提交 30/30 个非空源码补丁，均为 22/30，去噪均为 21/26，最终无基础设施失败。归档池达到门槛，Preflight 池低于 23~24/30 的目标。复评仅重跑变化的预测，其他预测逐条核对一致后复用官方评分。 [归档池判定](../runs/week3/day6/tiered-replay/archived-source-only/decisions.json) · [归档池评分](../runs/week3/day6/tiered-replay/archived-source-only/score/summary.json) · [Preflight 池判定](../runs/week3/day6/tiered-replay/preflight-all-source-only/decisions.json) · [Preflight 池评分](../runs/week3/day6/tiered-replay/preflight-all-source-only/score/summary.json)

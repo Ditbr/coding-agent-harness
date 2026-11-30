@@ -120,20 +120,22 @@ python scripts/run_swebench_eval.py --dataset data/swebench_verified_30.jsonl \
 
 默认保留完整消息前缀。将 `HARNESS_KEEP_RECENT_OBSERVATIONS` 设为正数可复现历史滑动遮蔽实验。
 
-`scripts/select_verified_patches.py` 从最多三份候选预测中选择同时通过既有测试回归检查和正向复现检查的补丁。`--reproducers` 接收按实例 ID 和检查名组织的 JSON，值为基于公开问题描述和干净仓库编写的 Python 源码。每个程序提供 `check() -> bool`，在干净基线上复现问题时返回 `False`，在候选上验证修复时返回 `True`。异常或超时会记为未验证。没有合格候选时输出空补丁，`decisions.json` 保留拒绝原因。[复现清单示例](tests/fixtures/selector_reproducers.json)
+`scripts/select_verified_patches.py` 对最多三份候选预测独立执行既有测试回归检查和正向复现，优先选择两项均通过的补丁。`--reproducers` 接收按实例 ID 和检查名组织的 JSON，值为基于公开问题描述和干净仓库编写的 Python 源码。每个程序提供 `check() -> bool`，在干净基线上复现问题时返回 `False`，在候选上验证修复时返回 `True`。只验证并提交源码 hunks，移除的非源码路径会写入判定记录。异常或超时记为未验证。证据不足时按复现通过、零回归、合法源码补丁依次降级择优，只有没有可选源码补丁时才输出空补丁。`decisions.json` 记录各门结果及候选等级。[复现清单示例](tests/fixtures/selector_reproducers.json)
 
 ```bash
 python scripts/run_best_of_k.py --dataset case-set.jsonl --reproducers reproducers.json \
   --output-dir runs/best-of-3 --workers 4
 ```
 
-批跑使用两路 full-prefix 和一路 preflight Explorer，筛选结果写入 `selection/`。官方评分在筛选完成后单独执行。
+批跑使用两路 full-prefix 和一路 preflight Explorer，筛选结果写入 `selection/`。添加 `--early-exit` 后，已通过双门禁的实例直接锁定，后续采样只覆盖其余实例。采样笔数、费用和 Agent 耗时记录在 `selection/sampling.json`。评测和筛选默认使用 6 个 worker，官方评分在筛选完成后单独执行。
 
 `scripts/compare_harness_runs.py` 读取基线和消融组的批跑与评测产物，报告 Pass@1、首次用 `view_file` 或 `edit_file` 命中金标准文件的步数、空补丁数、缓存命中率、Token 和成本。可重复传入 `--variant RUN SCORE` 生成成组对比报告。
 
 评测提供 `--network none`，可用相同 Gold/Empty 对照核查隔离时的行为。先对完整 30 题做默认网络对照，再用其中 5 道 Requests 题做隔离对照。`scripts/audit_swebench_controls.py` 生成逐题记录，`--noise-audit` 可在评分中并列报告原始全量指标和排除有外网故障证据的子集指标。
 
-Windows Docker 隧道端点通过本地 `.env` 或环境变量配置，模板见 [.env.example](.env.example)。
+Windows Docker 隧道端点通过本地 `.env` 或环境变量配置，模板见 [.env.example](.env.example)。 Docker 沙箱默认尝试复用 SDK 连接，可用 `SANDBOX_DOCKER_EXEC=cli` 进行 CLI 对照。
+
+在 Windows PowerShell 中运行 `scripts/configure_wsl_resources.ps1` 可为当前账户写入 20 GB、24 线程和 4 GB swap 的 WSL2 配额并保留原文件备份。活动任务结束后运行 `wsl --shutdown` 并重启 Docker Desktop。从启用 Docker 集成的 WSL2 发行版内运行 `bash scripts/wsl_benchmark.sh scripts/run_agent_batch.py …` 可直连 Docker Unix socket，Agent 批跑使用 4 核、4 GB 和默认 4 路并发。
 
 Week 2 冻结 30 题的 Gold 对照为 **26/30（86.7%）**，首轮 20 步 V0.1 基线为 **10/30（33.3%）**，原外网噪声审计口径下为 **10/27（37.0%）**。36 步基线官方 Pass@1 为 **17/30（56.7%）**，按原外网噪声审计为 **17/27（63.0%）**。四组评测已完成。 [消融对比](runs/week2/ablation-36steps.md) [项目进展](docs/progress.md)
 
