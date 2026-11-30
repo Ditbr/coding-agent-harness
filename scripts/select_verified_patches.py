@@ -11,7 +11,12 @@ from pathlib import Path
 from harness.config import HarnessConfig
 from harness.eval.artifacts import write_json
 from harness.eval.models import AgentTask, Prediction
-from harness.eval.runner import load_agent_tasks_jsonl, read_jsonl, write_predictions_jsonl
+from harness.eval.runner import (
+    interleave_by_repo,
+    load_agent_tasks_jsonl,
+    read_jsonl,
+    write_predictions_jsonl,
+)
 from harness.eval.selector import (
     check_baseline_reproducers,
     load_reproducers,
@@ -98,8 +103,15 @@ def main() -> None:
             "baseline_reproductions": baseline_reproductions,
         }
 
+    scheduled = interleave_by_repo(
+        list(enumerate(tasks)),
+        repo_key=lambda pair: pair[1].repo or pair[1].instance_id.split("__", 1)[0],
+    )
+    ordered: list[tuple[Prediction, dict] | None] = [None] * len(tasks)
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        pairs = list(pool.map(select, tasks))
+        for (idx, _), pair in zip(scheduled, pool.map(lambda item: select(item[1]), scheduled), strict=True):
+            ordered[idx] = pair
+    pairs = [item for item in ordered if item is not None]
     write_predictions_jsonl([prediction for prediction, _ in pairs], args.output_dir / "predictions.jsonl")
     write_json(args.output_dir / "decisions.json", [verdict for _, verdict in pairs])
 

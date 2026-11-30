@@ -16,6 +16,7 @@ from harness.eval.artifacts import input_fingerprint, write_json
 from harness.eval.models import Prediction
 from harness.eval.runner import (
     infrastructure_failures,
+    interleave_by_repo,
     network_failure_evidence,
     read_jsonl,
     write_predictions_jsonl,
@@ -193,8 +194,15 @@ def evaluate(args: argparse.Namespace, rows: list[dict], predictions: dict[str, 
         write_json(path, result)
         return result
 
+    scheduled = interleave_by_repo(
+        list(enumerate(rows)),
+        repo_key=lambda pair: str(pair[1].get("repo") or pair[1]["instance_id"].split("__", 1)[0]),
+    )
+    ordered: list[dict | None] = [None] * len(rows)
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        results = list(pool.map(run_or_resume, rows))
+        for (idx, _), result in zip(scheduled, pool.map(lambda pair: run_or_resume(pair[1]), scheduled), strict=True):
+            ordered[idx] = result
+    results = [item for item in ordered if item is not None]
 
     resolved = sum(result["resolved"] for result in results)
     summary = {
