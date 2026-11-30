@@ -16,7 +16,8 @@
 | **Week 2 V0.1 Baseline** | 36 步基线已出分 | 30 题 Gold 对照 **26/30（86.7%）**，首轮 20 步基线 **10/30（33.3%）**。 |
 | **V0.2–V0.4 消融** | ✅ 四组评测已完成 | RepoMap v1 通过 12/30，护栏 v1 通过 16/30，Compaction 60K 通过 15/30。 |
 | **Week 3 Day 1–5** | ✅ 已完成 | 零泄露门禁 + CNY 计费 + 全前缀高缓存达 **22/30（去噪 21/26 = 80.8%，缓存 97.68%，¥8.02）**；重构按需 `get_repo_map`（22/30，攻克 `pytest-10356`）、语义压缩护栏（`FIX-023`~`025`）与只读 Explorer（`preflight`/`tool` + `FIX-030`）。 |
-| **Week 3 Day 6** | ✅ 已完成 | 双门禁 4 级分层 Verifier + 零泄露 LLM Diff Reviewer 全量官方冷评达 **`24/30（80.0%）` / 去噪 `23/26（88.5%）`**（`+2/-0`，0 空补丁，打满三池 Oracle，`archived` 亦达 `23/30`）；WSL2 扩容 `24C / 19.53 GiB` + 6 并发错峰排程（`319.6s`）+ Docker SDK 长连接并发；仓库 **83 项单测全绿**。 |
+| **Week 3 Day 6** | ✅ 已完成 | 双门禁 4 级分层 Verifier + 零泄露 LLM Diff Reviewer 全量官方冷评达 **`24/30（80.0%）` / 去噪 `23/26（88.5%）`**（`+2/-0`，0 空补丁，打满三池 Oracle，`archived` 亦达 `23/30`）；WSL2 扩容 `24C / 19.53 GiB` + 6 并发错峰排程（`319.6s`）+ Docker SDK 长连接并发。 |
+| **Week 3 Day 7** | ✅ 已完成 | 全功能 CLI（`solve` 全选项 + `--best-of K` + PageRank `repomap`）、Docker 启动指数退避自愈、GitHub Actions CI 与 [devlog-week2-3.md](devlog-week2-3.md)；全仓 **94 项单测全绿**。 |
 
 ---
 

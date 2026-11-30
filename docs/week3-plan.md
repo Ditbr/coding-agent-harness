@@ -13,7 +13,7 @@
 - [x] **严密单因子拆因 + 零前缀破坏高缓存**：完成 `thinking=disabled` 新 Harness 拆因组（`13/30`，实证 `Thinking` 贡献 `+8/-0` 题且与重 Harness 强协同）与禁用滑动 Masking 全前缀缓存组（`22/30 = 73.3%`、去噪 `21/26 = 80.8%`、缓存 `97.68%`、总成本 `¥8.02` 降本 `35.5%`）。详情见 [Week 3 修复台账](week3-fix.md)。
 - [x] **按需 `get_repo_map` + LLM 语义级 Compaction**：完成 `FIX-007`、`FIX-008` 架构重构与 30 题实测，彻底消除 v1 负收益（`day4-repomap-tool` 22/30、去噪 21/26，攻克 `pytest-10356`；语义压缩加固 `FIX-023` 恢复 `sklearn-25102` 与 `django-13794`）。
 - [x] **只读 Explorer Subagent + Best-of-3 Verifier 择优**：已完成只读 Explorer（`preflight`/`tool` + `FIX-030`）、双门禁 4 级 Verifier + 零泄露 LLM Diff Reviewer（`FIX-031`、`FIX-036`）与 20 GB WSL2 / 6 并发错峰基建（`FIX-032`、`FIX-034`）；30 题全量官方冷评达 **`24/30（80.0%）`**、26 题去噪达 **`23/26（88.5%）`**（`+2/-0`，0 空补丁、0 基础设施失败，打满三池干净 Oracle，超越 ≥ 23/30 & ≥ 22/26 验收目标）。
-- [ ] **工程底座封板**：升级全功能 CLI（`src/harness/__main__.py`）、`DockerSandboxRuntime.start()` 隧道自愈重试、上线 `.github/workflows/ci.yml`、产出 `docs/devlog-week2-3.md` 并双端推送。
+- [x] **工程底座封板**：升级全功能 CLI（`src/harness/__main__.py`）、`DockerSandboxRuntime.start()` 隧道自愈重试、上线 `.github/workflows/ci.yml`、产出 `docs/devlog-week2-3.md` 并双端推送（全仓测试 **94 passed**）。
 
 ---
 
@@ -95,17 +95,17 @@ Day 3 四组官方评测、拆因报告与复盘已完成（26 道干净题 100%
 
 ---
 
-### Day 7：工程底座封板（全功能 CLI + 隧道自愈 + GitHub CI + 阶段复盘）
+### Day 7（已完成）：工程底座封板（全功能 CLI + 隧道自愈 + GitHub CI + 阶段复盘）
 
-- [ ] **升级全功能 CLI（`src/harness/__main__.py`）**：
-  - `coding-harness solve` 支持 `--backend local|docker`、`--image`、`--thinking`、`--max-steps`、`--max-cost`、`--pipefail`、`--with-loop-recovery`、`--with-verification`、`--with-repomap-tool`、`--with-explorer`、`--best-of K`；
-  - `coding-harness repomap` 默认使用 Tree-sitter + PageRank `build_ranked_map`（支持 `--query` / `--focus`），补充 CLI 单元测试。
-- [ ] **远端 Docker 启动自愈（`src/harness/runtime/docker.py`）**：
-  - `start()` 前加入 `docker info` 隧道健康探测与指数退避重试（3 次：5s/10s/20s），彻底解决远端隧道瞬断导致的 `0 steps error`，补充单测。
-- [ ] **上线 GitHub Actions CI（`.github/workflows/ci.yml`）**：Push / PR 自动执行 `ruff check src tests scripts` + `pytest -v`。
-- [ ] **阶段复盘与双端交付**：
-  - 撰写 `docs/devlog-week2-3.md`（完整沉淀 `10/30 → 17/30 → 负收益复盘 → 零泄露修复 → 21/30 → 拆因与 Best-of-3` 全链路数据）；
-  - 同步更新 `plan.md`、`docs/progress.md`、`fix.md`、`README.md`，全套测试 + lint 绿灯后推送 GitHub 与 Gitee。
+- [x] **升级全功能 CLI（`src/harness/__main__.py`、`src/harness/runtime/local.py`、`tests/test_cli.py`）**：
+  - `coding-harness solve` 支持 `--backend local|docker`、`--image`、`--thinking`、`--max-steps`、`--max-cost`、`--pipefail`、`--with-loop-recovery`、`--with-verification`、`--with-repomap-tool`、`--with-explorer`/`--explorer-mode`、`--with-compaction`、`--best-of K`、`--output-patch`；
+  - `coding-harness repomap` 默认使用 Tree-sitter + PageRank `build_ranked_map`（支持 `--query` / `--focus`，无扩展自动回退 AST），补齐 4 项 CLI 单元测试。
+- [x] **远端 Docker 启动自愈（`src/harness/runtime/docker.py`、`tests/test_docker_startup.py`）**：
+  - 正常启动零额外开销；瞬态隧道/守护进程报错时自动清理残留容器名并按指数退避（3 次：`5s / 10s / 20s`）执行 `docker info` 探活与 `docker run` 重试，非瞬态报错快速失败，补齐 3 项单测。
+- [x] **上线 GitHub Actions CI（`.github/workflows/ci.yml`）**：Push / PR 自动执行 `ruff check src tests scripts` + `pytest -v`。
+- [x] **阶段复盘与双端交付**：
+  - 撰写 [docs/devlog-week2-3.md](devlog-week2-3.md)（完整沉淀 `10/30 → 17/30 → 21/30 → 22/30 → 24/30 (去噪 88.5%)` 全链路数据与工程复盘）；
+  - 同步更新 `plan.md`、`docs/progress.md`、`docs/week3-plan.md`，全套测试 **94 passed（+2 subtests）** + lint 绿灯后推送 GitHub 与 Gitee。
 
 ---
 
