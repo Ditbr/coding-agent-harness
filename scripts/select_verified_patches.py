@@ -11,6 +11,7 @@ from pathlib import Path
 from harness.config import HarnessConfig
 from harness.eval.artifacts import write_json
 from harness.eval.models import AgentTask, Prediction
+from harness.eval.repair import repair_regression_candidate, select_repair_seed
 from harness.eval.runner import (
     interleave_by_repo,
     load_agent_tasks_jsonl,
@@ -48,6 +49,11 @@ def main() -> None:
         "--reviewer-thinking", choices=("", "disabled", "enabled"), default="enabled",
         help="Thinking mode for --llm-reviewer (default: enabled)",
     )
+    parser.add_argument(
+        "--repair-regressions", action="store_true",
+        help="Run bounded verifier-guided repair on a repro-passing candidate with regressions when no Tier 1/2 exists",
+    )
+    parser.add_argument("--repair-max-steps", type=int, default=24)
     args = parser.parse_args()
     if len(args.candidates) > 3 or min(args.workers, args.timeout) < 1:
         parser.error("Supply one to three candidate files and positive workers/timeout")
@@ -80,9 +86,9 @@ def main() -> None:
     sandbox.max_output_chars = max(sandbox.max_output_chars, 200_000)
 
     reviewer_client = None
-    if args.llm_reviewer:
+    if args.llm_reviewer or args.repair_regressions:
         if not cfg.llm.api_key:
-            parser.error("--llm-reviewer requires LLM_API_KEY in the environment")
+            parser.error("--llm-reviewer / --repair-regressions require LLM_API_KEY in the environment")
         reviewer_llm = replace(
             cfg.llm, temperature=0.0, thinking=args.reviewer_thinking,
             max_tokens=max(cfg.llm.max_tokens, 16384 if args.reviewer_thinking == "enabled" else 4096),
@@ -118,18 +124,46 @@ def main() -> None:
             verdicts.append({**evidence, **asdict(verdict), "tier": verdict.tier})
             entries.append((verdict, number, patch))
 
+        repair_meta: dict | None = None
+        if args.repair_regressions and reviewer_client is not None:
+            seed = select_repair_seed(entries)
+            if seed is not None:
+                seed_verdict, seed_num, seed_patch = seed
+                outcome = repair_regression_candidate(
+                    runtime, reviewer_client, task, seed_verdict, seed_num, seed_patch,
+                    base_config=cfg, max_steps=args.repair_max_steps, timeout=args.timeout,
+                    reproducers=checks, baseline_reproductions=baseline_reproductions,
+                    regression_baselines=regression_baselines,
+                )
+                repair_num = len(pools) + 1
+                repair_meta = {
+                    "candidate": repair_num,
+                    "seed_candidate": outcome.seed_candidate,
+                    "accepted": outcome.accepted,
+                    "status": outcome.status,
+                    "steps": outcome.steps,
+                    "cost_usd": round(outcome.cost_usd, 6),
+                }
+                if outcome.verdict is not None:
+                    repair_meta["verdict"] = {**asdict(outcome.verdict), "tier": outcome.verdict.tier}
+                if outcome.accepted and outcome.verdict is not None:
+                    verdicts.append({"candidate": repair_num, **asdict(outcome.verdict), "tier": outcome.verdict.tier})
+                    entries.append((outcome.verdict, repair_num, outcome.patch))
+
         review_meta: dict = {}
         reviewer = (
             (lambda tied: review_tied_candidates(
                 reviewer_client, repo=task.repo, problem_statement=task.problem_statement, candidates=tied,
             ))
-            if reviewer_client is not None else None
+            if (args.llm_reviewer and reviewer_client is not None) else None
         )
         number, patch = rank_candidates(entries, reviewer=reviewer, review_out=review_meta)
         decision = {
             "instance_id": task.instance_id, "selected": number, "candidates": verdicts,
             "baseline_reproductions": baseline_reproductions,
         }
+        if repair_meta is not None:
+            decision["repair"] = repair_meta
         if review_meta:
             decision["review"] = review_meta
         return Prediction(task.instance_id, "verified-selector", patch), decision
