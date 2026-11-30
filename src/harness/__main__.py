@@ -14,7 +14,6 @@ from harness.eval.selector import source_candidate
 from harness.events.stream import EventStream, JsonlTrajectoryLogger
 from harness.llm.client import OpenAICompatibleClient
 from harness.repomap.mapper import RepoMapper
-from harness.runtime.base import SandboxRuntime
 from harness.runtime.docker import DockerSandboxRuntime
 from harness.runtime.local import LocalWorkspaceRuntime
 from harness.tools.aci import build_default_tool_registry
@@ -57,7 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _make_runtime(args: argparse.Namespace, cfg: HarnessConfig) -> SandboxRuntime:
+def _make_runtime(args: argparse.Namespace, cfg: HarnessConfig) -> LocalWorkspaceRuntime | DockerSandboxRuntime:
     if args.backend == "docker":
         return DockerSandboxRuntime(
             image=args.image,
@@ -143,9 +142,9 @@ def _run_solve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
         attempt_id = args.instance_id if args.best_of == 1 else f"{args.instance_id}-attempt-{attempt}"
         with _make_runtime(args, attempt_cfg) as rt:
             checkpoint_label = None
-            if args.backend == "local" and args.best_of > 1:
+            if isinstance(rt, LocalWorkspaceRuntime) and args.best_of > 1:
                 checkpoint_label = f"cli-best-of-{attempt}"
-                rt.checkpoint(checkpoint_label)
+                rt.checkpoint(checkpoint_label, as_patch_base=True)
             try:
                 stream = EventStream()
                 traj_path = attempt_cfg.trajectories_dir / f"{attempt_id}.jsonl"
@@ -189,7 +188,7 @@ def _run_solve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
             rt.apply_patch(best_patch)
     if args.output_patch is not None:
         args.output_patch.parent.mkdir(parents=True, exist_ok=True)
-        args.output_patch.write_text(best_patch, encoding="utf-8")
+        args.output_patch.write_bytes(best_patch.encode("utf-8", "surrogateescape"))
 
     tag = f" best={best_idx}/{args.best_of}" if args.best_of > 1 else ""
     print(
