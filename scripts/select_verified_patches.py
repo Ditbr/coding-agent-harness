@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import re
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from harness.config import HarnessConfig
@@ -21,9 +21,11 @@ from harness.eval.selector import (
     check_baseline_reproducers,
     load_reproducers,
     rank_candidates,
+    review_tied_candidates,
     source_candidate,
     verify_candidate,
 )
+from harness.llm.client import OpenAICompatibleClient
 from harness.runtime.docker import DockerSandboxRuntime
 
 
@@ -38,6 +40,14 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument(
+        "--llm-reviewer", action="store_true",
+        help="Use a zero-leakage LLM diff reviewer to break same-tier ties",
+    )
+    parser.add_argument(
+        "--reviewer-thinking", choices=("", "disabled", "enabled"), default="enabled",
+        help="Thinking mode for --llm-reviewer (default: enabled)",
+    )
     args = parser.parse_args()
     if len(args.candidates) > 3 or min(args.workers, args.timeout) < 1:
         parser.error("Supply one to three candidate files and positive workers/timeout")
@@ -63,10 +73,21 @@ def main() -> None:
         pools.append(entries)
 
     args.output_dir.mkdir(parents=True)
-    sandbox = HarnessConfig.from_env().sandbox
+    cfg = HarnessConfig.from_env()
+    sandbox = cfg.sandbox
     sandbox.pipefail = True
     sandbox.network_disabled = True
     sandbox.max_output_chars = max(sandbox.max_output_chars, 200_000)
+
+    reviewer_client = None
+    if args.llm_reviewer:
+        if not cfg.llm.api_key:
+            parser.error("--llm-reviewer requires LLM_API_KEY in the environment")
+        reviewer_llm = replace(
+            cfg.llm, temperature=0.0, thinking=args.reviewer_thinking,
+            max_tokens=max(cfg.llm.max_tokens, 16384 if args.reviewer_thinking == "enabled" else 4096),
+        )
+        reviewer_client = OpenAICompatibleClient(reviewer_llm)
 
     def select(task: AgentTask) -> tuple[Prediction, dict]:
         def runtime() -> DockerSandboxRuntime:
@@ -97,11 +118,21 @@ def main() -> None:
             verdicts.append({**evidence, **asdict(verdict), "tier": verdict.tier})
             entries.append((verdict, number, patch))
 
-        number, patch = rank_candidates(entries)
-        return Prediction(task.instance_id, "verified-selector", patch), {
+        review_meta: dict = {}
+        reviewer = (
+            (lambda tied: review_tied_candidates(
+                reviewer_client, repo=task.repo, problem_statement=task.problem_statement, candidates=tied,
+            ))
+            if reviewer_client is not None else None
+        )
+        number, patch = rank_candidates(entries, reviewer=reviewer, review_out=review_meta)
+        decision = {
             "instance_id": task.instance_id, "selected": number, "candidates": verdicts,
             "baseline_reproductions": baseline_reproductions,
         }
+        if review_meta:
+            decision["review"] = review_meta
+        return Prediction(task.instance_id, "verified-selector", patch), decision
 
     scheduled = interleave_by_repo(
         list(enumerate(tasks)),
