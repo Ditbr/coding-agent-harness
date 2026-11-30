@@ -34,6 +34,10 @@ def main() -> int:
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--early-exit", action="store_true", help="Skip later samples after both gates pass")
     parser.add_argument("--llm-reviewer", action="store_true", help="Break same-tier ties with an LLM diff reviewer")
+    parser.add_argument(
+        "--repair-regressions", action="store_true",
+        help="Repair repro-passing regression candidates when no Tier 1/2 candidate exists",
+    )
     args = parser.parse_args()
     if min(args.workers, args.verify_workers, args.timeout) < 1:
         parser.error("Workers and timeout must be positive")
@@ -58,6 +62,7 @@ def main() -> int:
     fingerprint = input_fingerprint([
         [asdict(task) for task in tasks], reproducers, args.early_exit, args.timeout,
         *(["llm-reviewer"] if args.llm_reviewer else []),
+        *(["repair-regressions"] if args.repair_regressions else []),
     ])
     if manifest.is_file() and json.loads(manifest.read_text())["fingerprint"] != fingerprint:
         parser.error("Resume requires the same tasks, reproducers, timeout and early-exit mode")
@@ -116,6 +121,7 @@ def main() -> int:
                     "--workers", str(args.verify_workers), "--timeout", str(args.timeout),
                     "--output-dir", str(staged), "--candidates", *pools,
                     *(["--llm-reviewer"] if args.llm_reviewer else []),
+                    *(["--repair-regressions"] if args.repair_regressions else []),
                 ], check=False)
                 if result.returncode:
                     return result.returncode
