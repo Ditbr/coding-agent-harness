@@ -148,6 +148,15 @@ class TestOpenAICompatibleClient(unittest.TestCase):
         self.assertNotIn("tools", payload)
         self.assertEqual(config.thinking, "enabled")
 
+    def test_glm_report_omits_unsupported_thinking_override(self):
+        config = LLMConfig(model="glm-5.3-flash", thinking="enabled", max_tokens=16384)
+        response = BytesIO(json.dumps(GATEWAY_RESPONSE).encode())
+        with patch("urllib.request.urlopen", return_value=response) as send:
+            OpenAICompatibleClient(config).chat_report([{"role": "user", "content": "report"}])
+        payload = json.loads(send.call_args.args[0].data)
+        self.assertNotIn("thinking", payload)
+        self.assertEqual(payload["max_tokens"], 4096)
+
     def test_env_configuration_supports_cny_rates(self):
         env = {
             "LLM_INPUT_COST_PER_1M_CNY": "2.0",
