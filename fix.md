@@ -53,7 +53,7 @@
 | [FIX-029](docs/week3-fix.md#fix-029) | P2 | Repo / Git | `DONE` | Week 3 Day 5 收口 | Explorer、路径边界、候选验证和文档分批固化推送双端（`88d89fb`），65 项测试与 Ruff 全绿 |
 | [FIX-030](docs/week3-fix.md#fix-030) | P1 | Harness / Explorer | `DONE` | Week 3 Day 6 前置 | 报告校验失败原因回传，report-only 请求关闭深度思考，字符上限升至 6000，六题实跑 6/6 出报告 |
 | [FIX-031](docs/week3-fix.md#fix-031) | P0 | Harness / Verification | `IN_PROGRESS` | Week 3 Day 6 | 已接入既有测试零回归与基线失败 → 候选通过两道门禁，30 题官方评测待验证 |
-| [FIX-032](docs/week3-fix.md#fix-032) | P1 | Infra / Docker | `IN_PROGRESS` | Week 3 Day 6 后 | Windows `.wslconfig` 已重启生效（`CPUs=24`、`Mem=19.53 GiB`），本地 `.env` 已调至 `4C/4G`；待下轮 6~8 并发评测实测验收 |
+| [FIX-032](docs/week3-fix.md#fix-032) | P1 | Infra / Docker | `DONE` | Week 3 Day 6 后 | Windows `.wslconfig`（`24 CPU / 19.53 GiB`）+ `.env`（`4C/4G`）已生效；6 并发 30 题冷评 22/30、0 OOM、0 重试、0 干净故障，并定位 `matplotlib` 同仓扎堆编译瓶颈 |
 | [FIX-033](docs/week3-fix.md#fix-033) | P1 | Harness / Prompt | `IN_PROGRESS` | Week 3 Day 7 / Week 4 | 收紧测试范围和超时提示。首错诊断后仍须完成直接相关模块的验证，30 题耗时对照待跑 |
 | [FIX-034](docs/week3-fix.md#fix-034) | P2 | Harness / Runtime | `DONE` | Week 3 Day 7 / Week 5 | Docker SDK 连接复用及同轮只读并发已验证，五文件隧道读取 5.084s → 0.722s |
 | [FIX-035](docs/week3-fix.md#fix-035) | P2 | Eval / Best-of-K | `IN_PROGRESS` | Week 3 Day 6 收口 / Week 4 | 已支持双门禁早停和按需补跑，固定三路模式保留。30 题成本及等分对照待跑 |
