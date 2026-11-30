@@ -120,14 +120,14 @@ python scripts/run_swebench_eval.py --dataset data/swebench_verified_30.jsonl \
 
 默认保留完整消息前缀。将 `HARNESS_KEEP_RECENT_OBSERVATIONS` 设为正数可复现历史滑动遮蔽实验。
 
-`scripts/select_verified_patches.py` 对最多三份候选预测独立执行既有测试回归检查和正向复现，优先选择两项均通过的补丁。`--reproducers` 接收按实例 ID 和检查名组织的 JSON，值为基于公开问题描述和干净仓库编写的 Python 源码。每个程序提供 `check() -> bool`，在干净基线上复现问题时返回 `False`，在候选上验证修复时返回 `True`。只验证并提交源码 hunks，移除的非源码路径会写入判定记录。异常或超时记为未验证。证据不足时按复现通过、零回归、合法源码补丁依次降级择优，只有没有可选源码补丁时才输出空补丁。`decisions.json` 记录各门结果及候选等级。[复现清单示例](tests/fixtures/selector_reproducers.json)
+`scripts/select_verified_patches.py` 对最多三份候选预测独立执行既有测试回归检查和正向复现，优先选择两项均通过的补丁。`--reproducers` 接收按实例 ID 和检查名组织的 JSON，值为基于公开问题描述和干净仓库编写的 Python 源码。每个程序提供 `check() -> bool`，在干净基线上复现问题时返回 `False`，在候选上验证修复时返回 `True`。只验证并提交源码 hunks，移除的非源码路径会写入判定记录。异常或超时记为未验证。证据不足时按复现通过、零回归、合法源码补丁依次降级择优，同级平局时可开启 `--llm-reviewer` 由零泄露 LLM Diff 评审器按问题描述与源码 Diff 完整性决胜（异常时自动回退），只有没有可选源码补丁时才输出空补丁。`decisions.json` 记录各门结果、候选等级及评审理由。[复现清单示例](tests/fixtures/selector_reproducers.json)
 
 ```bash
 python scripts/run_best_of_k.py --dataset case-set.jsonl --reproducers reproducers.json \
-  --output-dir runs/best-of-3 --workers 4
+  --output-dir runs/best-of-3 --workers 4 --llm-reviewer
 ```
 
-批跑使用两路 full-prefix 和一路 preflight Explorer，筛选结果写入 `selection/`。添加 `--early-exit` 后，已通过双门禁的实例直接锁定，后续采样只覆盖其余实例。采样笔数、费用和 Agent 耗时记录在 `selection/sampling.json`。评测和筛选默认使用 6 个 worker，官方评分在筛选完成后单独执行。
+批跑使用两路 full-prefix 和一路 preflight Explorer，筛选结果写入 `selection/`。添加 `--early-exit` 后，已通过双门禁的实例直接锁定，后续采样只覆盖其余实例。采样笔数、费用和 Agent 耗时记录在 `selection/sampling.json`。评测和筛选默认使用 6 个 worker 并按仓库错峰调度，官方评分在筛选完成后单独执行。
 
 `scripts/compare_harness_runs.py` 读取基线和消融组的批跑与评测产物，报告 Pass@1、首次用 `view_file` 或 `edit_file` 命中金标准文件的步数、空补丁数、缓存命中率、Token 和成本。可重复传入 `--variant RUN SCORE` 生成成组对比报告。
 
@@ -139,7 +139,7 @@ Windows Docker 隧道端点通过本地 `.env` 或环境变量配置，模板见
 
 Week 2 冻结 30 题的 Gold 对照为 **26/30（86.7%）**，首轮 20 步 V0.1 基线为 **10/30（33.3%）**，原外网噪声审计口径下为 **10/27（37.0%）**。36 步基线官方 Pass@1 为 **17/30（56.7%）**，按原外网噪声审计为 **17/27（63.0%）**。四组评测已完成。 [消融对比](runs/week2/ablation-36steps.md) [项目进展](docs/progress.md)
 
-Week 3 保留冻结 30 题的主指标，并使用新版网络噪声审计统一计算 26 题去噪子集。完成零泄露工作树门禁、根因级 Harness 优化（消除上下文失忆 + 300 行阅读窗 + 系统提示词升级 + `--thinking enabled` 安全回放与截断恢复）以及 Day 3 单因子拆因与零前缀破坏全缓存实验（`HARNESS_KEEP_RECENT_OBSERVATIONS=0`）后，同模型（`deepseek-flash`）30 题官方 Pass@1 达到 **22/30（73.3%）**，26 题去噪子集达 **21/26（80.8%）**，0 空补丁、0 循环、Prompt Cache 命中率达 **97.68%**，30 题总成本降至 **¥8.02**（每通过 1 题 ¥0.364）。 [项目进展](docs/progress.md#week-3-day-3--单因子拆因消融与全前缀高缓存突破2230去噪-808) · [Week 3 修复台账](docs/week3-fix.md) · [执行计划](plan.md) · [问题台账](fix.md)
+Week 3 保留冻结 30 题的主指标，并使用新版网络噪声审计统一计算 26 题去噪子集。完成零泄露工作树门禁、根因级 Harness 优化、Day 3 全前缀高缓存实验（`HARNESS_KEEP_RECENT_OBSERVATIONS=0`，单路 **22/30 = 73.3% / 去噪 21/26 = 80.8% / 缓存 97.68% / 总成本 ¥8.02**）、按需 `get_repo_map`、只读 Explorer Subagent 与 Day 6 **Best-of-3 双门禁 4 级 Verifier + 零泄露 LLM Diff Reviewer** 后，同模型（`deepseek-flash`）30 题全量官方 Pass@1 达到 **`24/30（80.0%）`**，26 题去噪子集达 **`23/26（88.5%）`**（较全前缀单路 `+2/-0` 零退化、0 空补丁、0 基础设施失败、100% 打满三池干净 Oracle 上限）。 [项目进展](docs/progress.md#week-3-day-4--day-6--模块重构explorer双门禁-verifier-与执行面提速截至-2026-11-30) · [Week 3 修复台账](docs/week3-fix.md) · [执行计划](plan.md) · [问题台账](fix.md)
 
 ## 演进路线（8 周计划）
 
