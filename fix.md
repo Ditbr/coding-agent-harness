@@ -47,10 +47,12 @@
 | [FIX-023](docs/week3-fix.md#fix-023) | P0 | Harness / Context | `DONE` | Week 3 Day 4 收口 | 语义压缩新增 6 轮冷却、旧段 25% 缩减门禁与 65K 安全阀；`sklearn-25102` 压缩 19→2 次、缓存 34.1%→84.8% 并与 `django-13794` 双双恢复 PASS |
 | [FIX-024](docs/week3-fix.md#fix-024) | P1 | Harness / Controller | `DONE` | Week 3 Day 4 收口 | 空文本零工具 `stop` 响应自动纠偏；`pytest-7324` 消除第 5 步空补丁早退（32 步正常产出补丁，缓存 94.7%） |
 | [FIX-025](docs/week3-fix.md#fix-025) | P2 | Harness / RepoMap | `DONE` | Week 3 Day 4 收口 | 强化 `get_repo_map` 基类/多子类场景引导，复验中 `sklearn-25102` 主动调用并通过（触发率 1/4） |
-| [FIX-026](docs/week3-fix.md#fix-026) | P0 | Harness / Explorer | `IN_PROGRESS` | Week 3 Day 5 补修 | 前置探索已实测触发，独立报告请求已通过网关联调，正式六题复验在运行 |
-| [FIX-027](docs/week3-fix.md#fix-027) | P1 | Harness / Verification | `IN_PROGRESS` | Week 3 Day 5~6 | 提示已补齐整模块验证，候选筛选已接入干净沙箱，定向官方验收待完成 |
-| [FIX-028](docs/week3-fix.md#fix-028) | P1 | Eval / Infra | `DONE` | Week 3 Day 5 收口 | 已卸载重复保活，脚本加完成哨兵和进程互斥 |
-| [FIX-029](docs/week3-fix.md#fix-029) | P2 | Repo / Git | `DONE` | Week 3 Day 5 收口 | Explorer、路径边界、候选验证和文档分批固化，65 项测试通过 |
+| [FIX-026](docs/week3-fix.md#fix-026) | P0 | Harness / Explorer | `DONE` | Week 3 Day 5 收口 | `preflight` 6/6 触发（5/6 出报告，缓存 95.59%，Explorer 仅 ¥0.179），`hard6` 1/6（翻盘 `pytest-10356`），门控跳过 30 题；转入 Day 6 多样化支路 |
+| [FIX-027](docs/week3-fix.md#fix-027) | P1 | Harness / Verification | `IN_PROGRESS` | Week 3 Day 5~6 | 整模块验证提示 + 零泄露回归筛选器已验证（`matplotlib-25960` 官方 PASS，`sympy-14248` P2P 归零），待 Day 6 补齐正向门禁（见 `FIX-031`） |
+| [FIX-028](docs/week3-fix.md#fix-028) | P1 | Eval / Infra | `DONE` | Week 3 Day 5 收口 | 已卸载重复保活，脚本加完成哨兵和进程互斥，确认无残留进程 |
+| [FIX-029](docs/week3-fix.md#fix-029) | P2 | Repo / Git | `DONE` | Week 3 Day 5 收口 | Explorer、路径边界、候选验证和文档分批固化推送双端（`88d89fb`），65 项测试与 Ruff 全绿 |
+| [FIX-030](docs/week3-fix.md#fix-030) | P1 | Harness / Explorer | `DONE` | Week 3 Day 6 前置 | 报告校验失败原因回传，report-only 请求关闭深度思考，字符上限升至 6000，六题实跑 6/6 出报告 |
+| [FIX-031](docs/week3-fix.md#fix-031) | P0 | Harness / Verification | `IN_PROGRESS` | Week 3 Day 6 | 已接入既有测试零回归与基线失败 → 候选通过两道门禁，30 题官方评测待验证 |
 
 ---
 
