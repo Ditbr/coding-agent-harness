@@ -349,7 +349,7 @@
   2. **Windows 重启生效（2026-11-30 12:23）**：Mac 端经 `win-docker` 实测 `docker info` 返回 **`CPUs=24`、`MemTotal=20,969,086,976`（19.53 GiB，由 11.68 GiB 提升 +67%）、`Server=29.9.3`**。
   3. **6 并发 30 题冷启动官方复评验收（[fix-032-verify-6workers/summary.json](../runs/week3/day6/fix-032-verify-6workers/summary.json)）**：
      - **稳定性全优**：**`22/30（73.3%）`、去噪 `21/26（80.8%）`** 与 4 并发完全一致；**`0 OOM`、`0 连接重试`（旧 4 并发有 1 次重试）、`0 干净题基础设施失败`**（仅已知外网噪声题 `psf__requests-2317` 300s 超时）。
-     - **分仓库耗时与关键发现**：`pytest`（`27.0s → 24.7s`）、`scikit-learn`（`28.7s → 25.0s`）、`sympy`（`33.5s → 28.1s`）、`psf`（`190.9s → 149.9s`）单题均耗均下降 **8.5% ~ 21.5%**；但因 `swebench_verified_30.jsonl` 按仓库字母序连续排列，6 并发导致 **5 个 `matplotlib` 容器同时编译 C/C++ 扩展**，造成 WSL2 磁盘/编译争抢（单题均耗 `102.9s → 237.5s`）并将 `psf__requests-2317` 推迟至尾部起跑，拉高总墙钟至 `579.0s`。后续只需在 `run_swebench_eval.py` 按仓库轮询交错排程（输出仍保持原序）即可彻底消除同仓重编译扎堆并逼近 ~320s 理论下限。 [配额脚本](../scripts/configure_wsl_resources.ps1) · [直连入口](../scripts/wsl_benchmark.sh)
+     - **分仓库耗时与错峰排程验证（`913faa0`，[fix-032-verify-6workers-staggered/summary.json](../runs/week3/day6/fix-032-verify-6workers-staggered/summary.json)）**：未错峰前因 `swebench_verified_30.jsonl` 按仓库字母序连续排列，6 并发导致 5 个 `matplotlib` 容器同时编译 C/C++ 扩展，单题均耗膨至 `237.5s`、总墙钟 `579.0s`；在 `runner.py` 新增 `interleave_by_repo()` 接入 `run_swebench_eval.py` 与 `select_verified_patches.py` 后，6 并发 30 题冷启动实测 **`319.6s`（较未错峰 -44.8%，并优于旧 4 并发 `331.6s`）**，`matplotlib` 均耗从 `237.5s` 降至 **`92.8s`（-60.9%）**，`django` 从 `48.4s` 降至 **`27.4s`（-43.4%）**，全程 **22/30（去噪 21/26）、0 OOM、0 重试、0 超时**。 [配额脚本](../scripts/configure_wsl_resources.ps1) · [直连入口](../scripts/wsl_benchmark.sh)
 
 ---
 
