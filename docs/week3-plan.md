@@ -12,7 +12,7 @@
 - [x] **零泄露护栏与根因级通过率突破**：完成 `FIX-017`、`FIX-018`、`FIX-019`、`FIX-016`；同一模型（`deepseek-flash`）30 题官方 Pass@1 从 `17/30 (56.7%)` 跃升至 **21/30（70.0%）**，26 题去噪达 **20/26（76.9%）**，0 空补丁、0 循环、缓存命中 **84.0%**。
 - [x] **严密单因子拆因 + 零前缀破坏高缓存**：完成 `thinking=disabled` 新 Harness 拆因组（`13/30`，实证 `Thinking` 贡献 `+8/-0` 题且与重 Harness 强协同）与禁用滑动 Masking 全前缀缓存组（`22/30 = 73.3%`、去噪 `21/26 = 80.8%`、缓存 `97.68%`、总成本 `¥8.02` 降本 `35.5%`）。详情见 [Week 3 修复台账](week3-fix.md)。
 - [x] **按需 `get_repo_map` + LLM 语义级 Compaction**：完成 `FIX-007`、`FIX-008` 架构重构与 30 题实测，彻底消除 v1 负收益（`day4-repomap-tool` 22/30、去噪 21/26，攻克 `pytest-10356`；语义压缩加固 `FIX-023` 恢复 `sklearn-25102` 与 `django-13794`）。
-- [ ] **只读 Explorer Subagent + Best-of-3 Verifier 择优**：已完成只读 Explorer（`preflight`/`tool` + `FIX-030`）、双门禁分层 Verifier（`FIX-031`、`FIX-036`）与 20 GB WSL2 / 6 并发错峰基建（`FIX-032`、`FIX-034`）；两套 3 候选池均已达 `22/30`（去噪 `21/26`，0 空补丁），三池 Oracle 已达 `24/30`（去噪 `23/26 = 88.5%`），待优化排序/复现精度以正式突破 **≥ 23/30（去噪 ≥ 22/26）**。
+- [x] **只读 Explorer Subagent + Best-of-3 Verifier 择优**：已完成只读 Explorer（`preflight`/`tool` + `FIX-030`）、双门禁 4 级 Verifier + 零泄露 LLM Diff Reviewer（`FIX-031`、`FIX-036`）与 20 GB WSL2 / 6 并发错峰基建（`FIX-032`、`FIX-034`）；30 题全量官方冷评达 **`24/30（80.0%）`**、26 题去噪达 **`23/26（88.5%）`**（`+2/-0`，0 空补丁、0 基础设施失败，打满三池干净 Oracle，超越 ≥ 23/30 & ≥ 22/26 验收目标）。
 - [ ] **工程底座封板**：升级全功能 CLI（`src/harness/__main__.py`）、`DockerSandboxRuntime.start()` 隧道自愈重试、上线 `.github/workflows/ci.yml`、产出 `docs/devlog-week2-3.md` 并双端推送。
 
 ---
@@ -84,14 +84,14 @@ Day 3 四组官方评测、拆因报告与复盘已完成（26 道干净题 100%
 
 ---
 
-### Day 6（进行中 · 冲刺收口）：Best-of-3 并行采样 + 独立 Verifier 补丁择优（冲击去噪 85%+）
+### Day 6（已完成）：Best-of-3 并行采样 + 独立 Verifier 补丁择优（实测 24/30 · 去噪 88.5%）
 
 - [x] **实现 `src/harness/eval/selector.py`、`scripts/select_verified_patches.py` 与 `scripts/run_best_of_k.py`（`FIX-031`、`FIX-035`、`FIX-036`）**：
-  - 零泄露独立 worktree 双门禁（既有模块零回归 + 基线失败 → 候选通过独立复现），升级为 **4 级分层排序 + 非空安全兜底**（消除 `archived` 初版 `10/30` 弃权误杀），并支持 `--early-exit` 双门禁早停；
+  - 零泄露独立 worktree 双门禁（既有模块零回归 + 基线失败 → 候选通过独立复现），升级为 **4 级分层排序 + 非空安全兜底 + 零泄露 LLM Diff Reviewer 同 Tier 决胜器（`--llm-reviewer`）**，并支持 `--early-exit` 双门禁早停；
   - 同步落地基础设施提速：`FIX-032`（Windows WSL2 扩容 `24 线程 / 19.53 GiB` + 6 并发按仓库错峰排程，30 题冷评 **`319.6s`**、0 OOM、0 重试）、`FIX-034`（Docker SDK 长连接 + 同轮只读并发，5 文件读取 `5.08s → 0.72s`）、`FIX-033`（Prompt 范围约束）。
-- [ ] **30 题全量实测 `Best-of-3` 突破验收线**：
-  - 两套 3 候选池（`archived-source-only` / `preflight-all-source-only`）均已达 **22/30（去噪 21/26 = 80.8%，0 空补丁）**，归档三池干净 Oracle 并集达 **23/26（88.5%，全量 24/30 = 80.0%）**；
-  - 待修正选择器复现偏差与短补丁 tie-breaker 误排（`pytest-10356`、`pytest-7324`）后正式突破 **≥ 23/30（76.7%）、去噪 ≥ 22/26（84.6%）**。
+- [x] **30 题全量实测 `Best-of-3` 超额突破验收线**：
+  - **`archived-llm-review`**（`fullprefix + repomap-tool + explorer-30`）：**`23/30（76.7%）`、去噪 `22/26（84.6%）`**，`+1/-0`（`+pytest-10356`），0 空补丁、0 基础设施失败、`318.5s`；
+  - **`preflight-all-llm-review`**（`fullprefix + repomap-tool + preflight`）：**`24/30（80.0%）`、去噪 `23/26（88.5%）`**，`+2/-0`（`+pytest-10356`、`+pytest-7324`，**100% 打满三池干净 Oracle 上限**），0 空补丁、0 基础设施失败，候选分布 `{1: 17, 2: 5, 3: 8}`。 [评分报告](../runs/week3/day6/tiered-replay/preflight-all-llm-review/score/summary.json) · [评审决策](../runs/week3/day6/tiered-replay/preflight-all-llm-review/decisions.json)
 
 ---
 

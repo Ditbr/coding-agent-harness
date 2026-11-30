@@ -48,16 +48,16 @@
 | [FIX-024](docs/week3-fix.md#fix-024) | P1 | Harness / Controller | `DONE` | Week 3 Day 4 收口 | 空文本零工具 `stop` 响应自动纠偏；`pytest-7324` 消除第 5 步空补丁早退（32 步正常产出补丁，缓存 94.7%） |
 | [FIX-025](docs/week3-fix.md#fix-025) | P2 | Harness / RepoMap | `DONE` | Week 3 Day 4 收口 | 强化 `get_repo_map` 基类/多子类场景引导，复验中 `sklearn-25102` 主动调用并通过（触发率 1/4） |
 | [FIX-026](docs/week3-fix.md#fix-026) | P0 | Harness / Explorer | `DONE` | Week 3 Day 5 收口 | `preflight` 6/6 触发（5/6 出报告，缓存 95.59%，Explorer 仅 ¥0.179），`hard6` 1/6（翻盘 `pytest-10356`），门控跳过 30 题；转入 Day 6 多样化支路 |
-| [FIX-027](docs/week3-fix.md#fix-027) | P1 | Harness / Verification | `IN_PROGRESS` | Week 3 Day 5~6 | 整模块验证提示 + 零泄露回归筛选器已验证（`matplotlib-25960` 官方 PASS，`sympy-14248` P2P 归零），待 Day 6 补齐正向门禁（见 `FIX-031`） |
+| [FIX-027](docs/week3-fix.md#fix-027) | P1 | Harness / Verification | `DONE` | Week 3 Day 5~6 | 整模块验证 + 零泄露双门禁 4 级 Verifier + LLM Diff Reviewer 验收闭环，`preflight-all` 达 **24/30（去噪 23/26 = 88.5%）** |
 | [FIX-028](docs/week3-fix.md#fix-028) | P1 | Eval / Infra | `DONE` | Week 3 Day 5 收口 | 已卸载重复保活，脚本加完成哨兵和进程互斥，确认无残留进程 |
 | [FIX-029](docs/week3-fix.md#fix-029) | P2 | Repo / Git | `DONE` | Week 3 Day 5 收口 | Explorer、路径边界、候选验证和文档分批固化推送双端（`88d89fb`），65 项测试与 Ruff 全绿 |
 | [FIX-030](docs/week3-fix.md#fix-030) | P1 | Harness / Explorer | `DONE` | Week 3 Day 6 前置 | 报告校验失败原因回传，report-only 请求关闭深度思考，字符上限升至 6000，六题实跑 6/6 出报告 |
-| [FIX-031](docs/week3-fix.md#fix-031) | P0 | Harness / Verification | `IN_PROGRESS` | Week 3 Day 6 | 已接入既有测试零回归与基线失败 → 候选通过两道门禁，30 题官方评测待验证 |
+| [FIX-031](docs/week3-fix.md#fix-031) | P0 | Harness / Verification | `DONE` | Week 3 Day 6 | 零泄露双门禁 + 4 级分层 + LLM Diff Reviewer 官方冷评验收：`archived` **23/30（去噪 22/26）**，`preflight-all` **24/30（去噪 23/26 = 88.5%，`+2/-0`）** |
 | [FIX-032](docs/week3-fix.md#fix-032) | P1 | Infra / Docker | `DONE` | Week 3 Day 6 后 | Windows `.wslconfig`（`24 CPU / 19.53 GiB`）+ `.env`（`4C/4G`）已生效；6 并发 30 题冷评 22/30、0 OOM、0 重试、0 干净故障，并定位 `matplotlib` 同仓扎堆编译瓶颈 |
 | [FIX-033](docs/week3-fix.md#fix-033) | P1 | Harness / Prompt | `IN_PROGRESS` | Week 3 Day 7 / Week 4 | 收紧测试范围和超时提示。首错诊断后仍须完成直接相关模块的验证，30 题耗时对照待跑 |
 | [FIX-034](docs/week3-fix.md#fix-034) | P2 | Harness / Runtime | `DONE` | Week 3 Day 7 / Week 5 | Docker SDK 连接复用及同轮只读并发已验证，五文件隧道读取 5.084s → 0.722s |
 | [FIX-035](docs/week3-fix.md#fix-035) | P2 | Eval / Best-of-K | `IN_PROGRESS` | Week 3 Day 6 收口 / Week 4 | 已支持双门禁早停和按需补跑，固定三路模式保留。30 题成本及等分对照待跑 |
-| [FIX-036](docs/week3-fix.md#fix-036) | P0 | Harness / Verification | `IN_PROGRESS` | Week 3 Day 6 收口 | 四级排序与源码兜底已验证，两池 0 空补丁，官方均 22/30、去噪 21/26。归档池达标，Preflight 池待达标 |
+| [FIX-036](docs/week3-fix.md#fix-036) | P0 | Harness / Verification | `DONE` | Week 3 Day 6 收口 | 4 级排序非空兜底 + 零泄露 LLM Diff Reviewer 全量官方冷评验收通过：`archived` **23/30（22/26）**、`preflight-all` **24/30（23/26 = 88.5%，`+2/-0`）**，0 空补丁、打满三池 Oracle |
 
 ---
 

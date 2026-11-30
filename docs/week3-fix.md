@@ -20,16 +20,16 @@
 | **`FIX-024`** | P1 | Harness / Controller | `DONE` | Day 4 收口 | 空文本零工具 `stop` 响应自动纠偏（最多 3 次）；`pytest-7324` 消除第 5 步空补丁早退（32 步正常产出补丁，缓存 94.7%） |
 | **`FIX-025`** | P2 | Harness / RepoMap | `DONE` | Day 4 收口 | 强化 `get_repo_map` 基类/多子类场景引导，4 题复验中 `sklearn-25102` 主动调用并通过（触发率 1/4） |
 | **`FIX-026`** | P0 | Harness / Explorer | `DONE` | Day 5 收口 | `preflight` 模式 6/6 全量触发（5/6 出报告，缓存 95.59%，Explorer 仅 ¥0.179），`hard6` 得分 `1/6`（翻盘 `pytest-10356`），门控跳过 30 题；不作单路默认项，转入 Day 6 多样化采样支路 |
-| **`FIX-027`** | P1 | Harness / Verification | `IN_PROGRESS` | Day 5 ~ Day 6 | 整模块验证提示 + 零泄露回归筛选器已验证：`matplotlib-25960` 淘汰 7 项回归并官方 PASS，`sympy-14248` P2P 回归清零但需 Day 6 补齐 F2P 正向门禁（见 `FIX-031`） |
+| **`FIX-027`** | P1 | Harness / Verification | `DONE` | Day 5 ~ Day 6 | 整模块验证提示 + 零泄露双门禁 4 级 Verifier + LLM Diff Reviewer 全链路验收完成；`matplotlib-25960` 淘汰回归并 PASS，`preflight-all` 达 **24/30（去噪 23/26 = 88.5%）** |
 | **`FIX-028`** | P1 | Eval / Infra | `DONE` | Day 5 收口 | 已卸载重复保活，脚本加完成哨兵和进程互斥，确认无残留进程 |
 | **`FIX-029`** | P2 | Repo / Git | `DONE` | Day 5 收口 | Explorer、路径边界、候选验证和文档分批固化推送双端（`88d89fb`），65 项测试与 Ruff 全绿 |
 | **`FIX-030`** | P1 | Harness / Explorer | `DONE` | Day 6 前置 | 报告校验失败原因回传，report-only 请求关闭深度思考，字符上限升至 6000，六题实跑 6/6 出报告 |
-| **`FIX-031`** | P0 | Harness / Verification | `IN_PROGRESS` | Day 6 | 已接入零回归与基线失败 → 候选通过两道门禁，30 题官方评测待验证 |
+| **`FIX-031`** | P0 | Harness / Verification | `DONE` | Day 6 | 零泄露双门禁 + 4 级分层 + LLM Diff Reviewer 决胜器官方验收通过：`archived` **23/30（去噪 22/26）**，`preflight-all` **24/30（去噪 23/26 = 88.5%，`+2/-0`）** |
 | **`FIX-032`** | P1 | Infra / Docker | `DONE` | Day 6 后 / Day 7 | Windows `.wslconfig`（`24 CPU / 19.53 GiB`）+ `.env`（`4C/4G`）已生效；6 并发 30 题全量官方复评 **22/30（去噪 21/26）、0 OOM、0 重试、0 干净题故障**，`pytest`/`sklearn`/`sympy` 单题提速 8~16%（顺带定位到按 repo 扎堆调度致 5 个 `matplotlib` 同时编译 I/O 争抢） |
 | **`FIX-033`** | P1 | Harness / Prompt | `IN_PROGRESS` | Day 7 / Week 4 | `run_command` 占总耗时 19.2%（出现 3×121s 卡死、70s 外网超时与顺带跑 30+ 无关模块）；收紧测试范围约束与 `-x` 首错即停 |
 | **`FIX-034`** | P2 | Harness / Runtime | `DONE` | Day 7 / Week 5 | 每次工具调用拉起 `docker` CLI 且同轮只读工具串行执行；升级为复用常驻 Docker SDK 长连接 + 同轮只读工具线程池并发 |
 | **`FIX-035`** | P2 | Eval / Best-of-K | `IN_PROGRESS` | Day 6 收口 / Week 4 | Best-of-3 全量无差别跑 3 路耗时高；引入双门禁早停（Early Exit）与分层采样，省去 30%~50% 冗余采样 |
-| **`FIX-036`** | P0 | Harness / Verification | `IN_PROGRESS` | Day 6 收口 | 双门禁筛选器采用“无法验证即弃权交空补丁（fail-closed）”，致 `archived` 3 候选池 18/30 弃权、12 道原基线 PASS 误杀（10/30，放行精确率 10/12=83.3%）；需改为分层排序与非空兜底 |
+| **`FIX-036`** | P0 | Harness / Verification | `DONE` | Day 6 收口 | 4 级分层非空兜底 + 零泄露 LLM Diff Reviewer 同 Tier 决胜器全量官方冷评验收通过：`archived` **23/30（去噪 22/26）**、`preflight-all` **24/30（去噪 23/26 = 88.5%）**，0 空补丁、0 基础设施失败、打满三池干净 Oracle |
 
 ---
 
@@ -238,7 +238,7 @@
 
 ### <a id="fix-027"></a>FIX-027 · `matplotlib-25960` 与 `sympy-14248` 目标 F2P 全过却死于 P2P 回归
 
-- **状态**：`IN_PROGRESS` | **优先级**：`P1` | **类别**：Harness / Verification | **目标阶段**：Week 3 Day 5 ~ Day 6
+- **状态**：`DONE` | **优先级**：`P1` | **类别**：Harness / Verification | **目标阶段**：Week 3 Day 5 ~ Day 6
 - **相关位置**：`runs/week3/day5/hard6-score/summary.json`、`src/harness/context/manager.py`、`src/harness/eval/selector.py`（Day 6 待建）
 - **现象与证据**：
   - `day5/hard6-score` 中：`matplotlib__matplotlib-25960` 目标 F2P **1/1 全过**，但 **7 个 P2P 回归失败**；`sympy__sympy-14248` 目标 F2P **2/2 全过**，但 **1 个 P2P 回归失败**。
@@ -302,7 +302,7 @@
 
 ### <a id="fix-031"></a>FIX-031 · 零回归筛选器单独使用会误选“局部改动、零回归但未修复问题”的半成品补丁
 
-- **状态**：`IN_PROGRESS` | **优先级**：`P0` | **类别**：Harness / Verification | **目标阶段**：Week 3 Day 6（Best-of-3 Sandbox Verifier）
+- **状态**：`DONE` | **优先级**：`P0` | **类别**：Harness / Verification | **目标阶段**：Week 3 Day 6（Best-of-3 Sandbox Verifier）
 - **相关位置**：`src/harness/eval/selector.py`（L91–L129）、`scripts/select_verified_patches.py`、`runs/week3/day5/regression-selector-native/decisions.json`、`runs/week3/day5/regression-selector-native-score/summary.json`
 - **现象与证据**：
   - 在 `regression-selector-native` 2 题实测中：
@@ -404,7 +404,7 @@
 
 ### <a id="fix-036"></a>FIX-036 · 双门禁筛选器“无法验证即弃权交空补丁”造成严重误杀（`archived` 仅 `10/30`）
 
-- **状态**：`IN_PROGRESS` | **优先级**：`P0` | **类别**：Harness / Verification | **目标阶段**：Week 3 Day 6 收口
+- **状态**：`DONE` | **优先级**：`P0` | **类别**：Harness / Verification | **目标阶段**：Week 3 Day 6 收口
 - **相关位置**：`scripts/select_verified_patches.py`（L67–L97）、`src/harness/eval/selector.py`（L32–L129）、`runs/week3/day6/best-of-3/evaluate.py`、`runs/week3/day6/best-of-3/archived/decisions.json`、`runs/week3/day6/best-of-3/archived/comparison.json`
 - **现象与证据**：
   - Day 6 `Stage 2/4` 在已归档 3 候选池（`ablation-fullprefix` 22/30 + `day4-repomap-tool` 22/30 + `day5/explorer-30` 22/30）上执行双门禁筛选与官方评分，结果仅 **`10/30（33.3%，去噪 10/26 = 38.5%）`**，较单路 `fullprefix` 基线倒退 12 题。
@@ -429,4 +429,10 @@
 - **验收标准**：`archived` 3 候选池官方 Pass@1 消除误杀并达到 **≥ 22/30（去噪 ≥ 21/26）**，`preflight-all` 3 候选池冲击 **≥ 23~24/30（去噪 ≥ 22~23/26）**，0 无故弃权空补丁。
 
 - **实施与验证**：回归和复现信号独立记录。四级排序优先保留验证证据，证据不足时仍择优提交合法源码补丁。Tier 2 在证据打平时优先主候选。混合补丁先剔除非源码段，再对剩余源码重新应用和验证，移除的路径写入判定记录。
-- **官方复评**：归档池与 Preflight 池均提交 30/30 个非空源码补丁，均为 22/30，去噪均为 21/26，最终无基础设施失败。归档池达到门槛，Preflight 池低于 23~24/30 的目标。复评仅重跑变化的预测，其他预测逐条核对一致后复用官方评分。 [归档池判定](../runs/week3/day6/tiered-replay/archived-source-only/decisions.json) · [归档池评分](../runs/week3/day6/tiered-replay/archived-source-only/score/summary.json) · [Preflight 池判定](../runs/week3/day6/tiered-replay/preflight-all-source-only/decisions.json) · [Preflight 池评分](../runs/week3/day6/tiered-replay/preflight-all-source-only/score/summary.json)
+- **官方复评**：
+  - 初版 4 级分层（无 LLM 决胜器）：归档池与 Preflight 池均提交 30/30 个非空源码补丁，均为 `22/30`（去噪 `21/26`）。
+  - **接入零泄露 LLM Diff Reviewer 同 Tier 决胜器（`--llm-reviewer`）后 6 并发错峰 30 题全量官方冷评验收通过**：
+    - **`archived-llm-review`**（`fullprefix + repomap-tool + explorer-30`）：**`23/30（76.7%）`、去噪 `22/26（84.6%）`**，`+1 / -0`（翻盘 `pytest-10356`），0 空补丁、0 基础设施失败、耗时 `318.5s`；
+    - **`preflight-all-llm-review`**（`fullprefix + repomap-tool + preflight`）：**`24/30（80.0%）`、去噪 `23/26（88.5%）`**，`+2 / -0`（同时翻盘 `pytest-10356` 与 `pytest-7324`，**零退化且 100% 打满三池干净 Oracle 上限**），0 空补丁、0 基础设施失败；候选分布 `{1: 17, 2: 5, 3: 8}`，验证 `preflight` Explorer 差异化支路直接贡献全部新增通过题。
+    - 剩余干净未过题收敛至最后 3 题：`django__django-13212`、`matplotlib__matplotlib-26466`、`sympy__sympy-14248`。
+  - 证据：[archived-llm-review 评分](../runs/week3/day6/tiered-replay/archived-llm-review/score/summary.json) · [preflight-all-llm-review 判定](../runs/week3/day6/tiered-replay/preflight-all-llm-review/decisions.json) · [preflight-all-llm-review 评分](../runs/week3/day6/tiered-replay/preflight-all-llm-review/score/summary.json)
