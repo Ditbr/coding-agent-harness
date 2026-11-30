@@ -15,6 +15,20 @@ from harness.runtime.base import CommandResult, SandboxRuntime, truncate_head_ta
 from harness.runtime.docker_env import docker_environment
 from harness.runtime.docker_exec import exec_output, open_exec_client
 
+TRANSIENT_DOCKER_ERRORS = (
+    "cannot connect to the docker daemon",
+    "connection reset",
+    "connection refused",
+    "connection aborted",
+    "remote end closed",
+    "read timed out",
+    "connect timeout",
+    "broken pipe",
+    "eof",
+    "tls handshake timeout",
+    "error during connect",
+)
+
 
 class DockerSandboxRuntime(SandboxRuntime):
     """Hardened Docker runtime executing stateless commands via `docker exec`.
@@ -34,6 +48,10 @@ class DockerSandboxRuntime(SandboxRuntime):
         host_mount: str | None = None,
         platform: str | None = None,
         base_commit: str | None = None,
+        *,
+        startup_retries: int = 3,
+        startup_backoff_seconds: float = 5.0,
+        probe_before_start: bool = False,
     ) -> None:
         self.config = config or SandboxConfig(backend="docker")
         self.image = image or self.config.docker_image
@@ -41,6 +59,9 @@ class DockerSandboxRuntime(SandboxRuntime):
         self.host_mount = host_mount
         self.platform = platform
         self.base_commit = base_commit
+        self.startup_retries = max(0, startup_retries)
+        self.startup_backoff_seconds = max(0.0, startup_backoff_seconds)
+        self.probe_before_start = probe_before_start
         self.container_name = f"coding-harness-{uuid.uuid4().hex[:10]}"
         self._container_id: str | None = None
         self._exec_client = None
@@ -73,17 +94,66 @@ class DockerSandboxRuntime(SandboxRuntime):
         args.extend([self.image, "infinity"])
         return args
 
+    @staticmethod
+    def _is_transient_error(message: str) -> bool:
+        lower = message.lower()
+        return any(marker in lower for marker in TRANSIENT_DOCKER_ERRORS)
+
+    def _ensure_docker_ready(self) -> None:
+        """Probe Docker daemon/tunnel health with exponential backoff before container startup."""
+        last_error = ""
+        for attempt in range(self.startup_retries + 1):
+            try:
+                probe = subprocess.run(
+                    ["docker", "info", "--format", "{{.ServerVersion}}"],
+                    capture_output=True, text=True, check=False,
+                    env=docker_environment(), timeout=15,
+                )
+                if probe.returncode == 0 and probe.stdout.strip():
+                    return
+                last_error = (probe.stderr or probe.stdout or "docker info failed").strip()
+            except subprocess.TimeoutExpired:
+                last_error = "docker info health probe timed out"
+            if attempt >= self.startup_retries:
+                break
+            delay = self.startup_backoff_seconds * (2 ** attempt)
+            if delay > 0:
+                time.sleep(delay)
+        raise RuntimeError(f"Docker daemon/tunnel health check failed after retries: {last_error}")
+
     def start(self) -> None:
-        try:
-            proc = subprocess.run(
-                self.build_run_args(), capture_output=True, text=True, check=False,
-                env=docker_environment(), timeout=self.config.cmd_timeout_seconds + 10,
-            )
-        except subprocess.TimeoutExpired as exc:
+        if self.probe_before_start:
+            self._ensure_docker_ready()
+        proc: subprocess.CompletedProcess[str] | None = None
+        last_error = ""
+        for attempt in range(self.startup_retries + 1):
+            try:
+                proc = subprocess.run(
+                    self.build_run_args(), capture_output=True, text=True, check=False,
+                    env=docker_environment(), timeout=self.config.cmd_timeout_seconds + 10,
+                )
+            except subprocess.TimeoutExpired as exc:
+                self._remove(self.container_name)
+                last_error = f"Docker sandbox startup timed out: {self.container_name}"
+                if attempt >= self.startup_retries:
+                    raise RuntimeError(last_error) from exc
+                delay = self.startup_backoff_seconds * (2 ** attempt)
+                if delay > 0:
+                    time.sleep(delay)
+                self._ensure_docker_ready()
+                continue
+            if proc.returncode == 0:
+                break
+            last_error = proc.stderr.strip()
+            if not self._is_transient_error(last_error) or attempt >= self.startup_retries:
+                raise RuntimeError(f"Failed to start Docker sandbox: {last_error}")
             self._remove(self.container_name)
-            raise RuntimeError(f"Docker sandbox startup timed out: {self.container_name}") from exc
-        if proc.returncode != 0:
-            raise RuntimeError(f"Failed to start Docker sandbox: {proc.stderr.strip()}")
+            delay = self.startup_backoff_seconds * (2 ** attempt)
+            if delay > 0:
+                time.sleep(delay)
+            self._ensure_docker_ready()
+
+        assert proc is not None
         self._container_id = proc.stdout.strip()
         try:
             self._exec_client = open_exec_client()
