@@ -137,6 +137,17 @@ class TestOpenAICompatibleClient(unittest.TestCase):
         self.assertEqual(payload["thinking"], {"type": "enabled"})
         self.assertGreaterEqual(payload["max_tokens"], 16384)
 
+    def test_report_request_caps_output_without_enabling_reasoning(self):
+        config = LLMConfig(thinking="enabled", max_tokens=16384)
+        response = BytesIO(json.dumps(GATEWAY_RESPONSE).encode())
+        with patch("urllib.request.urlopen", return_value=response) as send:
+            OpenAICompatibleClient(config).chat_report([{"role": "user", "content": "report"}])
+        payload = json.loads(send.call_args.args[0].data)
+        self.assertEqual(payload["thinking"], {"type": "disabled"})
+        self.assertEqual(payload["max_tokens"], 4096)
+        self.assertNotIn("tools", payload)
+        self.assertEqual(config.thinking, "enabled")
+
     def test_env_configuration_supports_cny_rates(self):
         env = {
             "LLM_INPUT_COST_PER_1M_CNY": "2.0",

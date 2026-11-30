@@ -37,6 +37,10 @@ class LLMClient(ABC):
     ) -> LLMResponse:
         """Send chat messages + optional tool schemas and return parsed LLMResponse."""
 
+    def chat_report(self, messages: list[dict[str, Any]]) -> LLMResponse:
+        """Format a report using existing evidence."""
+        return self.chat(messages)
+
 
 class OpenAICompatibleClient(LLMClient):
     """Zero-dependency client targeting OpenAI, DeepSeek, Qwen, or a custom LLM Gateway."""
@@ -122,9 +126,18 @@ class OpenAICompatibleClient(LLMClient):
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
     ) -> LLMResponse:
+        return self._chat(messages, tools, self.config.thinking, self.config.max_tokens)
+
+    def chat_report(self, messages: list[dict[str, Any]]) -> LLMResponse:
+        thinking = "disabled" if self.config.thinking else ""
+        return self._chat(messages, None, thinking, min(self.config.max_tokens, 4096))
+
+    def _chat(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None,
+        thinking: str, max_tokens: int,
+    ) -> LLMResponse:
         url = self.config.base_url.rstrip("/") + "/chat/completions"
-        max_tokens = self.config.max_tokens
-        if self.config.thinking == "enabled":
+        if thinking == "enabled":
             max_tokens = max(max_tokens, 16384)
         payload: dict[str, Any] = {
             "model": self.config.model,
@@ -135,8 +148,8 @@ class OpenAICompatibleClient(LLMClient):
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
-        if self.config.thinking:
-            payload["thinking"] = {"type": self.config.thinking}
+        if thinking:
+            payload["thinking"] = {"type": thinking}
 
         body = json.dumps(payload).encode("utf-8")
         headers = {

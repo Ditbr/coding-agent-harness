@@ -223,7 +223,7 @@ def main() -> int:
     parser.add_argument("--predictions", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True, help="New directory for logs and report")
     parser.add_argument("--timeout", type=int, default=900)
-    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--docker-timeout", type=int, default=60)
     parser.add_argument("--retries", type=int, default=2)
     parser.add_argument("--resume", action="store_true")
