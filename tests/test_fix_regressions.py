@@ -101,6 +101,7 @@ def test_audit_recovers_django_empty_subtest_failures_from_log(tmp_path):
 
 
 def test_docker_proxy_and_pipefail(monkeypatch, tmp_path):
+    monkeypatch.setenv("SANDBOX_DOCKER_EXEC", "cli")
     merger = docker_environment({"NO_PROXY": "one.test,localhost", "no_proxy": "two.test"})
     assert merger["NO_PROXY"] == merger["no_proxy"] == "127.0.0.1,localhost,::1,one.test,two.test"
     assert LocalWorkspaceRuntime(tmp_path).run_command("false | true").exit_code != 0
@@ -124,6 +125,7 @@ def test_docker_proxy_and_pipefail(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("export_timeout", [False, True])
 def test_docker_host_exec_timeout_preserves_patch(monkeypatch, export_timeout):
+    monkeypatch.setenv("SANDBOX_DOCKER_EXEC", "cli")
     patch = "diff --git a/file.py b/file.py\n--- a/file.py\n+++ b/file.py\n@@ -1 +1 @@\n-old\n+new\n"
     actions = [
         subprocess.CompletedProcess([], 0, stdout="container", stderr=""),
@@ -581,3 +583,26 @@ def test_compaction_rejects_negligible_savings():
     bloated_summary = {key: "w" * 350 for key in COMPACTION_SECTIONS}
     with pytest.raises(ValueError, match="meaningfully shorten"):
         ctx.compact(json.dumps(bloated_summary))
+
+
+def test_sdk_exec_reads_prefetched_frames_before_touching_raw_socket():
+    import io
+    import struct
+    import time
+
+    from harness.runtime.docker_exec import exec_output
+
+    def frame(channel, data):
+        return struct.pack(">BxxxI", channel, len(data)) + data
+
+    buffered = io.BytesIO(frame(1, b"head") + frame(2, b"error"))
+    stream = Mock()
+    stream._response.raw._fp.fp = buffered
+    stream._sock.recv.side_effect = AssertionError("raw socket lost prefetched bytes")
+    client = Mock()
+    client.exec_start.return_value = stream
+    client.exec_inspect.return_value = {"ExitCode": 7}
+
+    assert exec_output(client, "id", 1, time.monotonic() + 10) == ("head", "error", 7)
+    stream.close.assert_called_once()
+    stream._response.close.assert_called_once()

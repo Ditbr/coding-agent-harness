@@ -6,15 +6,17 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Barrier
 
 from harness.agent.controller import AgentController
 from harness.config import HarnessConfig
-from harness.events.schema import TokenUsage, ToolCallRequest
+from harness.events.schema import EventType, Observation, TokenUsage, ToolCallRequest
 from harness.events.stream import EventStream, JsonlTrajectoryLogger
 from harness.llm.client import LLMResponse, MockLLMClient
 from harness.repomap.mapper import RepoMapper
 from harness.runtime.local import LocalWorkspaceRuntime
 from harness.tools.aci import build_default_tool_registry
+from harness.tools.registry import ToolRegistry, ToolSpec
 
 
 class TestAgentLoopEndToEnd(unittest.TestCase):
@@ -223,3 +225,34 @@ class TestAgentLoopEndToEnd(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_pure_reads_overlap_and_publish_in_request_order_with_isolated_errors(tmp_path):
+    simultaneous = Barrier(2)
+
+    def read(path):
+        simultaneous.wait(timeout=2)
+        if path == "bad":
+            raise FileNotFoundError(path)
+        return Observation("view_file", "ok", path)
+
+    registry = ToolRegistry()
+    registry.register(ToolSpec("view_file", "", {}, read))
+    model = MockLLMClient([
+        LLMResponse(tool_calls=[
+            ToolCallRequest("first", "view_file", {"path": "good"}),
+            ToolCallRequest("second", "view_file", {"path": "bad"}),
+        ]),
+        LLMResponse(content="done"),
+    ])
+    stream = EventStream()
+    with LocalWorkspaceRuntime(tmp_path) as runtime:
+        result = AgentController(model, runtime, registry, stream).run("Read both files")
+
+    assert result.status == "finished"
+    observations = [
+        (e.payload["call_id"], e.payload["status"])
+        for e in stream.events if e.event_type == EventType.OBSERVATION
+    ]
+    assert observations == [("first", "ok"), ("second", "error")]
+    assert "FileNotFoundError" in model.calls[1]["messages"][-1]["content"]

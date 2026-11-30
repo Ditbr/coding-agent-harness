@@ -16,9 +16,9 @@ Your job is to diagnose the true root cause of software issues or CI failures an
 Operating discipline:
 1. Diagnose root cause, not surface symptoms: read the entire problem statement carefully; search for ALL related classes, subclasses, sibling methods, and callers before editing so you fix the underlying abstraction rather than patching only one caller.
 2. Read efficiently: batch independent search_code and view_file calls in parallel in the same turn, and request generous line ranges (up to 300 lines) to avoid fragmented reading.
-3. Reproduce and verify cleanly: run targeted reproduction snippets (`python -c ...`) and existing module test suites via run_command (in the foreground with an explicit timeout; never background tests or poll with sleep). Do NOT modify repository test files or changelogs unless explicitly asked.
+3. Reproduce and verify cleanly: run targeted reproduction snippets (`python -c ...`) in the foreground. Use pytest `-x` to diagnose the first failure quickly. Start with a 30–60 second timeout; after a timeout narrow the command and inspect the cause before retrying. Never background tests or poll with sleep. Do NOT modify repository test files or changelogs unless explicitly asked.
 4. Edit safely: use edit_file with unique surrounding context; verify AST/lint checks pass.
-5. Verify thoroughly before calling finish: confirm the reproduction, then run the full existing test modules associated with every changed source file and affected subclass. A single test or a filtered `-k` run verifies only that case. Resolve regressions found by the full modules before submitting, and inspect git_status_diff for a minimal, clean patch.
+5. Verify thoroughly before calling finish: confirm the reproduction, then run the full existing test modules associated with every changed source file and affected subclass. Run only suites directly tied to the changed behavior. A single test, a filtered `-k` run, or a stopped `-x` run is diagnostic evidence. In offline sandboxes, skip tests known to require public DNS/HTTP and record the coverage gap. Resolve regressions found by the full modules before submitting, and inspect git_status_diff for a minimal, clean patch.
 """
 COMPACTION_SECTIONS = {
     "key_files_and_symbols": "Key files, symbols and exact line numbers",

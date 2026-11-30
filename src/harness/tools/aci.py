@@ -226,7 +226,12 @@ def build_default_tool_registry(
             content=f"Successfully edited '{path}' (AST check passed).\nUpdated context:\n{preview}",
         )
 
-    def run_command(command: str, timeout: int = 60) -> Observation:
+    configured_timeout = getattr(getattr(runtime, "config", None), "cmd_timeout_seconds", None)
+    command_timeout = configured_timeout if type(configured_timeout) is int else 60
+
+    def run_command(command: str, timeout: int = command_timeout) -> Observation:
+        if type(timeout) is not int or timeout <= 0:
+            raise ValueError("timeout must be a positive integer in seconds")
         res, evidence = gate.run_command(command, timeout) if gate else (runtime.run_command(command, timeout=timeout), {})
         status = "ok" if res.exit_code == 0 else "error"
         output = res.combined_output or "(no output)"
@@ -310,13 +315,14 @@ def build_default_tool_registry(
         description=(
             "Run a stateless shell command (e.g., pytest, python, git) in the repo root. "
             "Run tests in the foreground with an explicit timeout. Do not start tests in the "
-            "background or poll for results with sleep. Choose a smaller test subset if needed."
+            "background or poll for results with sleep. Use -x for diagnosis, then verify the directly "
+            "affected full modules. Narrow a timed-out command before retrying."
         ),
         parameters={
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "Shell command to execute."},
-                "timeout": {"type": "integer", "default": 60},
+                "timeout": {"type": "integer", "minimum": 1, "default": command_timeout},
             },
             "required": ["command"],
         },

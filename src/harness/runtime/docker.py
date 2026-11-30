@@ -13,6 +13,7 @@ from pathlib import Path
 from harness.config import SandboxConfig
 from harness.runtime.base import CommandResult, SandboxRuntime, truncate_head_tail
 from harness.runtime.docker_env import docker_environment
+from harness.runtime.docker_exec import exec_output, open_exec_client
 
 
 class DockerSandboxRuntime(SandboxRuntime):
@@ -42,6 +43,7 @@ class DockerSandboxRuntime(SandboxRuntime):
         self.base_commit = base_commit
         self.container_name = f"coding-harness-{uuid.uuid4().hex[:10]}"
         self._container_id: str | None = None
+        self._exec_client = None
         self._patch_base = "HEAD"
         self._checkpoints: dict[str, str] = {}
 
@@ -84,14 +86,18 @@ class DockerSandboxRuntime(SandboxRuntime):
             raise RuntimeError(f"Failed to start Docker sandbox: {proc.stderr.strip()}")
         self._container_id = proc.stdout.strip()
         try:
+            self._exec_client = open_exec_client()
             self._checked_command(
                 "if command -v git >/dev/null; then "
                 f"git config --global --add safe.directory {shlex.quote(self.workdir)}; fi"
             )
             if self.base_commit:
-                actual, parents, subject = self._checked_command(
+                metadata = self._checked_command(
                     "git log -1 --format='%H%n%P%n%s'",
                 ).splitlines()
+                if len(metadata) != 3:
+                    raise RuntimeError("Docker sandbox returned incomplete base commit metadata")
+                actual, parents, subject = metadata
                 if actual != self.base_commit and (parents, subject) != (self.base_commit, "SWE-bench"):
                     raise RuntimeError(f"Image HEAD {actual} differs from expected {self.base_commit}")
                 # Published images may commit benchmark test-file removal on top of base_commit.
@@ -101,6 +107,9 @@ class DockerSandboxRuntime(SandboxRuntime):
             raise
 
     def stop(self) -> None:
+        if self._exec_client is not None:
+            self._exec_client.close()
+            self._exec_client = None
         if not self._container_id:
             return
         self._remove(self._container_id)
@@ -129,31 +138,31 @@ class DockerSandboxRuntime(SandboxRuntime):
     ) -> CommandResult:
         cid = self._require_started()
         start_ts = time.monotonic()
+        deadline = start_ts + timeout + 10
         timed_out = False
-        args = ["docker", "exec", "-w", self.workdir]
-        if stdin is not None:
-            args.append("-i")
         shell_flags = "-o pipefail " if self.config.pipefail else ""
-        args.extend([
-            cid, "bash", "-c",
+        wrapped = [
+            "bash", "-c",
             (
                 'export PATH="/opt/miniconda3/envs/testbed/bin:/opt/miniconda3/bin:$PATH"\n'
                 f'exec timeout --verbose --signal=KILL "$1" bash {shell_flags}-c "$2"'
             ),
             "harness", str(timeout), command,
-        ])
+        ]
         try:
-            proc = subprocess.run(
-                args,
-                input=stdin,
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout + 10,
-                check=False,
-                env=docker_environment(),
-            )
-            stdout, stderr, exit_code = proc.stdout, proc.stderr, proc.returncode
+            exec_id = self._prepare_sdk_exec(cid, wrapped) if stdin is None else None
+            if exec_id:
+                stdout, stderr, exit_code = self._read_sdk_exec(exec_id, timeout, deadline)
+            else:
+                args = ["docker", "exec", "-w", self.workdir]
+                if stdin is not None:
+                    args.append("-i")
+                proc = subprocess.run(
+                    [*args, cid, *wrapped],
+                    input=stdin, capture_output=True, encoding="utf-8", errors="replace",
+                    timeout=max(0, deadline - time.monotonic()), check=False, env=docker_environment(),
+                )
+                stdout, stderr, exit_code = proc.stdout, proc.stderr, proc.returncode
             # GNU timeout kills the process group inside the container.
             timed_out = exit_code == 137 and "timeout: sending signal KILL to command" in stderr
         except subprocess.TimeoutExpired as exc:
@@ -179,6 +188,30 @@ class DockerSandboxRuntime(SandboxRuntime):
             timed_out=timed_out,
             truncated=t1 or t2,
         )
+
+    def _prepare_sdk_exec(self, cid: str, command: list[str]) -> str | None:
+        if self._exec_client is None:
+            return None
+        from docker.errors import DockerException
+        from requests.exceptions import RequestException
+
+        try:
+            return self._exec_client.exec_create(cid, command, workdir=self.workdir)["Id"]
+        except (DockerException, RequestException, OSError):
+            # Creating an exec does not start it, so the CLI may issue the command safely.
+            return None
+
+    def _read_sdk_exec(self, exec_id: str, timeout: int, deadline: float) -> tuple[str, str, int]:
+        from docker.errors import DockerException
+        from requests.exceptions import RequestException, Timeout
+
+        try:
+            return exec_output(self._exec_client, exec_id, timeout, deadline)
+        except Timeout as exc:
+            raise subprocess.TimeoutExpired("Docker SDK exec", timeout + 10) from exc
+        except (DockerException, RequestException, OSError) as exc:
+            # The daemon may already be running the command. Do not replay a possible write.
+            raise RuntimeError(f"Docker SDK exec failed after dispatch: {exc}") from exc
 
     def _checked_command(
         self, command: str, stdin: str | None = None, *, retry_timeout: bool = False,

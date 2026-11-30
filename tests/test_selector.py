@@ -2,7 +2,15 @@
 
 from unittest.mock import MagicMock, Mock
 
-from harness.eval.selector import check_baseline_reproducers, related_modules, verify_candidate
+from harness.eval.selector import (
+    CandidateVerdict,
+    _failures,
+    check_baseline_reproducers,
+    rank_candidates,
+    related_modules,
+    source_candidate,
+    verify_candidate,
+)
 from harness.runtime.base import CommandResult
 
 PATCH = """diff --git a/pkg/figure.py b/pkg/figure.py
@@ -118,3 +126,67 @@ def test_reproducer_crash_or_existing_pass_does_not_demonstrate_a_bug():
     outcomes = check_baseline_reproducers(Mock(return_value=baseline), checks, 30)
 
     assert outcomes == {"already_fixed": "passed", "crash": "unverified", "timeout": "unverified"}
+
+
+def test_reproduction_runs_independently_when_regression_baseline_is_unavailable():
+    baseline, candidate = MagicMock(), MagicMock()
+    baseline.__enter__.return_value = baseline
+    candidate.__enter__.return_value = candidate
+    baseline.list_files.return_value = ["pkg/figure.py"]
+    candidate.run_command.return_value = CommandResult("HARNESS_REPRODUCER_PASS", "", 0, 1)
+
+    verdict = verify_candidate(
+        Mock(side_effect=[baseline, candidate, candidate]), "example/repo", PATCH,
+        reproducers={"issue": "def check(): return True"}, baseline_reproductions={"issue": "failed"},
+    )
+
+    assert verdict.status == "no_existing_test_modules"
+    assert verdict.regression_status == "unverified"
+    assert verdict.reproduction_status == "passed"
+    assert verdict.tier == 2
+    candidate.run_command.assert_called_once()
+
+
+def test_four_tiers_keep_usable_fallbacks_and_prefer_unverified_over_known_regression():
+    def entry(number, regression, reproduction="unavailable", valid=True):
+        verdict = CandidateVerdict(
+            "candidate", source_paths=["code.py"] if valid else [],
+            regression_status=regression, reproduction_status=reproduction,
+        )
+        return verdict, number, str(number)
+
+    known_regression = entry(1, "regression", "passed")
+    fallback = entry(2, "unverified")
+    clean = entry(3, "clean", "failed")
+    reproduced = entry(4, "unverified", "passed")
+    verified = entry(5, "clean", "passed")
+    invalid = entry(6, "clean", "passed", valid=False)
+    ordered = [known_regression, fallback, clean, reproduced, verified]
+    assert [row[0].tier for row in ordered] == [4, 4, 3, 2, 1]
+    for count in range(1, len(ordered) + 1):
+        assert rank_candidates([invalid, *ordered[:count]]) == (count, str(count))
+    assert rank_candidates([invalid]) == (None, "")
+
+
+def test_pytest_failures_are_parsed_despite_a_separate_stderr_warning():
+    result = CommandResult(
+        "FAILED pkg/tests/test_figure.py::test_spacing[wide panels] - AssertionError\n"
+        "===== 1 failed, 13 passed in 0.08s =====\n",
+        "deprecated dependency warning\n", 1, 80,
+    )
+    assert _failures(result, runner="pytest") == {"pkg/tests/test_figure.py::test_spacing[wide panels]"}
+
+
+def test_tier_two_tie_prefers_primary_candidate_over_smaller_patch():
+    verdict = CandidateVerdict(
+        "baseline_unverified", source_paths=["code.py"], reproduction_status="passed",
+    )
+    assert rank_candidates([(verdict, 1, "complete change"), (verdict, 2, "short")]) == (
+        1, "complete change",
+    )
+
+
+def test_source_candidate_removes_ancillary_hunks_and_keeps_source_patch():
+    test_edit = PATCH.replace("pkg/figure.py", "pkg/tests/test_figure.py")
+    assert source_candidate(PATCH + test_edit) == (PATCH, ["pkg/tests/test_figure.py"])
+    assert source_candidate(test_edit) == (test_edit, [])
