@@ -8,9 +8,11 @@ from harness.eval.selector import (
     check_baseline_reproducers,
     rank_candidates,
     related_modules,
+    review_tied_candidates,
     source_candidate,
     verify_candidate,
 )
+from harness.llm.client import LLMResponse
 from harness.runtime.base import CommandResult
 
 PATCH = """diff --git a/pkg/figure.py b/pkg/figure.py
@@ -190,3 +192,71 @@ def test_source_candidate_removes_ancillary_hunks_and_keeps_source_patch():
     test_edit = PATCH.replace("pkg/figure.py", "pkg/tests/test_figure.py")
     assert source_candidate(PATCH + test_edit) == (PATCH, ["pkg/tests/test_figure.py"])
     assert source_candidate(test_edit) == (test_edit, [])
+
+
+def test_llm_reviewer_breaks_same_tier_tie_for_more_complete_patch():
+    verdict = CandidateVerdict(
+        "reproduction_missing", source_paths=["src/_pytest/mark/expression.py"],
+        regression_status="clean", reproduction_status="unavailable",
+    )
+    short_partial = "diff --git a/src/_pytest/mark/expression.py b/src/_pytest/mark/expression.py\n+only True\n"
+    full_fix = "diff --git a/src/_pytest/mark/expression.py b/src/_pytest/mark/expression.py\n+handles True False None\n"
+    llm = Mock()
+    llm.chat.return_value = LLMResponse(
+        content='```json\n{"selected": 3, "reason": "Candidate 3 handles True, False, and None cleanly."}\n```',
+    )
+    review_meta = {}
+    chosen, patch = rank_candidates(
+        [(verdict, 1, short_partial), (verdict, 3, full_fix)],
+        reviewer=lambda tied: review_tied_candidates(
+            llm, repo="pytest-dev/pytest", problem_statement="Handle True, False, None", candidates=tied,
+        ),
+        review_out=review_meta,
+    )
+    assert (chosen, patch) == (3, full_fix)
+    assert review_meta["selected"] == 3
+    assert review_meta["used_fallback"] is False
+    assert review_meta["candidates"] == [1, 3]
+    prompt = llm.chat.call_args.kwargs["messages"][1]["content"]
+    assert "Handle True, False, None" in prompt
+    assert "Candidate 1" in prompt and "Candidate 3" in prompt
+
+
+def test_llm_reviewer_skipped_when_tier_already_decides():
+    tier1 = CandidateVerdict(
+        "verified", source_paths=["code.py"], regression_status="clean", reproduction_status="passed",
+        reproductions={"check": "passed"},
+    )
+    tier3 = CandidateVerdict(
+        "reproduction_failed", source_paths=["code.py"], regression_status="clean", reproduction_status="failed",
+    )
+    reviewer = Mock()
+    assert rank_candidates([(tier3, 1, "a"), (tier1, 2, "bb")], reviewer=reviewer) == (2, "bb")
+    reviewer.assert_not_called()
+
+
+def test_llm_reviewer_falls_back_cleanly_on_invalid_output_or_error():
+    verdict = CandidateVerdict(
+        "reproduction_missing", source_paths=["code.py"], regression_status="clean",
+    )
+    llm = Mock()
+    llm.chat.return_value = LLMResponse(content='{"selected": 99, "reason": "bad id"}')
+    review_meta = {}
+    chosen, patch = rank_candidates(
+        [(verdict, 1, "short"), (verdict, 2, "longer patch")],
+        reviewer=lambda tied: review_tied_candidates(
+            llm, repo="example/repo", problem_statement="bug", candidates=tied,
+        ),
+        review_out=review_meta,
+    )
+    assert (chosen, patch) == (1, "short")
+    assert review_meta["used_fallback"] is True
+
+    llm.chat.side_effect = RuntimeError("gateway timeout")
+    chosen2, patch2 = rank_candidates(
+        [(verdict, 1, "short"), (verdict, 2, "longer patch")],
+        reviewer=lambda tied: review_tied_candidates(
+            llm, repo="example/repo", problem_statement="bug", candidates=tied,
+        ),
+    )
+    assert (chosen2, patch2) == (1, "short")
