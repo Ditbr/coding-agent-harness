@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+from harness.agent.explorer import READ_TOOLS, Explorer
 from harness.agent.explorer import TOOL_NAME as EXPLORER_TOOL
-from harness.agent.explorer import Explorer
 from harness.config import HarnessConfig
 from harness.context.manager import DEFAULT_SYSTEM_PROMPT, ContextManager
-from harness.events.schema import Action, Event, EventType, Observation, TokenUsage
+from harness.events.schema import Action, Event, EventType, Observation, TokenUsage, ToolCallRequest
 from harness.events.stream import EventStream
 from harness.llm.client import LLMClient
 from harness.runtime.base import SandboxRuntime
@@ -183,6 +184,13 @@ class AgentController:
         self.context.add_user_message(initial_user)
         tool_schemas = tools.schemas()
 
+        def publish_action(call: ToolCallRequest, step: int, thought: str) -> None:
+            action = Action(tool=call.name, args=call.arguments, call_id=call.call_id, thought=thought)
+            self.event_stream.publish(Event(
+                run_id=rid, instance_id=instance_id, step=step,
+                event_type=EventType.ACTION, payload=action.to_dict(),
+            ))
+
         for step in range(1, self.config.max_steps + 1):
             if total_cost >= self.config.max_cost_usd:
                 status = "budget_exceeded"
@@ -271,18 +279,35 @@ class AgentController:
             loop_flag = False
             remaining_steps = self.config.max_steps - step
             num_calls = len(response.tool_calls)
+            signatures = [
+                f"{call.name}:{json.dumps(call.arguments, sort_keys=True, ensure_ascii=False)}"
+                for call in response.tool_calls
+            ]
+            parallel_observations = []
+            if num_calls > 1 and all(
+                call.name in READ_TOOLS and tools.has(call.name) and "__parse_error__" not in call.arguments
+                for call in response.tool_calls
+            ):
+                history = [*recent_signatures, *signatures]
+                k = self.config.max_consecutive_duplicates
+                hits_guard = any(
+                    len(set(history[end - k:end])) == 1
+                    for end in range(max(k, len(recent_signatures) + 1), len(history) + 1)
+                )
+                if not hits_guard:
+                    for call in response.tool_calls:
+                        publish_action(call, step, response.content)
+                    with ThreadPoolExecutor(max_workers=min(num_calls, 8)) as pool:
+                        parallel_observations = list(pool.map(
+                            lambda call: tools.execute(call.name, call.arguments, call_id=call.call_id),
+                            response.tool_calls,
+                        ))
             for tc_idx, tc in enumerate(response.tool_calls):
                 explorer_step, explorer_call_id = step, tc.call_id
-                action = Action(tool=tc.name, args=tc.arguments, call_id=tc.call_id, thought=response.content)
-                self.event_stream.publish(Event(
-                    run_id=rid,
-                    instance_id=instance_id,
-                    step=step,
-                    event_type=EventType.ACTION,
-                    payload=action.to_dict(),
-                ))
+                if not parallel_observations:
+                    publish_action(tc, step, response.content)
 
-                sig = f"{tc.name}:{json.dumps(tc.arguments, sort_keys=True, ensure_ascii=False)}"
+                sig = signatures[tc_idx]
                 recent_signatures.append(sig)
                 k = self.config.max_consecutive_duplicates
                 if len(recent_signatures) >= k and len(set(recent_signatures[-k:])) == 1:
@@ -320,6 +345,8 @@ class AgentController:
                         ),
                         call_id=tc.call_id,
                     )
+                elif parallel_observations:
+                    obs = parallel_observations[tc_idx]
                 else:
                     obs = tools.execute(tc.name, tc.arguments, call_id=tc.call_id)
                 if tc.name == "edit_file" and obs.status == "ok":

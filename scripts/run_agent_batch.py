@@ -150,6 +150,7 @@ def main() -> int:
     config["llm"].pop("api_key")
     config.pop("trajectories_dir")
     inputs = [
+        "scoped-test-prompt-v1",
         [asdict(instance) for instance in instances], config, args.with_repomap, args.with_verification,
     ]
     if args.with_verification:
