@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import re
-from collections import Counter
+from collections import Counter, deque
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import TypeVar
 
 from harness.eval.models import (
     AgentTask,
@@ -26,6 +28,21 @@ NETWORK_FAILURES = re.compile(
 
 
 EVALUATION_INTERRUPTED = frozenset({"evaluation_error", "timeout", "missing_prediction"})
+_T = TypeVar("_T")
+
+
+def interleave_by_repo(items: Sequence[_T], repo_key: Callable[[_T], str]) -> list[_T]:
+    """Round-robin items across repositories so heavy repos do not clump together."""
+    buckets: dict[str, deque[_T]] = {}
+    for item in items:
+        buckets.setdefault(repo_key(item), deque()).append(item)
+    order = sorted(buckets.keys(), key=lambda repo: -len(buckets[repo]))
+    scheduled: list[_T] = []
+    while any(buckets[repo] for repo in order):
+        for repo in order:
+            if buckets[repo]:
+                scheduled.append(buckets[repo].popleft())
+    return scheduled
 
 
 def infrastructure_failures(rows: list[dict], noise_ids: set[str] | frozenset[str]) -> dict[str, list[dict]]:

@@ -606,3 +606,69 @@ def test_sdk_exec_reads_prefetched_frames_before_touching_raw_socket():
     assert exec_output(client, "id", 1, time.monotonic() + 10) == ("head", "error", 7)
     stream.close.assert_called_once()
     stream._response.close.assert_called_once()
+
+
+def test_interleave_by_repo_staggers_same_repo_tasks():
+    from harness.eval.runner import interleave_by_repo
+
+    rows = [
+        {"instance_id": "django__django-1", "repo": "django/django"},
+        {"instance_id": "django__django-2", "repo": "django/django"},
+        {"instance_id": "matplotlib__matplotlib-1", "repo": "matplotlib/matplotlib"},
+        {"instance_id": "matplotlib__matplotlib-2", "repo": "matplotlib/matplotlib"},
+        {"instance_id": "matplotlib__matplotlib-3", "repo": "matplotlib/matplotlib"},
+        {"instance_id": "psf__requests-1", "repo": "psf/requests"},
+    ]
+    scheduled = interleave_by_repo(rows, repo_key=lambda row: row["repo"])
+    assert [row["instance_id"] for row in scheduled] == [
+        "matplotlib__matplotlib-1",
+        "django__django-1",
+        "psf__requests-1",
+        "matplotlib__matplotlib-2",
+        "django__django-2",
+        "matplotlib__matplotlib-3",
+    ]
+
+
+def test_evaluation_interleaves_execution_while_preserving_output_order(monkeypatch, tmp_path):
+    docker = pytest.importorskip("docker")
+    pytest.importorskip("swebench")
+
+    script = load_script("run_swebench_eval")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DOCKER_HOST", "tcp://127.0.0.1:12345")
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+    client = Mock()
+    monkeypatch.setattr(docker, "from_env", Mock(return_value=client))
+    monkeypatch.setattr(
+        "swebench.harness.utils.make_test_spec",
+        lambda row: SimpleNamespace(instance_id=row["instance_id"], image="image"),
+    )
+    executed = []
+
+    def grade(spec, *args, **kwargs):
+        executed.append(spec.instance_id)
+        return spec.instance_id, {spec.instance_id: {
+            "resolved": True, "tests_status": {"FAIL_TO_PASS": {}, "PASS_TO_PASS": {}},
+        }}
+
+    monkeypatch.setattr("swebench.harness.run_evaluation.run_instance", grade)
+    rows = [
+        {"instance_id": "matplotlib__matplotlib-1", "repo": "matplotlib/matplotlib"},
+        {"instance_id": "matplotlib__matplotlib-2", "repo": "matplotlib/matplotlib"},
+        {"instance_id": "django__django-1", "repo": "django/django"},
+        {"instance_id": "django__django-2", "repo": "django/django"},
+    ]
+    predictions = {row["instance_id"]: {"model_name_or_path": "model", "model_patch": "diff"} for row in rows}
+    args = argparse.Namespace(
+        mode="predictions", network="default", retries=0, docker_timeout=5, timeout=5,
+        workers=1, resume=False, pip_no_build_isolation=True,
+    )
+    report = script.evaluate(args, rows, predictions)
+    assert executed == [
+        "matplotlib__matplotlib-1",
+        "django__django-1",
+        "matplotlib__matplotlib-2",
+        "django__django-2",
+    ]
+    assert [inst["instance_id"] for inst in report["instances"]] == [row["instance_id"] for row in rows]
