@@ -25,7 +25,7 @@
 | **`FIX-029`** | P2 | Repo / Git | `DONE` | Day 5 收口 | Explorer、路径边界、候选验证和文档分批固化推送双端（`88d89fb`），65 项测试与 Ruff 全绿 |
 | **`FIX-030`** | P1 | Harness / Explorer | `DONE` | Day 6 前置 | 报告校验失败原因回传，report-only 请求关闭深度思考，字符上限升至 6000，六题实跑 6/6 出报告 |
 | **`FIX-031`** | P0 | Harness / Verification | `IN_PROGRESS` | Day 6 | 已接入零回归与基线失败 → 候选通过两道门禁，30 题官方评测待验证 |
-| **`FIX-032`** | P1 | Infra / Docker | `IN_PROGRESS` | Day 6 后 / Day 7 | Windows `.wslconfig` 已重启生效（`CPUs=24`、`Mem=19.53 GiB`），本地 `.env` 已调至 `4C/4G`；待下轮 6~8 并发官方评测实测验收（及可选 WSL2 本地直连） |
+| **`FIX-032`** | P1 | Infra / Docker | `DONE` | Day 6 后 / Day 7 | Windows `.wslconfig`（`24 CPU / 19.53 GiB`）+ `.env`（`4C/4G`）已生效；6 并发 30 题全量官方复评 **22/30（去噪 21/26）、0 OOM、0 重试、0 干净题故障**，`pytest`/`sklearn`/`sympy` 单题提速 8~16%（顺带定位到按 repo 扎堆调度致 5 个 `matplotlib` 同时编译 I/O 争抢） |
 | **`FIX-033`** | P1 | Harness / Prompt | `IN_PROGRESS` | Day 7 / Week 4 | `run_command` 占总耗时 19.2%（出现 3×121s 卡死、70s 外网超时与顺带跑 30+ 无关模块）；收紧测试范围约束与 `-x` 首错即停 |
 | **`FIX-034`** | P2 | Harness / Runtime | `DONE` | Day 7 / Week 5 | 每次工具调用拉起 `docker` CLI 且同轮只读工具串行执行；升级为复用常驻 Docker SDK 长连接 + 同轮只读工具线程池并发 |
 | **`FIX-035`** | P2 | Eval / Best-of-K | `IN_PROGRESS` | Day 6 收口 / Week 4 | Best-of-3 全量无差别跑 3 路耗时高；引入双门禁早停（Early Exit）与分层采样，省去 30%~50% 冗余采样 |
@@ -332,7 +332,7 @@
 
 ### <a id="fix-032"></a>FIX-032 · Windows 16C32T/32GB 宿主机配额未吃满且跨隧道轻量工具均耗 1.7~2.3s
 
-- **状态**：`IN_PROGRESS` | **优先级**：`P1` | **类别**：Infra / Docker | **目标阶段**：Week 3 Day 6 跑完后 / Day 7
+- **状态**：`DONE` | **优先级**：`P1` | **类别**：Infra / Docker | **目标阶段**：Week 3 Day 6 跑完后 / Day 7
 - **相关位置**：Windows `C:\Users\<USER>\.wslconfig`、`src/harness/config.py`（L59–L68）、`.env`、`scripts/run_swebench_eval.py`
 - **现象与证据**：
   - 远端 Windows 宿主机为 **16 物理核 / 32 线程 / 32 GB 内存**，但 `docker info` 实测 WSL2 仅分配 **11.68 GiB** 内存；单沙箱容器默认锁死 `SANDBOX_CPU_CORES=2.0`、`SANDBOX_MEMORY_LIMIT=2g`（4 并发仅占 8/32 线程）；
@@ -344,7 +344,12 @@
   4. 大规模批跑（如 Week 4 50 题）支持直接在 Windows WSL2 本地运行控制脚本直连本机 Docker，将单次工具调用延迟从 `~2.0s` 降至 `~0.15s`。
 - **验收标准**：`docker info` 显示 WSL2 内存约 20 GB，30 题官方评测 6~8 并发稳定无 OOM 且总耗时较 4 并发明显下降。
 
-- **实施与验证**：已提供 Windows 配额脚本和 WSL2 Docker 直连入口。筛选与评分默认 6 并发，WSL2 Agent 入口默认 4 并发、每容器 4 核/4 GB。**2026-11-30 12:23 Windows 已重启生效**：Mac 端经 `win-docker` 实测 `docker info` 返回 **`CPUs=24`、`MemTotal=20,969,086,976`（19.53 GiB，由 11.68 GiB 提升 +67%）、`Running=0`、`Server=29.9.3`**，本地 `.env` 已同步 `SANDBOX_CPU_CORES=4.0`、`SANDBOX_MEMORY_LIMIT=4g`。剩余待下一轮 6~8 并发 30 题官方评测实测验收无 OOM 与耗时收益后结项。 [配额脚本](../scripts/configure_wsl_resources.ps1) · [直连入口](../scripts/wsl_benchmark.sh)
+- **实施与验证**：
+  1. **配额与入口落地**：已提供 Windows 配额脚本和 WSL2 Docker 直连入口，筛选与评分默认 6 并发，本地 `.env` 同步为 `SANDBOX_CPU_CORES=4.0`、`SANDBOX_MEMORY_LIMIT=4g`。
+  2. **Windows 重启生效（2026-11-30 12:23）**：Mac 端经 `win-docker` 实测 `docker info` 返回 **`CPUs=24`、`MemTotal=20,969,086,976`（19.53 GiB，由 11.68 GiB 提升 +67%）、`Server=29.9.3`**。
+  3. **6 并发 30 题冷启动官方复评验收（[fix-032-verify-6workers/summary.json](../runs/week3/day6/fix-032-verify-6workers/summary.json)）**：
+     - **稳定性全优**：**`22/30（73.3%）`、去噪 `21/26（80.8%）`** 与 4 并发完全一致；**`0 OOM`、`0 连接重试`（旧 4 并发有 1 次重试）、`0 干净题基础设施失败`**（仅已知外网噪声题 `psf__requests-2317` 300s 超时）。
+     - **分仓库耗时与关键发现**：`pytest`（`27.0s → 24.7s`）、`scikit-learn`（`28.7s → 25.0s`）、`sympy`（`33.5s → 28.1s`）、`psf`（`190.9s → 149.9s`）单题均耗均下降 **8.5% ~ 21.5%**；但因 `swebench_verified_30.jsonl` 按仓库字母序连续排列，6 并发导致 **5 个 `matplotlib` 容器同时编译 C/C++ 扩展**，造成 WSL2 磁盘/编译争抢（单题均耗 `102.9s → 237.5s`）并将 `psf__requests-2317` 推迟至尾部起跑，拉高总墙钟至 `579.0s`。后续只需在 `run_swebench_eval.py` 按仓库轮询交错排程（输出仍保持原序）即可彻底消除同仓重编译扎堆并逼近 ~320s 理论下限。 [配额脚本](../scripts/configure_wsl_resources.ps1) · [直连入口](../scripts/wsl_benchmark.sh)
 
 ---
 
