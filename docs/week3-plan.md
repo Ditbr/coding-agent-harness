@@ -11,8 +11,8 @@
 - [x] **Week 2 收口与基线固化**：完成 `FIX-010`~`015`，4 组 36 步消融全员出分，发布新版 30 题网络噪声审计（26/30 默认对照全过，0 环境报错）并接入真实 CNY 计费（¥2 / ¥0.2 / ¥2）。
 - [x] **零泄露护栏与根因级通过率突破**：完成 `FIX-017`、`FIX-018`、`FIX-019`、`FIX-016`；同一模型（`deepseek-flash`）30 题官方 Pass@1 从 `17/30 (56.7%)` 跃升至 **21/30（70.0%）**，26 题去噪达 **20/26（76.9%）**，0 空补丁、0 循环、缓存命中 **84.0%**。
 - [x] **严密单因子拆因 + 零前缀破坏高缓存**：完成 `thinking=disabled` 新 Harness 拆因组（`13/30`，实证 `Thinking` 贡献 `+8/-0` 题且与重 Harness 强协同）与禁用滑动 Masking 全前缀缓存组（`22/30 = 73.3%`、去噪 `21/26 = 80.8%`、缓存 `97.68%`、总成本 `¥8.02` 降本 `35.5%`）。详情见 [Week 3 修复台账](week3-fix.md)。
-- [ ] **按需 `get_repo_map` + LLM 语义级 Compaction**：完成 `FIX-007`、`FIX-008` 架构重构与 30 题实测，彻底消除 v1 负收益。
-- [ ] **只读 Explorer Subagent + Best-of-3 Verifier 择优**：落地单写多读探索子 Agent 与多轨迹测试择优，30 题冲刺 **≥ 23/30（76.7%）**、26 题去噪冲刺 **≥ 22/26（84.6%）**。
+- [x] **按需 `get_repo_map` + LLM 语义级 Compaction**：完成 `FIX-007`、`FIX-008` 架构重构与 30 题实测，彻底消除 v1 负收益（`day4-repomap-tool` 22/30、去噪 21/26，攻克 `pytest-10356`；语义压缩加固 `FIX-023` 恢复 `sklearn-25102` 与 `django-13794`）。
+- [ ] **只读 Explorer Subagent + Best-of-3 Verifier 择优**：已完成只读 Explorer（`preflight`/`tool` + `FIX-030`）、双门禁分层 Verifier（`FIX-031`、`FIX-036`）与 20 GB WSL2 / 6 并发错峰基建（`FIX-032`、`FIX-034`）；两套 3 候选池均已达 `22/30`（去噪 `21/26`，0 空补丁），三池 Oracle 已达 `24/30`（去噪 `23/26 = 88.5%`），待优化排序/复现精度以正式突破 **≥ 23/30（去噪 ≥ 22/26）**。
 - [ ] **工程底座封板**：升级全功能 CLI（`src/harness/__main__.py`）、`DockerSandboxRuntime.start()` 隧道自愈重试、上线 `.github/workflows/ci.yml`、产出 `docs/devlog-week2-3.md` 并双端推送。
 
 ---
@@ -55,7 +55,7 @@ Day 3 四组官方评测、拆因报告与复盘已完成（26 道干净题 100%
 
 ---
 
-### Day 4：按需 `get_repo_map` 工具（闭环 `FIX-007`）+ LLM 语义级 Compaction（闭环 `FIX-008`）
+### Day 4（已完成）：按需 `get_repo_map` 工具（闭环 `FIX-007`）+ LLM 语义级 Compaction（闭环 `FIX-008`）
 
 - [x] **重构 RepoMap 为按需 ACI 工具（`src/harness/repomap/mapper.py`、`src/harness/tools/aci.py`、`scripts/run_agent_batch.py`）**：
   - 注册按需工具 `get_repo_map(focus_files: list[str] = [], query: str = "", max_tokens: int = 1500)`：基于 Tree-sitter 符号定义/引用图 + `focus_files`/`query` 个性化 PageRank 返回局部结构骨架；
@@ -65,11 +65,11 @@ Day 3 四组官方评测、拆因报告与复盘已完成（26 道干净题 100%
   - 摒弃破坏性正则拼接；当上下文超过长窗口阈值（默认 `45,000` 估算 Token）时，由独立 LLM 请求提炼结构化摘要，强制包含 4 个固定段：`① 关键文件/符号与精确行号`、`② 当前工作树 Diff 摘要`、`③ 已证伪假设（Failed Attempts）`、`④ 剩余待验证边界条件`；
   - 压缩时保留最近 6 轮原始消息不被抹除，防止刚读完代码立刻失忆；
   - 补充 Mock 单元测试覆盖「长对话触发语义压缩 → 保留关键行号与最近 6 轮 → 继续完成修复」。
-- [ ] **30 题验证**。以 Day 3 的全前缀 Boost（22/30，去噪 21/26）为基准，单独测试按需 RepoMap 和默认 45K 的语义压缩。记录两组的官方评分、人民币成本、工具调用和压缩事件。后台队列已启动，`FIX-007` 和 `FIX-008` 等待实测。 [运行日志](../runs/week3/day4/run.log)
+- [x] **30 题验证与补修闭环（`FIX-007`、`FIX-008`、`FIX-023`~`025`）**：`day4-repomap-tool` 实测 **22/30（去噪 21/26 = 80.8%）**，0 负收益并首次攻克 `pytest-10356`；语义压缩新增 6 轮冷却、25% 缩减门禁与 65K 安全阀并叠加空 `stop` 纠偏后，4 题复验恢复 `scikit-learn-25102` 与 `django-13794` PASS。 [运行日志](../runs/week3/day4/run.log) · [4 题复验评分](../runs/week3/day4-fix-recheck-score/summary.json)
 
 ---
 
-### Day 5：只读 Explorer Subagent（单写多读解耦）+ 剩余 6 题定向攻关
+### Day 5（已完成）：只读 Explorer Subagent（单写多读解耦）+ 剩余 6 题定向攻关
 
 - [x] **实现 `src/harness/agent/explorer.py`**：
   - 遵循 Cognition 单写多读架构：主 Agent 通过 `explore_codebase(question: str, entry_hints: list[str] = [])` 派发只读子 Agent；
@@ -77,24 +77,21 @@ Day 3 四组官方评测、拆因报告与复盘已完成（26 道干净题 100%
   - 子 Agent 的 Token / 费用与步骤事件完整归入主轨迹 `EventStream`（支持独立审计与回放）。
 - [x] **补齐单元测试**：Mock 测试验证只读权限边界、子 Agent 独立上下文、8 步上限、结构化报告重试、Token 汇总和父任务费用熔断。
   - 2026-11-29 全套测试 60 项通过。另用真实网关验证 Explorer 读取两个示例模块，并返回含文件路径和行号的报告。
-- [ ] **定向攻关剩余 6 道干净失败题**：在 `django-13212`、`django-13401`、`matplotlib-25960`、`matplotlib-26466`、`pytest-10356`、`sympy-14248` 上实测 Explorer 带来的定位完整度提升，并跑全量 30 题消融（`--with-explorer`）。
-  - 2026-11-29 使用同一冻结题集和 Day 3 全前缀配置开启 Explorer。六题优先生成并独立评分，随后评估全量 30 题。[运行日志](../runs/week3/day5/run.log)
-  - 比较额外记录父任务步数、Explorer 步数和费用、定位报告数量与官方补丁文件覆盖数。文件覆盖是定位指标，通过率以 SWE-bench 评分为准。 [比较脚本](../scripts/compare_harness_runs.py)
-  - 原批跑全量 22/30，六题 1/6，Explorer 调用为 0。新增 `--explorer-mode preflight` 后，分开保存两版试跑。新版先导必须全员触发且优于历史及同配置六题对照，才扩展到两组 30 题。 [新版验证日志](../runs/week3/day5/preflight-v3.log)
+- [x] **定向攻关剩余 6 道干净失败题与 30 题全量实测（`FIX-026`、`FIX-028`~`030`）**：
+  - `tool` 初版 30 题 `22/30`（去噪 `21/26`，`explorer_calls=0/30` 零触发）；
+  - `preflight-v3-hard6` 实测 **6/6 启动（5/6 出报告，Explorer 仅耗 ¥0.179，缓存 95.59%）**，得分 `1/6`（翻盘 `pytest-10356`、`sympy-14248` P2P 清零），门控脚本跳过无谓复跑；
+  - 落地 `FIX-030`（报告拒绝原因回传 + 关闭深度思考 + 6000 上限）后 6 题报告率 **6/6**，并跑完 **30/30 全量新版 `preflight` 候选池**；定论：**Explorer 不作单路默认项，转入 Day 6 Best-of-3 作为差异化采样支路**。 [运行日志](../runs/week3/day5/run.log) · [新版验证日志](../runs/week3/day5/preflight-v3.log) · [比较脚本](../scripts/compare_harness_runs.py)
 
 ---
 
-### Day 6：Best-of-3 并行采样 + 独立 Verifier 补丁择优（冲击去噪 85%+）
+### Day 6（进行中 · 冲刺收口）：Best-of-3 并行采样 + 独立 Verifier 补丁择优（冲击去噪 85%+）
 
-- [ ] **实现 `src/harness/eval/selector.py` 与 `scripts/run_best_of_k.py`**：
-  - 对每道题运行 `K=3` 条独立候选轨迹（如 1 条 `temp=0.0` + 2 条 `temp=0.4` 或混合策略：`boost` / `boost+explorer`）；
-  - 独立 **Sandbox Verifier** 对去重后的非空候选补丁在干净容器中执行：
-    1. 补丁可干净应用且仅改动业务源码（自动过滤测试/临时文件污染）；
-    2. 推断并运行与改动文件关联的模块既有测试套件，淘汰引发 P2P 回归的候选（如 `sympy-14248` 的 6 项回归）；
-    3. 由独立 Verifier LLM 结合问题描述、各候选 Diff 与回归测试输出进行投票/打分，选出最完整且最极简的最终补丁。
-- [ ] **30 题全量实测 `Best-of-3`**：
-  - 产出完整候选池日志、择优决策记录与官方 `summary.json`；
-  - 验收目标：30 题 Pass@1 **≥ 23/30（76.7%）**，26 题去噪 **≥ 22/26（84.6%）**。
+- [x] **实现 `src/harness/eval/selector.py`、`scripts/select_verified_patches.py` 与 `scripts/run_best_of_k.py`（`FIX-031`、`FIX-035`、`FIX-036`）**：
+  - 零泄露独立 worktree 双门禁（既有模块零回归 + 基线失败 → 候选通过独立复现），升级为 **4 级分层排序 + 非空安全兜底**（消除 `archived` 初版 `10/30` 弃权误杀），并支持 `--early-exit` 双门禁早停；
+  - 同步落地基础设施提速：`FIX-032`（Windows WSL2 扩容 `24 线程 / 19.53 GiB` + 6 并发按仓库错峰排程，30 题冷评 **`319.6s`**、0 OOM、0 重试）、`FIX-034`（Docker SDK 长连接 + 同轮只读并发，5 文件读取 `5.08s → 0.72s`）、`FIX-033`（Prompt 范围约束）。
+- [ ] **30 题全量实测 `Best-of-3` 突破验收线**：
+  - 两套 3 候选池（`archived-source-only` / `preflight-all-source-only`）均已达 **22/30（去噪 21/26 = 80.8%，0 空补丁）**，归档三池干净 Oracle 并集达 **23/26（88.5%，全量 24/30 = 80.0%）**；
+  - 待修正选择器复现偏差与短补丁 tie-breaker 误排（`pytest-10356`、`pytest-7324`）后正式突破 **≥ 23/30（76.7%）、去噪 ≥ 22/26（84.6%）**。
 
 ---
 
