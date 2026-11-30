@@ -68,7 +68,7 @@ done
 stage "Generating Explorer predictions (six planned cases first)"
 resume "$out" "$python" scripts/run_agent_batch.py --dataset "$day/priority30.jsonl" --max-steps 40 \
     --max-cost 0.50 --thinking enabled --pipefail --with-loop-recovery --with-explorer \
-    --workers 3 --output-dir "$out" &
+    --workers 4 --output-dir "$out" &
 batch_pid=$!
 while ! "$python" - "$day" "$out" <<'PY'
 import json

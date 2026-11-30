@@ -2,7 +2,7 @@
 
 from unittest.mock import MagicMock, Mock
 
-from harness.eval.selector import related_modules, verify_candidate
+from harness.eval.selector import check_baseline_reproducers, related_modules, verify_candidate
 from harness.runtime.base import CommandResult
 
 PATCH = """diff --git a/pkg/figure.py b/pkg/figure.py
@@ -74,3 +74,47 @@ def test_sympy_verifier_uses_native_modules_and_compares_failure_ids():
     assert verdict.status == "regression"
     assert verdict.regressions == ["sympy/printing/tests/test_str.py:test_new_regression"]
     assert "bin/test sympy/printing/tests/test_str.py" in candidate.run_command.call_args.args[0]
+
+
+def test_clean_candidate_must_pass_every_baseline_failing_reproducer():
+    baseline, candidate = MagicMock(), MagicMock()
+    baseline.__enter__.return_value = baseline
+    candidate.__enter__.return_value = candidate
+    baseline.list_files.return_value = ["pkg/figure.py", "pkg/tests/test_figure.py"]
+    success = CommandResult("5 passed", "", 0, 10)
+    mismatch = CommandResult("HARNESS_REPRODUCER_FAIL\n", "", 1, 10)
+    fixed = CommandResult("HARNESS_REPRODUCER_PASS\n", "", 0, 10)
+    baseline.run_command.side_effect = [success, mismatch, mismatch]
+    candidate.run_command.side_effect = [success, fixed, mismatch]
+    checks = {"main": "def check(): return True", "sibling": "def check(): return False"}
+    factory = Mock(side_effect=[baseline, candidate, baseline, baseline, candidate, candidate])
+
+    verdict = verify_candidate(factory, "example/repo", PATCH, reproducers=checks)
+
+    assert verdict.status == "reproduction_failed"
+    assert verdict.regressions == []
+    assert verdict.reproductions == {"main": "passed", "sibling": "failed"}
+    assert baseline.run_command.call_args_list[1:] == candidate.run_command.call_args_list[1:]
+
+    baseline.run_command.side_effect = [success]
+    candidate.run_command.side_effect = [success, fixed, fixed]
+    verdict = verify_candidate(
+        Mock(side_effect=[baseline, candidate, candidate, candidate]),
+        "example/repo", PATCH, reproducers=checks,
+        baseline_reproductions={"main": "failed", "sibling": "failed"},
+    )
+    assert verdict.status == "verified"
+
+
+def test_reproducer_crash_or_existing_pass_does_not_demonstrate_a_bug():
+    baseline = MagicMock()
+    baseline.__enter__.return_value = baseline
+    baseline.run_command.side_effect = [
+        CommandResult("HARNESS_REPRODUCER_PASS", "", 0, 10),
+        CommandResult("", "ModuleNotFoundError", 1, 10),
+        CommandResult("HARNESS_REPRODUCER_FAIL", "", 1, 10, timed_out=True),
+    ]
+    checks = dict.fromkeys(("already_fixed", "crash", "timeout"), "def check(): return True")
+    outcomes = check_baseline_reproducers(Mock(return_value=baseline), checks, 30)
+
+    assert outcomes == {"already_fixed": "passed", "crash": "unverified", "timeout": "unverified"}

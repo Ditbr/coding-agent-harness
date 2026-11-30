@@ -99,7 +99,7 @@ def main() -> int:
     parser.add_argument("--max-steps", type=int)
     parser.add_argument("--max-cost", type=float)
     parser.add_argument("--thinking", choices=("", "disabled", "enabled"), help="Override LLM_THINKING")
-    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--pipefail", action="store_true")
     parser.add_argument("--with-repomap", action="store_true")
@@ -160,7 +160,7 @@ def main() -> int:
         inputs.append("on-demand-repomap")
     explorer_mode = args.explorer_mode or ("tool" if args.with_explorer else None)
     if explorer_mode:
-        inputs.extend(["readonly-explorer-v3", explorer_mode])
+        inputs.extend(["readonly-explorer-v4", explorer_mode])
     fingerprint = input_fingerprint(inputs)
     manifest = output / "inputs.json"
     if args.resume and manifest.is_file():

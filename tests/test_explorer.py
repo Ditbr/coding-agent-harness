@@ -2,7 +2,10 @@
 
 import json
 
+import pytest
+
 from harness.agent.controller import AgentController
+from harness.agent.explorer import Explorer
 from harness.config import HarnessConfig
 from harness.events.schema import EventType, TokenUsage, ToolCallRequest
 from harness.events.stream import EventStream
@@ -159,3 +162,28 @@ def test_preflight_seeds_repo_map_and_returns_report_before_first_parent_turn(mo
     assert all(tool["function"]["name"] != "explore_codebase" for tool in schema)
     starts = [event for event in stream.events if event.event_type == EventType.EXPLORER_STARTED]
     assert len(starts) == 1 and starts[0].step == 0 and starts[0].payload["mode"] == "preflight"
+
+
+@pytest.mark.parametrize(("rejected", "reason"), [
+    ({**REPORT, "open_questions": ["x" * 6000]}, "Report exceeds 6000 characters"),
+    (
+        {**REPORT, "related_symbols": [{"symbol": "Sibling", "path": "shared.py"}]},
+        "Each related symbol requires a name, repository path and line number",
+    ),
+])
+def test_report_retry_explains_rejection_and_accepts_corrected_draft(tmp_path, rejected, reason):
+    corrected = {**REPORT, "open_questions": ["x" * 4800]}
+    model = RecordingModel([
+        LLMResponse(content=json.dumps(rejected)),
+        LLMResponse(content=json.dumps(corrected)),
+    ])
+
+    with LocalWorkspaceRuntime(tmp_path) as runtime:
+        explorer = Explorer(model, runtime, lambda *_: None, lambda: 1, 1500)
+        result = explorer.explore("Trace Sibling")
+
+    assert result.status == "ok"
+    assert json.loads(result.content) == corrected
+    retry_messages, retry_tools = model.requests[1]
+    assert f"Previous JSON draft was rejected: {reason}" in retry_messages[0]["content"]
+    assert retry_tools is None

@@ -17,6 +17,7 @@ from harness.tools.registry import ToolSpec
 TOOL_NAME = "explore_codebase"
 MAX_STEPS = 8
 TIME_BUDGET_SECONDS = 180
+REPORT_MAX_CHARS = 6000
 READ_TOOLS = ("search_code", "view_file", "get_repo_map")
 REPORT_INSTRUCTIONS = (
     'Return one JSON object: {"root_cause_candidates":[{"summary":"...",'
@@ -24,7 +25,7 @@ REPORT_INSTRUCTIONS = (
     '"related_symbols":[{"symbol":"Class.method","path":"repo/file.py","line":53}],'
     '"open_questions":["..."]}. Cite observed repository paths and 1-based line numbers. '
     "List affected callers, subclasses, sibling implementations and related tests in related_symbols. "
-    "Leave a list empty if no evidence supports it. Keep the report under 4000 characters."
+    f"Leave a list empty if no evidence supports it. Keep the report within {REPORT_MAX_CHARS} characters."
 )
 SYSTEM_PROMPT = (
     "You are a read-only repository explorer. Thoroughly trace the requested behavior, "
@@ -50,8 +51,8 @@ def _report(content: str) -> str:
     text = content.strip()
     if text.startswith(("```json\n", "```\n")) and text.endswith("```"):
         text = text.split("\n", 1)[1][:-3].strip()
-    if len(text) > 4000:
-        raise ValueError("Report exceeds 4000 characters")
+    if len(text) > REPORT_MAX_CHARS:
+        raise ValueError(f"Report exceeds {REPORT_MAX_CHARS} characters")
     data = json.loads(text)
     fields = {"root_cause_candidates", "related_symbols", "open_questions"}
     if (
@@ -87,17 +88,25 @@ class Explorer:
         self.remaining_budget = remaining_budget
 
     @staticmethod
-    def report_messages(context: ContextManager) -> list[dict[str, str]]:
+    def report_messages(
+        context: ContextManager, rejection_reason: str | None = None,
+    ) -> list[dict[str, str]]:
         evidence = [
             {key: value for key, value in message.items() if key != "reasoning_content"}
             for message in context.build_messages()[1:]
         ]
         excerpt, _ = truncate_head_tail(json.dumps(evidence, ensure_ascii=False), max_chars=16_000)
+        feedback = ""
+        if rejection_reason:
+            feedback = (
+                f" Previous JSON draft was rejected: {rejection_reason}. "
+                "Correct that error, compress summaries and prioritize the strongest evidence."
+            )
         return [
             {"role": "system", "content": (
                 "Write the final report from the supplied read-only exploration evidence. "
                 "The read phase has ended. Return JSON only. "
-                + REPORT_INSTRUCTIONS
+                + REPORT_INSTRUCTIONS + feedback
             )},
             {"role": "user", "content": excerpt},
         ]
@@ -140,6 +149,7 @@ class Explorer:
         result = Observation(TOOL_NAME, "error", "Explorer reached its step limit without a valid report.")
         deadline = time.monotonic() + TIME_BUDGET_SECONDS
         report_only = False
+        rejection_reason = None
         for step in range(1, MAX_STEPS + 1):
             if self.remaining_budget() <= 0:
                 result.content = "Explorer stopped because the parent run reached its cost ceiling."
@@ -148,11 +158,11 @@ class Explorer:
                 result.content = "Explorer reached its elapsed time budget between requests."
                 break
             report_only |= step == MAX_STEPS or read_calls >= MAX_STEPS
-            messages = self.report_messages(context) if report_only else context.build_messages()
             try:
-                response = self.llm.chat(
-                    messages=messages, tools=None if report_only else schemas,
-                )
+                if report_only:
+                    response = self.llm.chat_report(self.report_messages(context, rejection_reason))
+                else:
+                    response = self.llm.chat(messages=context.build_messages(), tools=schemas)
             except (RuntimeError, OSError, ValueError) as exc:
                 result.content = f"Explorer model request failed: {exc}"
                 break
@@ -171,13 +181,15 @@ class Explorer:
                         raise ValueError("Report was truncated")
                     result = Observation(TOOL_NAME, "ok", _report(response.content))
                 except ValueError as exc:
-                    result.content = f"Explorer report rejected: {exc}"
+                    rejection_reason = str(exc)
+                    result.content = f"Explorer report rejected: {rejection_reason}"
                     report_only = True
                     continue
                 break
 
             if report_only:
-                result.content = "Explorer report request returned tool calls instead of JSON."
+                rejection_reason = "Return a JSON report without tool calls"
+                result.content = f"Explorer report rejected: {rejection_reason}"
                 continue
             context.add_assistant_response(response)
             for call in response.tool_calls:

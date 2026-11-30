@@ -1,0 +1,8 @@
+{
+  "matplotlib__matplotlib-25960": {
+    "subfigure_spacing": "from matplotlib.figure import Figure\n\ndef gaps(wspace, hspace):\n    figure = Figure()\n    children = figure.subfigures(2, 2, wspace=wspace, hspace=hspace)\n    top_left, top_right = children[0]\n    bottom_left = children[1, 0]\n    return (\n        top_right.bbox.x0 - top_left.bbox.x1,\n        top_left.bbox.y0 - bottom_left.bbox.y1,\n    )\n\ndef check():\n    packed = gaps(0, 0)\n    horizontal = gaps(0.4, 0)\n    vertical = gaps(0, 0.4)\n    return bool(\n        horizontal[0] > packed[0] and vertical[1] > packed[1]\n        and abs(horizontal[1] - packed[1]) < 1e-6\n        and abs(vertical[0] - packed[0]) < 1e-6\n    )\n"
+  },
+  "sympy__sympy-14248": {
+    "matrix_subtraction_printers": "from sympy import MatrixSymbol, latex, pretty\n\ndef check():\n    a, b = MatrixSymbol(\"A\", 2, 2), MatrixSymbol(\"B\", 2, 2)\n    expression = a - a*b - b\n    rendered = [str(expression), pretty(expression), latex(expression)]\n    return all(\n        \"+ -\" not in text and \"(-1)\" not in text and \"-1 \" not in text\n        and text.count(\"-\") == 2\n        for text in rendered\n    )\n"
+  }
+}
