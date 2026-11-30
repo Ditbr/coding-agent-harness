@@ -20,6 +20,7 @@
 | Week 3 Day 4 按需 `get_repo_map` | 22/30 (73.3%) | 21/26 (80.8%) | 96%+ | ~¥8.5 | 0 / 0 | 消除静态地图负收益，首次攻克 `pytest-10356` |
 | **Week 3 Day 6 Best-of-3（归档三池 + LLM 决胜）** | **23/30 (76.7%)** | **22/26 (84.6%)** | — | — | **0 / 0** | 零泄露双门禁 4 级分层 + LLM Diff Reviewer（`+1/-0`） |
 | **Week 3 Day 6 Best-of-3（Preflight 三池 + LLM 决胜）** | **`24/30 (80.0%)`** | **`23/26 (88.5%)`** | — | — | **0 / 0** | **100% 打满三池干净 Oracle（`+2/-0`，0 退化、0 基础设施失败）** |
+| Week 3 跨模型泛化验证（`glm-5.3-flash` 全前缀单路） | 20/30 (66.7%) | 19/26 (73.1%) | 95.47% | ¥9.81 | 0 / 0 | 零调参跨模型泛化通过（`sklearn` 5/5、`pytest` 4/5），证实 `deepseek-flash` 为 `flash` 档主力 |
 
 > 统一计费口径：未缓存输入 ¥2.0 / 1M、缓存输入 ¥0.2 / 1M、输出 ¥2.0 / 1M；新版去噪口径排除 4 道 `psf__requests` 外网噪声题（`1724 / 1766 / 2317 / 2931`），见 [controls-audit.json](../runs/week3/day1/controls-audit.json)。
 
@@ -65,7 +66,7 @@
   - 正常路径零额外开销；遇到隧道断连/超时等瞬态启动错误时自动清理残留容器名、以指数退避（默认 3 次：`5s / 10s / 20s`）执行 `docker info` 健康探测并重试 `docker run`，非瞬态错误（如镜像缺失）立即快速失败。
 - **GitHub Actions CI（[.github/workflows/ci.yml](../.github/workflows/ci.yml)）**：
   - Push / PR 至 `main` 自动执行 Python 3.12 环境安装、Ruff 静态检查与全量 `pytest -v`。
-- **测试护城河**：全仓单元测试达 **94 passed（+2 subtests）**、`ruff check` 0 告警。
+- **测试护城河**：全仓单元测试达 **95 passed（+2 subtests）**、`ruff check` 0 告警，双端仓库（`origin/main` & `gitee/main`）完全对齐。
 
 ---
 

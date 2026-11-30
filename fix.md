@@ -27,7 +27,7 @@
 | [FIX-003](#fix-003) | P0 | Infra | `DONE` | V0.1 前置 | `DockerSandboxRuntime` 调用 `docker` CLI 时未注入 `NO_PROXY`，代理环境下易连不通本地隧道 |
 | [FIX-004](#fix-004) | P1 | Eval / Batch | `DONE` | V0.1 | `run_agent_batch.py` 硬编码封顶步数/费用，且缺少 `--resume` 与并发支持 |
 | [FIX-005](#fix-005) | P1 | Harness / Runtime | `DONE` | V0.2 | 容器 Shell 执行未启用 `pipefail`，管道命令（如 `pytest ... \| tail`）吞掉测试失败退出码 |
-| [FIX-006](#fix-006) | P2 | Harness / ACI | `IN_PROGRESS` | V0.2 / V0.4 | 中等题出现反复改撤空补丁、死循环及局部验证漏回归问题 |
+| [FIX-006](#fix-006) | P2 | Harness / ACI | `DONE` | V0.2 / Week 3 | 通过全前缀上下文 + 300 行窗 + 软循环恢复 + 整模块验证，在 `deepseek-flash`（24/30）与 `glm-5.3-flash`（20/30）上均实现 0 空补丁、0 循环、0 干净 P2P 回归 |
 | [FIX-007](#fix-007) | P2 | Harness / RepoMap | `DONE` | V0.2 | 已重构为按需 `get_repo_map` 工具（Tree-sitter + PageRank），30 题零负收益（22/30，去噪 80.8%，攻克 `pytest-10356`） |
 | [FIX-008](#fix-008) | P2 | Harness / Context | `DONE` | V0.3 | 默认全前缀不可变（缓存 97.68%），超长 65K 可选 LLM 语义压缩（保留最近 6 轮 + 6 轮冷却 + 25% 缩减门禁） |
 | [FIX-009](#fix-009) | P3 | Dataset / Eval | `DONE` | V0.1 观察 | 30 题中 `psf__requests` 部分用例依赖公网 `httpbin.org`，需核查隔离环境下的噪声影响 |
@@ -43,7 +43,7 @@
 | [FIX-019](#fix-019) | P1 | Harness / Context | `DONE` | Week 3 Day 5 | 18K 压缩 30 题实测 10/30（证实规则压缩失忆）；改用非破坏性全前缀窗口使缓存达 97.68% 且 Pass@1 达 22/30 |
 | [FIX-020](docs/week3-fix.md#fix-020) | P1 | Eval / Reporting | `DONE` | Week 3 Day 3 收口 | 已知噪声题超时单独列出，干净题评测中断仍阻塞验收 |
 | [FIX-021](docs/week3-fix.md#fix-021) | P1 | Harness / Context | `DONE` | Week 3 Day 4 | 默认保留完整前缀，45K 时可选语义压缩并保留最近六轮 |
-| [FIX-022](docs/week3-fix.md#fix-022) | P2 | Harness / Core | `TODO` | Week 3 Day 4~6 | 剩余 4 道双轮未过干净题（`django-13212`/`matplotlib-26466`/`pytest-10356`/`sympy-14248`）与采样波动（`pytest-7324`）的定向攻坚 |
+| [FIX-022](docs/week3-fix.md#fix-022) | P2 | Harness / Core | `TODO` | Week 4 | Day 6 已攻克 `pytest-10356` 与 `pytest-7324`（达 24/30 · 去噪 23/26 = 88.5%）；最后 3 道隐式跨类硬骨头（`django-13212`/`matplotlib-26466`/`sympy-14248`）转入 Week 4 强推理跨模型攻坚 |
 | [FIX-023](docs/week3-fix.md#fix-023) | P0 | Harness / Context | `DONE` | Week 3 Day 4 收口 | 语义压缩新增 6 轮冷却、旧段 25% 缩减门禁与 65K 安全阀；`sklearn-25102` 压缩 19→2 次、缓存 34.1%→84.8% 并与 `django-13794` 双双恢复 PASS |
 | [FIX-024](docs/week3-fix.md#fix-024) | P1 | Harness / Controller | `DONE` | Week 3 Day 4 收口 | 空文本零工具 `stop` 响应自动纠偏；`pytest-7324` 消除第 5 步空补丁早退（32 步正常产出补丁，缓存 94.7%） |
 | [FIX-025](docs/week3-fix.md#fix-025) | P2 | Harness / RepoMap | `DONE` | Week 3 Day 4 收口 | 强化 `get_repo_map` 基类/多子类场景引导，复验中 `sklearn-25102` 主动调用并通过（触发率 1/4） |
@@ -138,7 +138,7 @@
 
 ### <a id="fix-006"></a>FIX-006 · 中等题出现反复改撤空补丁、死循环及局部验证漏回归
 
-- **状态**：`IN_PROGRESS` | **优先级**：`P2` | **类别**：Harness / ACI | **目标阶段**：V0.2 / V0.4
+- **状态**：`DONE` | **优先级**：`P2` | **类别**：Harness / ACI | **目标阶段**：V0.2 / Week 3
 - **相关位置**：`src/harness/agent/controller.py`、`src/harness/tools/aci.py`、`src/harness/runtime/docker.py`（L209–L220）
 - **现象与证据**：
   - `django__django-13794`：在多次冒烟中反复出现 20 步反复编辑撤销最终空补丁（E6），或在 12 步触发 `loop_detected` 提前终止。

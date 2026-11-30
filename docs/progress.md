@@ -229,4 +229,7 @@ v2 的官方通过数少了一题。Matplotlib 从通过变为未通过，pytest
 3. **Day 6（已完成，`FIX-031`~`036`）**：
    - 落地零泄露双门禁 Verifier（既有测试零回归 + 基线失败 → 候选通过独立复现）、**4 级分层排序非空兜底**、**零泄露 LLM Diff Reviewer 同 Tier 决胜器（`--llm-reviewer`）** 与 `--early-exit` 早停；
    - **6 并发错峰 30 题全量官方冷评验收突破**：`archived-llm-review` 达 **`23/30（76.7%）` / 去噪 `22/26（84.6%）`**（`+1/-0`，`318.5s`），`preflight-all-llm-review` 达 **`24/30（80.0%）` / 去噪 `23/26（88.5%）`**（`+2/-0`，同时翻盘 `pytest-10356` 与 `pytest-7324`，**100% 打满三池干净 Oracle 上限**，0 空补丁、0 基础设施失败，候选分布 `{1: 17, 2: 5, 3: 8}`）；
-   - 同步完成执行面大幅提速：Windows WSL2 扩容至 **24 线程 / 19.53 GiB** + 6 并发按仓库错峰排程（30 题冷评 **`319.6s`**，较未错峰 `-44.8%`，`matplotlib` 单题 `-60.9%`，0 OOM / 0 重试）、Docker SDK 长连接 + 同轮只读并发（5 文件读取 `5.08s → 0.72s`）；仓库全量测试达 **83 passed（+2 subtests）**。
+   - 同步完成执行面大幅提速：Windows WSL2 扩容至 **24 线程 / 19.53 GiB** + 6 并发按仓库错峰排程（30 题冷评 **`319.6s`**，较未错峰 `-44.8%`，`matplotlib` 单题 `-60.9%`，0 OOM / 0 重试）、Docker SDK 长连接 + 同轮只读并发（5 文件读取 `5.08s → 0.72s`）；仓库全量测试达 **95 passed（+2 subtests）**。
+4. **Day 7 封板与跨模型首轮泛化验证（`glm-5.3-flash`）**：
+   - 全功能 CLI（`coding-harness solve/repomap` + 本地 Best-of-K 工作树保护）、Docker 启动指数退避自愈、GitHub Actions CI（`.github/workflows/ci.yml`）与 [docs/devlog-week2-3.md](devlog-week2-3.md) 全部落地并双端同步；
+   - 同套全前缀 40 步 Harness 在异构模型 **`glm-5.3-flash`** 上 30 题零调参实测取得 **`20/30（66.7%）` / 去噪 `19/26（73.1%）`**、缓存 **`95.47%`**、总成本 **¥9.81**、**0 空补丁、0 循环、0 干净 P2P 回归**（`scikit-learn` 5/5、`matplotlib` 4/5、`sympy` 4/5、`pytest` 4/5、`django` 2/5、`psf` 1/5），验证了 Harness 跨模型强泛化力，同时确认 `deepseek-flash` 仍为 `flash` 档最优主力，最后 3 道硬骨头需留待 Week 4 重型推理模型（`qwen3.8-reasoner` / `smart/reasoning`）攻坚。 [GLM 对比报告](../runs/week3/glm-5.3-flash-comparison/comparison.json)

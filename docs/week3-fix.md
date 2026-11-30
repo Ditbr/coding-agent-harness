@@ -15,7 +15,7 @@
 | `FIX-019` | P1 | Harness / Context | `DONE` | Day 2 | 18K 规则正则压缩 30 题实测 `10/30`（证伪）；转用非破坏性全前缀策略，缓存升至 `97.68%` 且 Pass@1 达 `22/30` |
 | **`FIX-020`** | P1 | Eval / Reporting | `DONE` | Day 3 收口 | 已审计的噪声题超时单独列出，干净题中断继续阻塞验收 |
 | **`FIX-021`** | P1 | Harness / Context | `DONE` | Day 4 前置 | 默认保留完整前缀，45K 时可选语义压缩，原样保留最近六轮 |
-| **`FIX-022`** | P2 | Harness / Core | `TODO` | Day 4 ~ 6 | 剩余 4 道双轮未过干净题（`django-13212`、`matplotlib-26466`、`pytest-10356`、`sympy-14248`，均 0 回归）及单次采样波动（`pytest-7324`）的定向攻坚（按需 `get_repo_map` + Explorer + Best-of-3） |
+| **`FIX-022`** | P2 | Harness / Core | `TODO` | Week 4 | Day 6 Best-of-3 已攻克 `pytest-10356` 与 `pytest-7324`（达 **24/30 · 去噪 23/26 = 88.5%**）；最后 3 道隐式跨类硬骨头（`django-13212`、`matplotlib-26466`、`sympy-14248`，`deepseek-flash` 与 `glm-5.3-flash` 同档模型均未破）转入 Week 4 重型推理跨模型攻坚 |
 | **`FIX-023`** | P0 | Harness / Context | `DONE` | Day 4 收口 | 语义压缩新增 6 轮冷却、旧段 25% 净缩减门禁与 65K 安全阀；`sklearn-25102` 压缩 `19→2` 次、缓存 `34.1%→84.8%`，与 `django-13794` 双双恢复 PASS |
 | **`FIX-024`** | P1 | Harness / Controller | `DONE` | Day 4 收口 | 空文本零工具 `stop` 响应自动纠偏（最多 3 次）；`pytest-7324` 消除第 5 步空补丁早退（32 步正常产出补丁，缓存 94.7%） |
 | **`FIX-025`** | P2 | Harness / RepoMap | `DONE` | Day 4 收口 | 强化 `get_repo_map` 基类/多子类场景引导，4 题复验中 `sklearn-25102` 主动调用并通过（触发率 1/4） |
