@@ -3,11 +3,16 @@
 import hashlib
 import json
 import os
+import stat
 import tempfile
 from pathlib import Path
 
 
 def atomic_write(path: Path, content: str) -> None:
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        mode = 0o644
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -15,6 +20,8 @@ def atomic_write(path: Path, content: str) -> None:
         ) as out:
             temporary = Path(out.name)
             out.write(content)
+            out.flush()
+            os.fchmod(out.fileno(), mode)
         os.replace(temporary, path)
     finally:
         if temporary is not None:
