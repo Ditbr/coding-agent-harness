@@ -13,10 +13,10 @@ from pathlib import Path
 from uuid import uuid4
 
 from harness.agent.controller import AgentController
-from harness.config import HarnessConfig
+from harness.config import HarnessConfig, usd_to_cny_rate
 from harness.eval.artifacts import atomic_write, input_fingerprint, write_json
 from harness.eval.models import AgentTask, Prediction
-from harness.eval.runner import load_agent_tasks_jsonl, read_jsonl
+from harness.eval.runner import interleave_by_repo, load_agent_tasks_jsonl, read_jsonl
 from harness.events.schema import Event, EventType
 from harness.events.stream import EventStream, JsonlTrajectoryLogger
 from harness.llm.client import OpenAICompatibleClient
@@ -211,8 +211,10 @@ def main() -> int:
         write_json(records / f"{item.instance_id}.json", {"prediction": prediction.to_dict(), "result": outcome})
         return prediction, outcome
 
+    usd_to_cny = usd_to_cny_rate()
+    scheduled = interleave_by_repo(pending, repo_key=lambda item: item.repo)
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futures = [pool.submit(run_and_checkpoint, item) for item in pending]
+        futures = [pool.submit(run_and_checkpoint, item) for item in scheduled]
         for future in as_completed(futures):
             prediction, outcome = future.result()
             record = {"prediction": prediction.to_dict(), "result": outcome}
@@ -220,7 +222,7 @@ def main() -> int:
             export()
             print(
                 f"{prediction.instance_id}: {outcome['status']}, {outcome['steps']} steps, "
-                f"${outcome['total_cost_usd']:.6f}, {outcome['patch_chars']} patch chars",
+                f"¥{outcome['total_cost_usd'] * usd_to_cny:.6f}, {outcome['patch_chars']} patch chars",
                 flush=True,
             )
     export()

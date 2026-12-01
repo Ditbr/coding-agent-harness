@@ -1,7 +1,7 @@
 # Coding Agent Harness 待解决问题清单（Fix Log）
 
 > 本文档作为项目**长期维护的问题追踪与修复台账**，统一记录开发、评测、远端算力与 Harness 迭代过程中发现的所有待解决问题。
-> 关联文档：[README.md](README.md) · [learn.md](learn.md) · [result.md](result.md) · [docs/devlog-week1.md](docs/devlog-week1.md) · [docs/week3-fix.md](docs/week3-fix.md)
+> 关联文档：[README.md](README.md) · [learn.md](learn.md) · [result.md](result.md) · [docs/devlog-week1.md](docs/devlog-week1.md) · [docs/week3-fix.md](docs/week3-fix.md) · [docs/week4-fix.md](docs/week4-fix.md)
 
 ---
 
@@ -58,6 +58,10 @@
 | [FIX-034](docs/week3-fix.md#fix-034) | P2 | Harness / Runtime | `DONE` | Week 3 Day 7 / Week 5 | Docker SDK 连接复用及同轮只读并发已验证，五文件隧道读取 5.084s → 0.722s |
 | [FIX-035](docs/week3-fix.md#fix-035) | P2 | Eval / Best-of-K | `IN_PROGRESS` | Week 3 Day 6 收口 / Week 4 | 已支持双门禁早停和按需补跑，固定三路模式保留。30 题成本及等分对照待跑 |
 | [FIX-036](docs/week3-fix.md#fix-036) | P0 | Harness / Verification | `DONE` | Week 3 Day 6 收口 | 4 级排序非空兜底 + 零泄露 LLM Diff Reviewer 全量官方冷评验收通过：`archived` **23/30（22/26）**、`preflight-all` **24/30（23/26 = 88.5%，`+2/-0`）**，0 空补丁、打满三池 Oracle |
+| [FIX-037](docs/week4-fix.md#fix-037) | P1 | Eval / Ablation | `IN_PROGRESS` | Week 4 Day 3–4 | 50 题 V0.1 基线为 `24/50`。V0.2 生成已启动，V0.3 排队，官方评分与 V0.5 双门禁验收待确认 |
+| [FIX-038](docs/week4-fix.md#fix-038) | P1 | Harness / Runtime | `IN_PROGRESS` | Week 4 Day 3 / Week 5 | 生成侧已接入按仓库错峰并通过续跑回归测试；远端传输稳定性及 Week 5 沙箱池、隧道熔断待验证 |
+| [FIX-039](docs/week4-fix.md#fix-039) | P2 | Infra / Repo | `DONE` | Week 4 Day 2 收口 | 两个镜像包清理释放 6.21 GB，Day 1 目录降至 49.73 MB，50 题数据权限及校验和已验证 |
+| [FIX-040](docs/week4-fix.md#fix-040) | P2 | Eval / Billing & Config | `DONE` | Week 4 Day 2 收口 | 批跑日志按配置汇率显示 CNY，`.env.example` 默认启用思考，自定义汇率回归测试通过 |
 
 ---
 

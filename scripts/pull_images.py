@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from harness.eval.runner import read_jsonl
@@ -23,8 +25,16 @@ def main() -> int:
     parser.add_argument("--dataset", type=Path, default=ROOT / "data/swebench_verified_30.jsonl")
     parser.add_argument("--platform", type=str, default="linux/amd64")
     parser.add_argument("--retries", type=int, default=3)
+    parser.add_argument("--pull-timeout", type=int, default=600, help="Maximum seconds for each image pull")
     parser.add_argument("--manifest-out", type=Path, help="Optional JSON path to record pulled image digests")
+    parser.add_argument("--mirror", help="Registry hostname for a digest-pinned Docker Hub mirror")
+    parser.add_argument("--crane", type=Path, help="Resolve canonical Docker Hub digests for --mirror")
+    parser.add_argument("--workers", type=int, default=1)
     args = parser.parse_args()
+    if args.mirror and (not args.crane or not re.fullmatch(r"[a-zA-Z0-9.-]+", args.mirror)):
+        parser.error("--mirror requires a registry hostname and --crane")
+    if min(args.retries, args.workers, args.pull_timeout) < 1:
+        parser.error("Retries, workers and pull timeout must be positive")
 
     info = docker_cmd("info", "--format", "{{.Name}} | {{.Architecture}} | {{.OperatingSystem}}")
     ctx = docker_cmd("context", "show").stdout.strip()
@@ -32,43 +42,64 @@ def main() -> int:
 
     rows = read_jsonl(args.dataset)
     images = [(row["instance_id"], row["image"]) for row in rows]
-    manifest: dict[str, dict[str, str]] = {}
-    failed: list[str] = []
 
-    for idx, (instance_id, image) in enumerate(images, start=1):
+    def mirror_reference(image: str) -> str:
+        digest = subprocess.check_output([
+            str(args.crane.resolve()), "digest", "--platform", args.platform, f"docker.io/{image}",
+        ], text=True, timeout=30).strip()
+        if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
+            raise ValueError(f"Invalid canonical digest for {image}")
+        return f"{args.mirror}/{image.rsplit(':', 1)[0]}@{digest}"
+
+    def pull_one(item: tuple[int, tuple[str, str]]) -> tuple[str, dict[str, str] | None]:
+        idx, (instance_id, image) = item
         inspect = docker_cmd("image", "inspect", image, check=False)
         if inspect.returncode == 0:
             print(f"[{idx}/{len(images)}] cached  {instance_id} -> {image}", flush=True)
         else:
             print(f"[{idx}/{len(images)}] pulling {instance_id} -> {image}", flush=True)
-            ok = False
+            try:
+                reference = mirror_reference(image) if args.mirror else image
+            except (subprocess.SubprocessError, ValueError) as exc:
+                print(f"{instance_id}: {exc}", file=sys.stderr, flush=True)
+                return instance_id, None
             for attempt in range(1, args.retries + 1):
-                proc = subprocess.run(
-                    ["docker", "pull", "--platform", args.platform, image],
-                    check=False,
-                )
-                if proc.returncode == 0:
-                    ok = True
+                try:
+                    status = subprocess.run(
+                        ["docker", "pull", "--platform", args.platform, reference],
+                        check=False, timeout=args.pull_timeout,
+                    ).returncode
+                except subprocess.TimeoutExpired:
+                    print(f"{instance_id}: pull exceeded {args.pull_timeout}s", file=sys.stderr, flush=True)
+                    status = 124
+                if status == 0:
+                    if reference != image and docker_cmd("tag", reference, image, check=False).returncode:
+                        return instance_id, None
                     break
                 print(f"  retry {attempt}/{args.retries} failed for {image}", file=sys.stderr, flush=True)
-                time.sleep(min(3 * attempt, 10))
-            if not ok:
-                failed.append(instance_id)
-                continue
+                if attempt < args.retries:
+                    time.sleep(min(3 * attempt, 10))
+            else:
+                return instance_id, None
 
-        meta_proc = docker_cmd(
-            "image", "inspect", image,
-            "--format", "{{.Id}}|{{.Architecture}}|{{index .RepoDigests 0}}",
-            check=False,
-        )
-        if meta_proc.returncode == 0:
-            img_id, arch, digest = (meta_proc.stdout.strip().split("|") + ["", "", ""])[:3]
-            manifest[instance_id] = {
-                "tag": image,
-                "digest": digest,
-                "id": img_id,
-                "platform": f"linux/{arch}",
-            }
+        meta_proc = docker_cmd("image", "inspect", image, "--format", "{{json .}}", check=False)
+        if meta_proc.returncode != 0:
+            return instance_id, None
+        meta = json.loads(meta_proc.stdout)
+        platform = f"{meta['Os']}/{meta['Architecture']}"
+        if platform != args.platform:
+            print(f"{instance_id}: expected {args.platform}, got {platform}", file=sys.stderr, flush=True)
+            return instance_id, None
+        digests = meta.get("RepoDigests") or []
+        return instance_id, {
+            "tag": image, "digest": digests[0] if digests else "",
+            "id": meta["Id"], "platform": platform,
+        }
+
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        records = dict(pool.map(pull_one, enumerate(images, start=1)))
+    manifest = {iid: metadata for iid, metadata in records.items() if metadata is not None}
+    failed = [iid for iid in records if iid not in manifest]
 
     if args.manifest_out:
         args.manifest_out.parent.mkdir(parents=True, exist_ok=True)

@@ -7,6 +7,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
+def usd_to_cny_rate() -> float:
+    return float(os.getenv("LLM_USD_TO_CNY", "7.2"))
+
+
 @dataclass(slots=True)
 class LLMConfig:
     base_url: str = "https://api.openai.com/v1"
@@ -24,7 +28,7 @@ class LLMConfig:
     @classmethod
     def from_env(cls) -> LLMConfig:
         defaults = cls()
-        usd_to_cny = float(os.getenv("LLM_USD_TO_CNY", "7.2"))
+        usd_to_cny = usd_to_cny_rate()
 
         def _rate(usd_var: str, cny_var: str, default: float) -> float:
             if usd_val := os.getenv(usd_var):

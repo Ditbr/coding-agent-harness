@@ -5,8 +5,10 @@ import importlib.util
 import json
 import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
+from stat import S_IMODE
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -20,6 +22,7 @@ except ModuleNotFoundError as exc:
 from harness.agent.controller import AgentController
 from harness.config import ContextConfig, HarnessConfig
 from harness.context.manager import COMPACTION_SECTIONS, ContextManager
+from harness.eval.artifacts import atomic_write
 from harness.eval.models import Prediction
 from harness.eval.runner import infrastructure_failures
 from harness.events.schema import EventType, Observation, TokenUsage, ToolCallRequest
@@ -253,34 +256,58 @@ def test_evaluation_injects_pip_no_build_isolation_env(monkeypatch, tmp_path):
     ]
 
 
-def test_batch_resumes_errors_without_duplicates(monkeypatch, tmp_path):
+def test_batch_staggers_repositories_and_resumes_errors_without_duplicates(monkeypatch, tmp_path, capsys):
     script = load_script("run_agent_batch")
     dataset = tmp_path / "dataset.jsonl"
     dataset.write_text("".join(json.dumps({
-        "instance_id": iid, "base_commit": "a" * 40, "image": "image", "problem_statement": iid,
-    }) + "\n" for iid in ("first", "second")))
+        "instance_id": iid, "base_commit": "a" * 40, "image": "image", "problem_statement": iid, "repo": repo,
+    }) + "\n" for iid, repo in (("first", "a/a"), ("second", "a/a"), ("third", "b/b"))))
     output = tmp_path / "run"
     argv = ["batch", "--dataset", str(dataset), "--output-dir", str(output),
             "--max-steps", "45", "--max-cost", "0.7", "--workers", "2"]
     monkeypatch.setenv("LLM_API_KEY", "test")
+    monkeypatch.setenv("LLM_USD_TO_CNY", "8")
+    submitted = []
+
+    class RecordingExecutor(ThreadPoolExecutor):
+        def submit(self, func, item):
+            submitted.append(item.instance_id)
+            return super().submit(func, item)
+
+    monkeypatch.setattr(script, "ThreadPoolExecutor", RecordingExecutor)
     executed = []
+
     def run(instance, llm, cfg, output, *flags):
         assert cfg.max_steps == 45 and cfg.max_cost_usd == 0.7 and not cfg.sandbox.pipefail
         iid = instance.instance_id
         status = "error" if iid == "second" and iid not in executed else "finished"
         executed.append(iid)
         return Prediction(iid, cfg.llm.model, "diff"), {
-            "instance_id": iid, "status": status, "steps": 1, "total_cost_usd": 0, "patch_chars": 4,
+            "instance_id": iid, "status": status, "steps": 1, "total_cost_usd": 0.125, "patch_chars": 4,
         }
     monkeypatch.setattr(script, "run_instance", run)
     monkeypatch.setattr("sys.argv", argv)
     assert script.main() == 1
+    assert submitted == ["first", "third", "second"]
+    assert capsys.readouterr().out.count("¥1.000000") == 3
+    submitted.clear()
     monkeypatch.setattr("sys.argv", argv + ["--resume"])
     assert script.main() == 0
+    assert submitted == ["second"]
     assert executed.count("first") == 1 and executed.count("second") == 2
     for name in ("results", "predictions"):
         rows = script.read_jsonl(output / f"{name}.jsonl")
-        assert [r["instance_id"] for r in rows] == ["first", "second"]
+        assert [r["instance_id"] for r in rows] == ["first", "second", "third"]
+
+
+def test_atomic_write_sets_new_file_mode_and_preserves_existing_mode(tmp_path):
+    path = tmp_path / "artifact.json"
+    atomic_write(path, "new")
+    assert S_IMODE(path.stat().st_mode) == 0o644
+    path.chmod(0o600)
+    atomic_write(path, "updated")
+    assert S_IMODE(path.stat().st_mode) == 0o600
+    assert path.read_text() == "updated"
 
 
 def test_verification_evidence_is_invalidated_by_new_edits():

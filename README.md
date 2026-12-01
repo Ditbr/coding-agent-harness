@@ -58,7 +58,7 @@ PYTHONPATH=src python3 -m harness repomap --repo .
 
 # 3. 连接你的 LLM 网关运行本地任务
 cp .env.example .env
-# 编辑 .env，填写中科大网关密钥。示例默认配置为 glm-5.3-flash。
+# 编辑 .env，填写中科大网关密钥。示例默认配置为 deepseek-flash。
 set -a
 source .env
 set +a

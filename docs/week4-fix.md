@@ -1,0 +1,117 @@
+# Week 4 问题修复台账与 Day 1 50 题复盘清单（Week 4 Fix Log）
+
+> 更新日期：2026-12-01
+> 关联文档：[总执行计划](../plan.md) · [Week 4 计划](week4-plan.md) · [Week 3 问题台账](week3-fix.md) · [项目进展](progress.md) · [全局问题台账](../fix.md)
+
+---
+
+## 一、Week 4 问题总览
+
+| ID | 优先级 | 类别 | 状态 | 目标阶段 | 问题与修复摘要 |
+| :--- | :---: | :--- | :---: | :---: | :--- |
+| [`FIX-022`](week3-fix.md#fix-022) | P2 | Harness / Core | `TODO` | Week 4 Day 6–7 | Week 3 承接：最后 3 道隐式跨类硬骨头（`django-13212`、`matplotlib-26466`、`sympy-14248`）转入重型推理模型跨模型攻坚 |
+| [`FIX-033`](week3-fix.md#fix-033) | P1 | Harness / Prompt | `IN_PROGRESS` | Week 4 Day 3–4 | Week 3 承接：Prompt 测试范围收紧与 `-x` 首错即停已在代码落地，在 50 题 V0.3 基准上量化验证 `run_command` 耗时降幅与零回归 |
+| [`FIX-035`](week3-fix.md#fix-035) | P2 | Eval / Best-of-K | `IN_PROGRESS` | Week 4 Day 5 | Week 3 承接：Best-of-K 双门禁 `--early-exit` 已在代码落地，在 50 题 V0.5 上验收采样成本降幅与官方 Pass@1 等效性 |
+| **[`FIX-037`](#fix-037)** | **P1** | **Eval / Ablation** | `IN_PROGRESS` | **Week 4 Day 3–4** | 50 题 V0.1 跑出 `24/50 (48.0%)`（旧 26 题骤降至 `10/26`、31 题撞满 36 步、6 题死循环空补丁、缓存 `60.5%`）；已固化基线口径，V0.2 运行中，V0.3 排队，官方评分待确认 |
+| **[`FIX-038`](#fix-038)** | **P1** | **Harness / Runtime** | `IN_PROGRESS` | **Week 4 Day 3 / Week 5** | 生成侧错峰已接入并通过回归测试；50 题运行稳定性与 Week 5 沙箱池、隧道熔断仍待验证 |
+| **[`FIX-039`](#fix-039)** | **P2** | **Infra / Repo** | `DONE` | **Week 4 Day 2 收口** | 清理两个已导入镜像包，释放 6.21 GB；50 题数据权限已修复，校验和一致 |
+| **[`FIX-040`](#fix-040)** | **P2** | **Eval / Billing & Config** | `DONE` | **Week 4 Day 2 收口** | 批跑费用日志已按汇率显示 CNY；示例模板默认启用思考 |
+
+---
+
+## 二、Day 1 50 题锁定验收与 V0.1 首轮实测复盘
+
+### 1. 50 题零外网噪声基准集验收（已达标）
+- **锁定产物**：[swebench_verified_50.jsonl](../data/swebench_verified_50.jsonl)（SHA-256：`881e44a51b64b03fa1f12e56b42b611fd4466c93672538a9a5b60e4d40add330`）、[controls-50.json](../runs/week4/day1/controls-50.json)。
+- **分层覆盖**：保留 Week 3 全部 **26 道干净题** + 新增 **24 道跨 8 仓库分层题**，共 9 仓库 50 题（`django/matplotlib/pytest/scikit-learn/sympy` 各 8 题，`astropy/xarray/sphinx` 各 3 题，`psf/requests` 1 题）。
+- **离线双对照结果**：`--network none` 校验达成 **Gold `50/50（100.0%）`、Empty `0/50（0.0%）`、0 外网噪声、0 超时**；自动剔除 4 道带病候选（`django-10554` empty 评测报错、`astropy-14309` 外网依赖、`astropy-14369` & `xarray-3993` 基线既有测试失败）并用固定种子 `20261201` 确定性替补，同时逐层校验恢复 2 个官方 `matplotlib` 镜像（`22865`、`24627`）。
+
+### 2. V0.1 50 题首轮实测切片分析（`runs/week4/v01-baseline-50/`）
+
+> **V0.1 Settings on d68fb01 (36 steps, mask5/600, thinking=off)**。配置摘要：代码 `d68fb01` + `deepseek-flash` + `thinking=disabled` + `max_steps=36` + `KEEP_RECENT_OBSERVATIONS=5` + `MASK_THRESHOLD_CHARS=600` + 关闭 `--with-loop-recovery`。
+
+| 切片 | 官方 Pass@1 | 空补丁 | `finished` | `max_steps(36)` | `loop_detected` | 平均步数 | 缓存命中率 | 估算费用（CNY） |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **全部 50 题** | **24/50 (48.0%)** | **10** | 13 | **31 (62%)** | **6** | 31.32 | **60.5%** | **¥12.77** |
+| 其中：Week 3 旧 26 题 | **10/26 (38.5%)** | 2 | 5 | **21 (81%)** | 0 | 33.12 | 58.6% | ¥7.58 |
+| 其中：Week 4 新 24 题 | **14/24 (58.3%)** | **8** | 8 | 10 (42%) | **6** | 29.38 | 63.0% | ¥5.19 |
+
+**关键结构性诊断**：
+1. **状态 × 通过率极度分化**：主动调用 `finish` 的 **13/13（100.0%）全过**；撞满 `max_steps=36` 的 31 题中，有 **11 题其实已改出正确补丁**（如 `matplotlib-26342` 第 33 步已改完、第 36 步还在 `git_status_diff` 来不及 `finish`），其余 20 题未通过；触发 `loop_detected` 的 **6 题全部来自新 24 题，且 100% 产出 0 字符空补丁**（`edit_file=0`，连续 3~6 次重复执行同一 `run_command` 复现脚本被硬熔断）。
+2. **16 道非空失败题中含 4 道 P2P 回归与 1 道大面积破坏**：
+   - 4 题 F2P 已 `1/1` 全过但 P2P 回归：`django-13401`（1/32）、`matplotlib-25960`（4/137）、`pytest-10356`（1/79）、`sympy-13551`（2/17）；
+   - 1 题破坏核心路径：`matplotlib-24627` 导致 **726/776 P2P 失败**，单题官方评分耗时飙升至 `294.3s`。
+
+---
+
+## 三、Day 1 Review 新增待修复项详情
+
+### <a id="fix-037"></a>FIX-037 · 50 题 V0.1 出现循环、步数耗尽和缓存下降，待 V0.2/V0.3 分阶段验证
+
+- **状态**：`IN_PROGRESS` | **优先级**：`P1` | **类别**：Eval / Ablation | **目标阶段**：Week 4 Day 3–4
+- **相关位置**：[supervise.sh](../runs/week4/v01-baseline-50/supervise.sh) · [provenance.json](../runs/week4/v01-baseline-50/provenance.json) · [result.json](../runs/week4/v01-baseline-50/result.json) · [docs/week4-plan.md](week4-plan.md)
+- **现象与证据**：
+  - 在 26 道 Week 3 干净旧题上，本次 V0.1 仅得 **10/26（38.5%）**（显著低于 Week 2 原始 V0.1 的 `16/26 = 61.5%` 与 Week 3 Day 3 `ablation-harness-nothink` 的 `12/26 = 46.2%`），`django` 旧 5 题 `0/5`，`matplotlib` 8 题 `8/8` 撞满 36 步；
+  - 全部 50 题 `31/50` 撞满 36 步、`6/50` 在新 24 题上触发硬循环熔断并出空补丁（`astropy-12907/14508`、`xarray-4094`、`sphinx-8056/9229`、`sympy-15875`）、缓存命中率跌至 **60.5%**、单通过题成本高达 **¥0.532/题**。
+- **待验证的解释**：
+  1. 本轮在当前 `d68fb01` 代码（已含 Week 3 重型自审 Prompt 与 300 行 `view_file` 窗口）上叠加了旧 V0.1 参数（`KEEP_RECENT=5, MASK_THRESHOLD=600` + `thinking=disabled` + 关 `--with-loop-recovery`）；
+  2. 无思考模式下模型既难以在 36 步内走完重型自审清单（致 31 题打满步数、11 题改对却没来得及 `finish`），又在 `600` 字符滑窗失忆下反复执行同一 `run_command` 撞上硬循环熔断；同时滑窗每步改写历史前缀，彻底打穿 Prompt Cache。
+- **解决方案**：
+  1. **消融口径透明标注**：保留 `runs/week4/v01-baseline-50` 作为 50 题起点，并在 Week 4 对比表中明确标注 **`V0.1 Settings on d68fb01 (36 steps, mask5/600, thinking=off)`**；Week 2 归档单列；
+  2. **V0.2 全前缀与循环恢复（Day 3）**：保持 `thinking=disabled`，使用全前缀（`HARNESS_KEEP_RECENT_OBSERVATIONS=0`）、40 步、`--pipefail` 与 `--with-loop-recovery`，测量循环、空补丁和缓存命中率变化；
+  3. **V0.3 开启深度思考 + 按需 RepoMap + 65K 安全阀（Day 3–4）**：在 V0.2 基础上显式开启 `--thinking enabled --with-repomap-tool --with-compaction --compaction-tokens 65000`，消除 `max_steps` 过载与 4 道 P2P 回归，目标恢复 **95%+ 缓存命中率、0 死循环与高 Pass@1**；
+  4. **V0.5 Best-of-3 Verifier（Day 5）**：利用双门禁回归验证拦截 `django-13401` / `matplotlib-25960` / `matplotlib-24627` 类 P2P 回归补丁。
+- **验收标准**：V0.1→V0.2→V0.3→V0.5 在同一锁定 50 题上完成阶段对照；V0.3 实现 `loop_detected = 0`、缓存命中率 `≥ 94%`、旧 26 题通过率恢复至 `≥ 20/26` 且 50 题总通过率较 V0.1 显著跃升。
+- **当前验收记录**：2026-12-01 15:30（北京时间）启动 [Day 3 批跑](../scripts/run_week4_day3.sh)。V0.2 生成与官方离线评分完成后自动进入 V0.3；两组均按锁定数据集运行。V0.2 / V0.3 的单次生成输出上限分别为 4,096 / 16,384。阶段间同时调整多项参数，单项因果贡献仍需独立对照。官方评分、旧 26 / 新 24 分层结果及 V0.5 双门禁验收均待确认。 [运行日志](../runs/week4/day3/run.log)
+
+---
+
+### <a id="fix-038"></a>FIX-038 · 50 题远端评分发生 2 次瞬时中断，且 `run_agent_batch.py` 缺少仓库错峰调度
+
+- **状态**：`IN_PROGRESS` | **优先级**：`P1` | **类别**：Harness / Runtime | **目标阶段**：Week 4 Day 3 / Week 5 Day 1–3
+- **相关位置**：[run_agent_batch.py](../scripts/run_agent_batch.py) · [runner.py](../src/harness/eval/runner.py) · [supervisor.log](../runs/week4/v01-baseline-50/supervisor.log)
+- **现象与证据**：
+  - `v01-baseline-50` 官方 6 并发评分期间，`14:44` 触发 1 次 6 题内部 `-r1` 重试，`14:45–14:48` 再次瞬时中断仅出 `21/50`，依赖 `supervise.sh` 捕获非零退出码自动执行 `--resume` 才补齐剩余 7 题（最终 `24/50`，`clean_infra_failures=[]`）；
+  - [generation.log](../runs/week4/v01-baseline-50/generation.log) 显示生成批跑仍按数据集原始顺序提交（5 个 `django`、5 个 `matplotlib` 扎堆同时跑），未做仓库错峰。
+- **根因**：
+  1. `interleave_by_repo()` 目前仅接入了 `run_swebench_eval.py` 与 `select_verified_patches.py`，尚未接入 `run_agent_batch.py`；
+  2. 远端 `Mac → ECS → Win` 反向隧道在 50 题高并发短连接压力下仍偶发闪断，当前缺乏共享健康探针与统一沙箱资源池节流。
+- **解决方案**：
+  1. **Week 4 立即落地（轻量无破坏）**：在 `scripts/run_agent_batch.py` 调度待执行实例前接入 `interleave_by_repo()`（同仓错峰，降低多容器并发测试/编译 I/O 尖峰），并沿用 `supervise.sh` 的自动 `--resume` 兜底；
+  2. **Week 5 彻底根治（见 [week5-plan.md](week5-plan.md)）**：落地 `SandboxPool`（`max_per_repo` 动态错峰 + 内存/CPU 配额账本）与 `TunnelHealthMonitor`（共享心跳探测 + `DEGRADED` 熔断 + 可选 `win_docker_tunnel.sh restart` 自动恢复）。
+- **验收标准**：`run_agent_batch.py` 按仓库错峰执行（补充单测验证）；Week 5 上线后 50 题全量生成与评分零非预期人工介入。
+- **当前验收记录**：生成侧按仓库交错提交待运行实例，续跑仅重试缺失或出错实例，产物仍按数据集顺序导出。回归测试覆盖这三项。远端传输稳定性与 Week 5 沙箱池、隧道熔断仍待验证。
+
+---
+
+### <a id="fix-039"></a>FIX-039 · 清理 Day 1 残留 `6.2 GB` 临时镜像 Tar 包并规范 `atomic_write` 文件权限
+
+- **状态**：`DONE` | **优先级**：`P2` | **类别**：Infra / Repo | **目标阶段**：Week 4 Day 2 收口
+- **相关位置**：`runs/week4/day1/matplotlib-*.official.tar` · [artifacts.py](../src/harness/eval/artifacts.py) · [swebench_verified_50.jsonl](../data/swebench_verified_50.jsonl)
+- **现象与证据**：
+  - `runs/week4/day1/` 总占盘 **`5.9 GB`**，几乎全部来自两个已完成导入的临时归档：`matplotlib-22865.official.tar`（`3.07 GB`）与 `matplotlib-24627.official.tar`（`3.14 GB`）；
+  - `data/swebench_verified_50.jsonl` 与 `data/swebench_verified_50.sha256` 权限为 `-rw-------`（`0600`），源于 `atomic_write` 使用 `NamedTemporaryFile` 默认 `0600` 创建文件。
+- **根因**：
+  - 官方镜像恢复脚本保留了原始 `.tar` 文件未清理；`atomic_write()` 落盘前未按 umask 或 `0o644` 调整非敏感数据文件权限。
+- **解决方案**：
+  1. 确认两个 `matplotlib` 镜像已在 `win-docker` 就绪且 `controls-50.json` 已锁定后，删除 `runs/week4/day1/matplotlib-22865.official.tar` 与 `runs/week4/day1/matplotlib-24627.official.tar`，释放 `6.2 GB` 磁盘；
+  2. 对 `data/swebench_verified_50.jsonl` 与 `data/swebench_verified_50.sha256` 执行 `chmod 644`（保持与 `swebench_verified_30.jsonl` 一致），并在 `src/harness/eval/artifacts.py` 的 `atomic_write()` 中统一将新文件权限设为 `0o644`（或按进程 umask 计算），补充单测。
+- **验收标准**：`du -sh runs/week4/day1` 降至 `< 50 MB`；`data/swebench_verified_50.*` 权限为 `0644` 且校验和不变；`atomic_write` 单测覆盖文件权限。
+- **当前验收记录**：核对两个镜像 ID 与 Gold 50/50、Empty 0/50 对照记录后，删除 6,209,360,384 字节的临时 tar。镜像恢复工具移至 `runs/week4/image-recovery-tools/`，并同步更新恢复脚本路径。Day 1 目录现占 48,560 KiB（约 49.73 MB）。数据集及校验清单均为 `0644`，SHA-256 通过复核。原子写入的新文件为 `0644`，覆盖已有文件时沿用其权限，回归测试已通过。
+
+---
+
+### <a id="fix-040"></a>FIX-040 · 统一批跑日志 CNY 费用显示口径并恢复 `.env.example` 推荐 `LLM_THINKING=enabled`
+
+- **状态**：`DONE` | **优先级**：`P2` | **类别**：Eval / Billing & Config | **目标阶段**：Week 4 Day 2 收口
+- **相关位置**：[run_agent_batch.py](../scripts/run_agent_batch.py) · [.env.example](../.env.example)
+- **现象与证据**：
+  - [generation.log](../runs/week4/v01-baseline-50/generation.log) 中每行打印 `$0.053233`（按 `LLM_USD_TO_CNY=7.2` 换算的美元数值，50 题合计 `$1.7736 × 7.2 = ¥12.77`），与项目统一 CNY 核算口径混杂，易造成误读；
+  - [.env.example](../.env.example#L14) 中的默认 `LLM_THINKING` 在 Day 1 改动中被改为 `disabled`，后续跑 V0.3/V0.4 或本地 `coding-harness solve` 若遗漏显式 `--thinking enabled`，存在静默降级为关思考的风险。
+- **根因**：
+  - 控制台日志格式沿用早期美元占位符；实验切换期间直接修改了示例模板默认值。
+- **解决方案**：
+  1. 将 `.env.example` 中的 `LLM_THINKING` 恢复为项目实证最优主力配置 `enabled`（V0.1 / V0.2 消融仍由启动脚本显式传 `--thinking disabled` 覆盖，互不干扰）；
+  2. 在 `scripts/run_agent_batch.py` 输出单题摘要时按 `LLM_USD_TO_CNY` 换算并直接打印 CNY（如 `¥0.3833`），与 `result.json` / `compare_harness_runs.py` 口径完全统一。
+- **验收标准**：`.env.example` 默认为 `LLM_MODEL=deepseek-flash` + `LLM_THINKING=enabled` + CNY `2.0 / 0.2 / 2.0`；`run_agent_batch.py` 控制台费用日志统一显示 `¥` 且与 CNY 汇总误差 `< ¥0.01`。
+- **当前验收记录**：批跑日志使用与计费配置相同的汇率换算为人民币。回归测试覆盖自定义汇率；内部预算和结果字段仍以 USD 存储。示例模板已恢复 `deepseek-flash` + `thinking=enabled` + CNY `2.0 / 0.2 / 2.0`。

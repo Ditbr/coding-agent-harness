@@ -1,14 +1,14 @@
 # Week 4（第四阶段）执行计划：50 题零外网噪声 Verified 基准、完整消融曲线与跨模型横向评测
 
-> 本阶段目标（最高完整度版）：**构建 50 题 100% Gold / 0% Empty 严格零外网噪声 Verified 基准集 → 跑齐 V0.1→V0.5 完整 50 题单因子消融矩阵 → 完成 3 档异构模型横向评测与重型推理攻坚（闭环 `FIX-022`、`FIX-033`、`FIX-035`）**。
+> 本阶段目标（最高完整度版）：**构建 50 题 100% Gold / 0% Empty 严格零外网噪声 Verified 基准集 → 跑齐 V0.1→V0.5 完整 50 题配置对照矩阵 → 完成 3 档异构模型横向评测与重型推理攻坚（闭环 `FIX-022`、`FIX-033`、`FIX-035`）**。
 >
-> 关联文档：[总执行计划](../plan.md) · [Week 3 计划](week3-plan.md) · [Week 2–3 复盘](devlog-week2-3.md) · [项目进展](progress.md) · [全局问题台账](../fix.md)
+> 关联文档：[总执行计划](../plan.md) · [Week 4 问题台账](week4-fix.md) · [Week 3 计划](week3-plan.md) · [Week 2–3 复盘](devlog-week2-3.md) · [项目进展](progress.md) · [全局问题台账](../fix.md)
 
 ---
 
 ## 一、本阶段验收标准（Definition of Done）
 
-- [ ] **50 题零外网噪声基准集锁定**：产出 `data/swebench_verified_50.jsonl` 与 SHA-256 锁定清单，在远端 `win-docker`（`24T / 19.53 GiB` + 6 并发错峰）完成离线前置验证——**Gold `50/50（100.0%）`、Empty `0/50（0.0%）`、0 外网噪声、0 超时**。
+- [x] **50 题零外网噪声基准集锁定**：产出 `data/swebench_verified_50.jsonl` 与 SHA-256 锁定清单，在远端 `win-docker`（`24T / 19.53 GiB` + 6 并发错峰）完成离线前置验证——**Gold `50/50（100.0%）`、Empty `0/50（0.0%）`、0 外网噪声、0 超时**。
 - [ ] **50 题 V0.1 → V0.5 完整消融矩阵**：同一锁定 50 题集、同模型 `deepseek-flash`、统一 CNY 计费（¥2 / ¥0.2 / ¥2）下产出完整 5 组正式曲线（Pass@1、E1~E6 分布、步数、Token、Prompt Cache、总费用与每通过题成本）。
 - [ ] **跨周效率与早停验收（闭环 `FIX-033`、`FIX-035`）**：在 50 题基准上量化验证 Prompt 验证范围收紧（`run_command` 耗时降幅 ≥ 30% 且零回归不退化）与 Best-of-3 `--early-exit`（采样量/成本下降 30%~50% 且官方 Pass@1 持平）。
 - [ ] **跨模型横向评测与硬骨头攻坚（闭环 `FIX-022`）**：同 Harness（V0.3 全前缀）横向评测 **`deepseek-flash`** vs **`glm-5.3-flash`** vs **`qwen3.8-reasoner`**（及可选 `smart/reasoning` 定向攻坚 `django-13212`、`matplotlib-26466`、`sympy-14248`），产出「模型能力 × Harness 增益」二维对照表与 `docs/devlog-week4.md`。
@@ -19,10 +19,13 @@
 
 ### Day 1–2：扩展锁定 50 题零外网噪声 Verified 基准集与镜像预热
 
-- [ ] **升级采样脚本（`scripts/sample_swebench.py`）**：
+2026-12-01 已完成。固定种子 `20261201` 保留 Week 3 的 26 题，并从 8 个仓库补足 24 题。首批 4 题因 Empty 无可评分输出、已有测试失败或外网失败证据而被同仓候补替换。两道 Matplotlib 原题从官方归档导入并逐层核对，复验通过后保留。最终离线 Gold 50/50，Empty 0/50，0 外网失败，0 超时。 [锁定数据集](../data/swebench_verified_50.jsonl) · [SHA-256](../data/swebench_verified_50.sha256) · [双对照清单](../runs/week4/day1/controls-50.json)
+
+
+- [x] **升级采样脚本（`scripts/sample_swebench.py --week4`）**：
   - 保留 Week 3 已验证的 **26 道干净题**（自动剔除 `psf__requests-1724 / 1766 / 2317 / 2931` 4 道外网依赖题）；
   - 按仓库分层新增 **24 道候选 Verified 题目**（覆盖 `django`、`matplotlib`、`pytest`、`scikit-learn`、`sympy` 及 `astropy`/`sphinx`/`xarray` 等主流仓库），优先选取无外网依赖用例。
-- [ ] **远端 `win-docker` 镜像拉取与双对照硬门槛校验**：
+- [x] **远端 `win-docker` 镜像拉取与双对照硬门槛校验**：
   - 使用 `scripts/pull_images.py` 拉齐新增 24 个 `linux/amd64` 镜像至 Windows 独立数据盘；
   - 使用 `scripts/run_swebench_eval.py --workers 6 --network none` 对全部 50 题跑 **Gold** 与 **Empty** 校验；若有任一题未达 Gold PASS 或 Empty FAIL，按固定随机种子顺序替补并重验，直至 **Gold 50/50（100%）且 Empty 0/50（0%）**；
   - 锁定 `data/swebench_verified_50.jsonl` 校验和并归档 `runs/week4/day1/controls-50.json`。
@@ -33,9 +36,11 @@
 
 > 统一采用 4 路推理 + 6 路错峰官方评分，结合 `FIX-034` Docker SDK 长连接并发加速；全程记录 CNY 费用与 `run_command` 分项耗时（同步验收 `FIX-033`）。
 
-- [ ] **V0.1 Baseline（36 步, `thinking=disabled`）**：在 50 题新基准建立干净起点。
-- [ ] **V0.2 Harness Core（40 步, 全前缀 + 300 行窗 + 新提示词 + `pipefail` + 软循环恢复, `thinking=disabled`）**：在更大 50 题样本上复验「快思考 × 重 Harness」交互现象。
-- [ ] **V0.3 Reasoning + Full-Prefix（40 步, `--thinking enabled` + 全前缀不可变 + 按需 `get_repo_map` + 65K 语义压缩安全阀）**：验证主力单路在 50 题新分布上的泛化通过率、95%+ 缓存命中率与 `FIX-033` 命令耗时降幅。
+- [x] **V0.1 Baseline（36 步, `thinking=disabled`, `mask5/600` on `d68fb01`）**：2026-12-01 已出分 **`24/50（48.0%）`**（旧 26 题 `10/26 = 38.5%`、新 24 题 `14/24 = 58.3%`，空补丁 `10`、循环 `6`、撞满 36 步 `31`、缓存 `60.5%`、费用 `¥12.77`）；归档于 `runs/week4/v01-baseline-50/`，问题拆解与后续修复见 [week4-fix.md](week4-fix.md)（`FIX-037`~`040`）。
+- [x] **Day 2 收口前置修复（闭环 `FIX-038` 生成侧错峰、`FIX-039`、`FIX-040`）**：清理 `runs/week4/day1/` 残留 `6.2 GB` 临时 `.official.tar`、规范 `data/swebench_verified_50.*` 为 `0644` 并设为 `atomic_write` 新文件默认权限、`run_agent_batch.py` 接入 `interleave_by_repo()` 并统一 CNY 日志口径、恢复 `.env.example` 默认 `LLM_THINKING=enabled`。
+- [ ] **V0.2 Harness Core（40 步, 全前缀 0 遮蔽 + 300 行窗 + 新提示词 + `pipefail` + 软循环恢复, `thinking=disabled`）**：已在锁定 50 题上启动，待官方评分后核对循环、空补丁及缓存变化（`FIX-037`）。
+- [ ] **V0.3 Reasoning + Full-Prefix（40 步, `--thinking enabled` + 全前缀不可变 + 按需 `get_repo_map` + 65K 语义压缩安全阀）**：排在 V0.2 官方评分之后自动运行，泛化通过率、缓存命中率与 `FIX-033` 命令耗时降幅仍待实测。
+- **Day 3 运行记录**：[批跑脚本](../scripts/run_week4_day3.sh) · [后台日志](../runs/week4/day3/run.log)。两组评分完成后生成 V0.1、V0.2、V0.3 阶段对照。
 - [ ] **V0.4 Preflight Explorer 差异化支路（`--explorer-mode preflight`）**：为 Day 5 Best-of-3 准备异构视角候选池，并独立评分对比单路增益。
 
 ---
