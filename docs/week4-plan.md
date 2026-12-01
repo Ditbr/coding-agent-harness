@@ -38,9 +38,11 @@
 
 - [x] **V0.1 Baseline（36 步, `thinking=disabled`, `mask5/600` on `d68fb01`）**：2026-12-01 已出分 **`24/50（48.0%）`**（旧 26 题 `10/26 = 38.5%`、新 24 题 `14/24 = 58.3%`，空补丁 `10`、循环 `6`、撞满 36 步 `31`、缓存 `60.5%`、费用 `¥12.77`）；归档于 `runs/week4/v01-baseline-50/`，问题拆解与后续修复见 [week4-fix.md](week4-fix.md)（`FIX-037`~`040`）。
 - [x] **Day 2 收口前置修复（闭环 `FIX-038` 生成侧错峰、`FIX-039`、`FIX-040`）**：清理 `runs/week4/day1/` 残留 `6.2 GB` 临时 `.official.tar`、规范 `data/swebench_verified_50.*` 为 `0644` 并设为 `atomic_write` 新文件默认权限、`run_agent_batch.py` 接入 `interleave_by_repo()` 并统一 CNY 日志口径、恢复 `.env.example` 默认 `LLM_THINKING=enabled`。
-- [ ] **V0.2 Harness Core（40 步, 全前缀 0 遮蔽 + 300 行窗 + 新提示词 + `pipefail` + 软循环恢复, `thinking=disabled`）**：已在锁定 50 题上启动，待官方评分后核对循环、空补丁及缓存变化（`FIX-037`）。
-- [ ] **V0.3 Reasoning + Full-Prefix（40 步, `--thinking enabled` + 全前缀不可变 + 按需 `get_repo_map` + 65K 语义压缩安全阀）**：排在 V0.2 官方评分之后自动运行，泛化通过率、缓存命中率与 `FIX-033` 命令耗时降幅仍待实测。
-- **Day 3 运行记录**：[批跑脚本](../scripts/run_week4_day3.sh) · [后台日志](../runs/week4/day3/run.log)。两组评分完成后生成 V0.1、V0.2、V0.3 阶段对照。
+- [x] **V0.2 Harness Core（40 步, 全前缀 0 遮蔽 + 300 行窗 + 新提示词 + `pipefail` + 软循环恢复, `thinking=disabled`）**：2026-12-01 完成两轮同指纹（`4d2bbbd2...`）50 题全量实测，宏观结果高度一致——均取得 **`25/50（50.0%）`**（旧 26 题均精确复现 Week 3 的 `12/26 = 46.2%`，新 24 题均为 `13/24 = 54.2%`，0 基础设施失败、0 重试）：
+  - **Run 1（`runs/week4/day3/v02-core`）**：缓存 **`96.37%`**、总费用 **`¥8.39`**（`¥0.336/通过题`，较 V0.1 降 37%）、空补丁 `16`、`loop_detected=12`、`max_steps=23`、官方评分 `243.0s`（攻克 `django__django-13212`）；
+  - **Run 2（`runs/week4/day3/v02-rerun-20261201-173032`）**：缓存 **`96.77%`**、总费用 **`¥8.90`**（`¥0.356/通过题`）、空补丁 `8`、`loop_detected=9`、`max_steps=26`、官方评分 `516.0s`；两轮并集 Oracle 达 **`33/50（66.0%）`**，完整归因见 [week4-fix.md](week4-fix.md#fix-037)。
+- [ ] **V0.3 Reasoning + Full-Prefix（40 步, `--thinking enabled` + 全前缀不可变 + 按需 `get_repo_map` + 65K 语义压缩安全阀）**：下一步核心主线，重点验收开启深度思考后 `loop_detected`/空补丁清零、Pass@1 断层跃升与 `FIX-033` 命令耗时降幅。
+- **Day 3 运行记录**：[批跑脚本](../scripts/run_week4_day3.sh) · [Run 1 日志](../runs/week4/day3/run.log) · [Run 2 日志](../runs/week4/day3/v02-rerun-20261201-173032/run.log)（Run 1 在 V0.2 评分完成后因脚本行偏移报错中断于 V0.3 前，当前 `v02-core-score/.done` 已就绪可直接续跑 V0.3）。
 - [ ] **V0.4 Preflight Explorer 差异化支路（`--explorer-mode preflight`）**：为 Day 5 Best-of-3 准备异构视角候选池，并独立评分对比单路增益。
 
 ---

@@ -1,8 +1,8 @@
 # Coding Agent Harness 项目进展报告
 
-> 更新日期：2026-11-30
+> 更新日期：2026-12-01
 >
-> 相关文档：[学习手册](coding-agent-study-guide.md) · [Week 1 计划](week1-plan.md) · [Week 1 开发日志](devlog-week1.md) · [技术笔记](../learn.md) · [验证与踩坑](../result.md)
+> 相关文档：[学习手册](coding-agent-study-guide.md) · [Week 1 计划](week1-plan.md) · [Week 1 开发日志](devlog-week1.md) · [Week 4 计划](week4-plan.md) · [Week 4 问题台账](week4-fix.md) · [技术笔记](../learn.md) · [验证与踩坑](../result.md)
 
 ---
 
@@ -18,6 +18,7 @@
 | **Week 3 Day 1–5** | ✅ 已完成 | 零泄露门禁 + CNY 计费 + 全前缀高缓存达 **22/30（去噪 21/26 = 80.8%，缓存 97.68%，¥8.02）**；重构按需 `get_repo_map`（22/30，攻克 `pytest-10356`）、语义压缩护栏（`FIX-023`~`025`）与只读 Explorer（`preflight`/`tool` + `FIX-030`）。 |
 | **Week 3 Day 6** | ✅ 已完成 | 双门禁 4 级分层 Verifier + 零泄露 LLM Diff Reviewer 全量官方冷评达 **`24/30（80.0%）` / 去噪 `23/26（88.5%）`**（`+2/-0`，0 空补丁，打满三池 Oracle，`archived` 亦达 `23/30`）；WSL2 扩容 `24C / 19.53 GiB` + 6 并发错峰排程（`319.6s`）+ Docker SDK 长连接并发。 |
 | **Week 3 Day 7** | ✅ 已完成 | 全功能 CLI（`solve` 全选项 + `--best-of K` + PageRank `repomap`）、Docker 启动指数退避自愈、GitHub Actions CI 与 [devlog-week2-3.md](devlog-week2-3.md)；全仓 **94 项单测全绿**。 |
+| **Week 4 Day 1–3** | 🟡 进行中 | 锁定 50 题零外网噪声 Verified 集（离线 Gold `50/50`、Empty `0/50`）；完成 50 题 **V0.1（`24/50 = 48.0%`，缓存 `60.5%`，¥12.77）** 与 **V0.2 两轮复跑（均 `25/50 = 50.0%`，缓存 `96.4%–96.8%`，¥8.39 / ¥8.90，0 基础设施失败）**；下一步推进 V0.3（开启深度思考）。 |
 
 ---
 
@@ -233,3 +234,21 @@ v2 的官方通过数少了一题。Matplotlib 从通过变为未通过，pytest
 4. **Day 7 封板与跨模型首轮泛化验证（`glm-5.3-flash`）**：
    - 全功能 CLI（`coding-harness solve/repomap` + 本地 Best-of-K 工作树保护）、Docker 启动指数退避自愈、GitHub Actions CI（`.github/workflows/ci.yml`）与 [docs/devlog-week2-3.md](devlog-week2-3.md) 全部落地并双端同步；
    - 同套全前缀 40 步 Harness 在异构模型 **`glm-5.3-flash`** 上 30 题零调参实测取得 **`20/30（66.7%）` / 去噪 `19/26（73.1%）`**、缓存 **`95.47%`**、总成本 **¥9.81**、**0 空补丁、0 循环、0 干净 P2P 回归**（`scikit-learn` 5/5、`matplotlib` 4/5、`sympy` 4/5、`pytest` 4/5、`django` 2/5、`psf` 1/5），验证了 Harness 跨模型强泛化力，同时确认 `deepseek-flash` 仍为 `flash` 档最优主力，最后 3 道硬骨头需留待 Week 4 重型推理模型（`qwen3.8-reasoner` / `smart/reasoning`）攻坚。 [GLM 对比报告](../runs/week3/glm-5.3-flash-comparison/comparison.json)
+
+---
+
+## 五、Week 4 · 50 题零噪声基准与 V0.1 → V0.2 阶段结果（截至 2026-12-01）
+
+1. **50 题零外网噪声 Verified 集锁定**：[data/swebench_verified_50.jsonl](../data/swebench_verified_50.jsonl)（SHA-256 `881e44a5...`）保留 Week 3 全部 26 道干净题 + 跨 8 仓库新增 24 题，离线 `--network none` 校验达成 **Gold `50/50（100%）`、Empty `0/50（0%）`、0 超时、0 外网噪声**。
+2. **50 题 V0.1 vs V0.2 双轮对照（同模型 `deepseek-flash`，统一 CNY 费率 `2.0 / 0.2 / 2.0`）**：
+
+| 实验组 | 50 题 Pass@1 | 旧 26 题 | 新 24 题 | 空补丁 | `finished / max_steps / loop` | 缓存命中率 | 50 题总成本 | 每通过 1 题 | 评分耗时 / 重试 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| V0.1（`d68fb01`, `mask5/600`, 36 步, 关思考） | 24/50 (48.0%) | 10/26 (38.5%) | 14/24 (58.3%) | 10 | 13 / 31 / 6 | 60.46% | ¥12.77 | ¥0.532 | 322.8s / 2 次重试 |
+| **V0.2-run1**（`v02-core`, 0 遮蔽, 40 步, 关思考） | **25/50 (50.0%)** | **12/26 (46.2%)** | 13/24 (54.2%) | 16 | 15 / 23 / 12 | **96.37%** | **¥8.39** | **¥0.336** | **243.0s / 0 重试** |
+| **V0.2-run2**（`v02-rerun`, 同指纹复跑） | **25/50 (50.0%)** | **12/26 (46.2%)** | 13/24 (54.2%) | 8 | 15 / 26 / 9 | **96.77%** | **¥8.90** | **¥0.356** | 516.0s / 0 重试 |
+
+- **关键结论**（详细归因见 [docs/week4-fix.md](week4-fix.md)）：
+  - **缓存与成本收益 100% 复现**：全前缀 0 遮蔽使缓存命中率从 `60.5%` 跃升至 **`96.4%–96.8%`**，尽管 Prompt Token 增至 2.2–2.3×，总成本反降 **30%–34%**（`¥12.77 → ¥8.39 / ¥8.90`），单通过题成本大降 **37%**；
+  - **关思考 × 重型 Harness 天花板复验**：两轮旧 26 题精确复现 Week 3 关思考组 `12/26 (46.2%)`，轨迹显示 `75.1%` 步数无思维链/无分析文本，失败题首次编辑拖至第 `27.2` 步且出现 `9–12` 例零编辑 `loop_detected`；两轮并集 Oracle 达 **`33/50 (66.0%)`**（`v02-core` 首次攻克 `django__django-13212`）；
+  - 下一步推进 **V0.3（开启 `--thinking enabled` + 按需 `get_repo_map` + 65K 语义压缩安全阀）** 验证循环/空补丁清零与 Pass@1 跃升。
