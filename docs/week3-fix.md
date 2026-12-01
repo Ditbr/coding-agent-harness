@@ -26,7 +26,7 @@
 | **`FIX-030`** | P1 | Harness / Explorer | `DONE` | Day 6 前置 | 报告校验失败原因回传，report-only 请求关闭深度思考，字符上限升至 6000，六题实跑 6/6 出报告 |
 | **`FIX-031`** | P0 | Harness / Verification | `DONE` | Day 6 | 零泄露双门禁 + 4 级分层 + LLM Diff Reviewer 决胜器官方验收通过：`archived` **23/30（去噪 22/26）**，`preflight-all` **24/30（去噪 23/26 = 88.5%，`+2/-0`）** |
 | **`FIX-032`** | P1 | Infra / Docker | `DONE` | Day 6 后 / Day 7 | Windows `.wslconfig`（`24 CPU / 19.53 GiB`）+ `.env`（`4C/4G`）已生效；6 并发 30 题全量官方复评 **22/30（去噪 21/26）、0 OOM、0 重试、0 干净题故障**，`pytest`/`sklearn`/`sympy` 单题提速 8~16%（顺带定位到按 repo 扎堆调度致 5 个 `matplotlib` 同时编译 I/O 争抢） |
-| **`FIX-033`** | P1 | Harness / Prompt | `IN_PROGRESS` | Day 7 / Week 4 | `run_command` 占总耗时 19.2%（出现 3×121s 卡死、70s 外网超时与顺带跑 30+ 无关模块）；收紧测试范围约束与 `-x` 首错即停 |
+| **`FIX-033`** | P1 | Harness / Prompt | `DONE` | Day 7 / Week 4 | Prompt 测试范围收紧与 `-x` 首错即停在 Week 4 V0.3（旧 26 题同题集）验收通过：`run_command` 累计耗时 `3,207.7s → 1,799.4s`（**-43.9%**），`≥30s` 慢命令 `23→12`，50 题 **0 例 P2P 回归** |
 | **`FIX-034`** | P2 | Harness / Runtime | `DONE` | Day 7 / Week 5 | 每次工具调用拉起 `docker` CLI 且同轮只读工具串行执行；升级为复用常驻 Docker SDK 长连接 + 同轮只读工具线程池并发 |
 | **`FIX-035`** | P2 | Eval / Best-of-K | `IN_PROGRESS` | Day 6 收口 / Week 4 | Best-of-3 全量无差别跑 3 路耗时高；引入双门禁早停（Early Exit）与分层采样，省去 30%~50% 冗余采样 |
 | **`FIX-036`** | P0 | Harness / Verification | `DONE` | Day 6 收口 | 4 级分层非空兜底 + 零泄露 LLM Diff Reviewer 同 Tier 决胜器全量官方冷评验收通过：`archived` **23/30（去噪 22/26）**、`preflight-all` **24/30（去噪 23/26 = 88.5%）**，0 空补丁、0 基础设施失败、打满三池干净 Oracle |
@@ -355,7 +355,7 @@
 
 ### <a id="fix-033"></a>FIX-033 · `run_command` 存在 121s 超时卡死与过度全量测试，占总耗时 19.2%
 
-- **状态**：`IN_PROGRESS` | **优先级**：`P1` | **类别**：Harness / Prompt | **目标阶段**：Week 3 Day 7 / Week 4
+- **状态**：`DONE` | **优先级**：`P1` | **类别**：Harness / Prompt | **目标阶段**：Week 3 Day 7 / Week 4
 - **相关位置**：`src/harness/context/manager.py`（`DEFAULT_SYSTEM_PROMPT`）、`src/harness/tools/aci.py`
 - **现象与证据**：
   - Day 6 `preflight` 前 19 题中 `run_command` 累计消耗 `2,012s`（占总耗时 **19.2%**）：
@@ -367,7 +367,7 @@
   2. 为 `run_command` 补充合理的默认超时提示，避免无上限拉长单次等待。
 - **验收标准**：同题集上不损失 P2P 零回归覆盖率的前提下，`run_command` 累计耗时下降 ≥ 30%，消除无意义 120s 级卡死。
 
-- **实施与验证**：提示词把首错诊断和最终完整模块验证分开。离线外网用例要求记录覆盖缺口，同一条命令超时后先缩小范围。工具默认使用运行时配置的秒数并拒绝非正超时。同题集命令累计耗时的降幅待复跑。
+- **实施与验证**：提示词把首错诊断和最终完整模块验证分开。离线外网用例要求记录覆盖缺口，同一条命令超时后先缩小范围。工具默认使用运行时配置的秒数并拒绝非正超时。2026-12-01 在 Week 4 V0.3（[v03-reasoning-20261201-194301](../runs/week4/day3/v03-reasoning-20261201-194301/score/summary.json)）旧 26 题同题集实测验收：`run_command` 累计耗时从 Week 3 `ablation-fullprefix` 的 `3,207.7s`（`123.4s/题`）降至 **`1,799.4s`（`69.2s/题`，-43.9%，超额达成 ≥30% 目标）**，`≥30s` 慢命令从 `23` 降至 `12`，命令数下降 `11.0%`，且全量 50 题实现 **0 例 P2P 回归**，正式闭环 `DONE`。
 
 ---
 

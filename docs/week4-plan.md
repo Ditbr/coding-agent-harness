@@ -41,8 +41,8 @@
 - [x] **V0.2 Harness Core（40 步, 全前缀 0 遮蔽 + 300 行窗 + 新提示词 + `pipefail` + 软循环恢复, `thinking=disabled`）**：2026-12-01 完成两轮同指纹（`4d2bbbd2...`）50 题全量实测，宏观结果高度一致——均取得 **`25/50（50.0%）`**（旧 26 题均精确复现 Week 3 的 `12/26 = 46.2%`，新 24 题均为 `13/24 = 54.2%`，0 基础设施失败、0 重试）：
   - **Run 1（`runs/week4/day3/v02-core`）**：缓存 **`96.37%`**、总费用 **`¥8.39`**（`¥0.336/通过题`，较 V0.1 降 37%）、空补丁 `16`、`loop_detected=12`、`max_steps=23`、官方评分 `243.0s`（攻克 `django__django-13212`）；
   - **Run 2（`runs/week4/day3/v02-rerun-20261201-173032`）**：缓存 **`96.77%`**、总费用 **`¥8.90`**（`¥0.356/通过题`）、空补丁 `8`、`loop_detected=9`、`max_steps=26`、官方评分 `516.0s`；两轮并集 Oracle 达 **`33/50（66.0%）`**，完整归因见 [week4-fix.md](week4-fix.md#fix-037)。
-- [ ] **V0.3 Reasoning + Full-Prefix（40 步, `--thinking enabled` + 全前缀不可变 + 按需 `get_repo_map` + 65K 语义压缩安全阀）**：下一步核心主线，重点验收开启深度思考后 `loop_detected`/空补丁清零、Pass@1 断层跃升与 `FIX-033` 命令耗时降幅。
-- **Day 3 运行记录**：[批跑脚本](../scripts/run_week4_day3.sh) · [Run 1 日志](../runs/week4/day3/run.log) · [Run 2 日志](../runs/week4/day3/v02-rerun-20261201-173032/run.log)（Run 1 在 V0.2 评分完成后因脚本行偏移报错中断于 V0.3 前，当前 `v02-core-score/.done` 已就绪可直接续跑 V0.3）。
+- [x] **V0.3 Reasoning + Full-Prefix（40 步, `--thinking enabled` + 全前缀不可变 + 按需 `get_repo_map` + 65K 语义压缩安全阀）**：2026-12-01 完成 50 题实测（`runs/week4/day3/v03-reasoning-20261201-194301/`），官方单路 Pass@1 跃升至 **`41/50（82.0%）`**（旧 26 题 `20/26 = 76.9%`、新 24 题 `21/24 = 87.5%`，较 V0.1 **`+17/-0` 零退化**、较 V0.2 **`+18/-2` 净增 +16 题**）；`loop_detected = 0`（50 题 0 次告警）、空补丁降至 `1`、49 份非空补丁 **0 例 P2P 回归**、缓存 **`95.76%`**、总费用 **`¥14.56`（`¥0.355/通过题`）**、6 并发评分 `367.4s`（0 重试）；同期在旧 26 题上验证 `run_command` 累计耗时下降 **`-43.9%`**（`3,207.7s → 1,799.4s`），**超额闭环 `FIX-033`**。
+- **Day 3 运行记录**：[批跑脚本](../scripts/run_week4_day3.sh) · [V0.2 Run 1 日志](../runs/week4/day3/run.log) · [V0.2 Run 2 日志](../runs/week4/day3/v02-rerun-20261201-173032/run.log) · [V0.3 日志](../runs/week4/day3/v03-reasoning-20261201-194301/run.log)（当前已有轮次并集 Oracle 已达 **`44/50 = 88.0%`**，下一步推进 V0.4 Preflight Explorer）。
 - [ ] **V0.4 Preflight Explorer 差异化支路（`--explorer-mode preflight`）**：为 Day 5 Best-of-3 准备异构视角候选池，并独立评分对比单路增益。
 
 ---

@@ -54,12 +54,12 @@
 | [FIX-030](docs/week3-fix.md#fix-030) | P1 | Harness / Explorer | `DONE` | Week 3 Day 6 前置 | 报告校验失败原因回传，report-only 请求关闭深度思考，字符上限升至 6000，六题实跑 6/6 出报告 |
 | [FIX-031](docs/week3-fix.md#fix-031) | P0 | Harness / Verification | `DONE` | Week 3 Day 6 | 零泄露双门禁 + 4 级分层 + LLM Diff Reviewer 官方冷评验收：`archived` **23/30（去噪 22/26）**，`preflight-all` **24/30（去噪 23/26 = 88.5%，`+2/-0`）** |
 | [FIX-032](docs/week3-fix.md#fix-032) | P1 | Infra / Docker | `DONE` | Week 3 Day 6 后 | Windows `.wslconfig`（`24 CPU / 19.53 GiB`）+ `.env`（`4C/4G`）已生效；6 并发 30 题冷评 22/30、0 OOM、0 重试、0 干净故障，并定位 `matplotlib` 同仓扎堆编译瓶颈 |
-| [FIX-033](docs/week3-fix.md#fix-033) | P1 | Harness / Prompt | `IN_PROGRESS` | Week 3 Day 7 / Week 4 | 收紧测试范围和超时提示。首错诊断后仍须完成直接相关模块的验证，30 题耗时对照待跑 |
+| [FIX-033](docs/week3-fix.md#fix-033) | P1 | Harness / Prompt | `DONE` | Week 3 Day 7 / Week 4 | Week 4 V0.3 旧 26 题同题集验收：`run_command` 累计耗时 `3,207.7s → 1,799.4s`（**-43.9%**），`≥30s` 慢命令 `23→12`，50 题 **0 例 P2P 回归** |
 | [FIX-034](docs/week3-fix.md#fix-034) | P2 | Harness / Runtime | `DONE` | Week 3 Day 7 / Week 5 | Docker SDK 连接复用及同轮只读并发已验证，五文件隧道读取 5.084s → 0.722s |
 | [FIX-035](docs/week3-fix.md#fix-035) | P2 | Eval / Best-of-K | `IN_PROGRESS` | Week 3 Day 6 收口 / Week 4 | 已支持双门禁早停和按需补跑，固定三路模式保留。30 题成本及等分对照待跑 |
 | [FIX-036](docs/week3-fix.md#fix-036) | P0 | Harness / Verification | `DONE` | Week 3 Day 6 收口 | 4 级排序非空兜底 + 零泄露 LLM Diff Reviewer 全量官方冷评验收通过：`archived` **23/30（22/26）**、`preflight-all` **24/30（23/26 = 88.5%，`+2/-0`）**，0 空补丁、打满三池 Oracle |
-| [FIX-037](docs/week4-fix.md#fix-037) | P1 | Eval / Ablation | `IN_PROGRESS` | Week 4 Day 3–4 | 50 题 V0.1 `24/50 (48.0%)` → V0.2 两轮均达 `25/50 (50.0%)`（缓存 `96.4%–96.8%`、费用 `¥8.39/¥8.90`，旧 26 题精确复现 `12/26`）；关思考仍存 `9–12` 例死循环空补丁，待 V0.3 开思考闭环 |
-| [FIX-038](docs/week4-fix.md#fix-038) | P1 | Harness / Runtime | `IN_PROGRESS` | Week 4 Day 3 / Week 5 | 生成侧已接入仓库错峰，两轮 V0.2 50 题生成与官方评分均 0 重试、0 基础设施失败（`243.0s`）；远端隧道熔断与沙箱池待 Week 5 根治 |
+| [FIX-037](docs/week4-fix.md#fix-037) | P1 | Eval / Ablation | `IN_PROGRESS` | Week 4 Day 3–5 | 50 题 V0.1 `24/50` → V0.2 `25/50` → **V0.3 跃升至 `41/50 (82.0%)`**（`+17/-0`，`loop=0`，0 P2P 回归，缓存 `95.76%`，¥0.355/通过题）；待 V0.4/V0.5 收口 |
+| [FIX-038](docs/week4-fix.md#fix-038) | P1 | Harness / Runtime | `IN_PROGRESS` | Week 4 Day 3 / Week 5 | 生成侧仓库错峰落地后，两轮 V0.2 与 V0.3 共 3 轮 50 题生成及 6 并发官方评分均 0 重试、0 基础设施失败；远端隧道熔断与沙箱池待 Week 5 根治 |
 | [FIX-039](docs/week4-fix.md#fix-039) | P2 | Infra / Repo | `DONE` | Week 4 Day 2 收口 | 两个镜像包清理释放 6.21 GB，Day 1 目录降至 49.73 MB，50 题数据权限及校验和已验证 |
 | [FIX-040](docs/week4-fix.md#fix-040) | P2 | Eval / Billing & Config | `DONE` | Week 4 Day 2 收口 | 批跑日志按配置汇率显示 CNY，`.env.example` 默认启用思考，自定义汇率回归测试通过 |
 
