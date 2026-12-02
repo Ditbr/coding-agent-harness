@@ -8,7 +8,12 @@ from dataclasses import dataclass, field, replace
 from harness.agent.controller import AgentController
 from harness.config import ContextConfig, HarnessConfig
 from harness.eval.models import AgentTask
-from harness.eval.selector import CandidateVerdict, source_candidate, verify_candidate
+from harness.eval.selector import (
+    CandidateVerdict,
+    RegressionBaseline,
+    source_candidate,
+    verify_candidate,
+)
 from harness.llm.client import LLMClient
 from harness.runtime.docker import DockerSandboxRuntime
 from harness.tools.aci import build_default_tool_registry
@@ -113,6 +118,7 @@ def repair_regression_candidate(
     reproducers: dict[str, str] | None = None,
     baseline_reproductions: dict[str, str] | None = None,
     regression_baselines: dict[tuple[str, ...], set[str] | None] | None = None,
+    regression_baseline: RegressionBaseline | None = None,
 ) -> RepairOutcome:
     """Run a bounded repair agent on top of a repro-passing regression candidate, then re-verify."""
     cfg = replace(base_config) if base_config is not None else HarnessConfig()
@@ -152,6 +158,7 @@ def repair_regression_candidate(
         reproducers=reproducers,
         baseline_reproductions=baseline_reproductions,
         regression_baselines=regression_baselines,
+        regression_baseline=regression_baseline,
     )
     # Monotonic acceptance invariant: only accept repairs that pass BOTH gates (Tier 1).
     # Rejects reverts that clear regressions only by breaking the issue fix.
