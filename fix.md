@@ -58,10 +58,11 @@
 | [FIX-034](docs/week3-fix.md#fix-034) | P2 | Harness / Runtime | `DONE` | Week 3 Day 7 / Week 5 | Docker SDK 连接复用及同轮只读并发已验证，五文件隧道读取 5.084s → 0.722s |
 | [FIX-035](docs/week3-fix.md#fix-035) | P2 | Eval / Best-of-K | `IN_PROGRESS` | Week 3 Day 6 收口 / Week 4 | 已支持双门禁早停和按需补跑，固定三路模式保留。30 题成本及等分对照待跑 |
 | [FIX-036](docs/week3-fix.md#fix-036) | P0 | Harness / Verification | `DONE` | Week 3 Day 6 收口 | 4 级排序非空兜底 + 零泄露 LLM Diff Reviewer 全量官方冷评验收通过：`archived` **23/30（22/26）**、`preflight-all` **24/30（23/26 = 88.5%，`+2/-0`）**，0 空补丁、打满三池 Oracle |
-| [FIX-037](docs/week4-fix.md#fix-037) | P1 | Eval / Ablation | `IN_PROGRESS` | Week 4 Day 3–5 | 50 题 V0.1 `24/50` → V0.2 `25/50` → **V0.3 跃升至 `41/50 (82.0%)`**（`+17/-0`，`loop=0`，0 P2P 回归，缓存 `95.76%`，¥0.355/通过题）；待 V0.4/V0.5 收口 |
-| [FIX-038](docs/week4-fix.md#fix-038) | P1 | Harness / Runtime | `IN_PROGRESS` | Week 4 Day 3 / Week 5 | 生成侧仓库错峰落地后，两轮 V0.2 与 V0.3 共 3 轮 50 题生成及 6 并发官方评分均 0 重试、0 基础设施失败；远端隧道熔断与沙箱池待 Week 5 根治 |
+| [FIX-037](docs/week4-fix.md#fix-037) | P1 | Eval / Ablation | `IN_PROGRESS` | Week 4 Day 3–5 | 50 题 V0.1 `24/50` → V0.2 `25/50` → V0.3 `41/50` → **V0.4 单路新高 `44/50 (88.0%)`**（`+3/-0` vs V0.3，`+20/-0` vs V0.1，0 空补丁、0 循环、缓存 `95.26%`）；待 V0.5 收口 |
+| [FIX-038](docs/week4-fix.md#fix-038) | P1 | Harness / Runtime | `IN_PROGRESS` | Week 4 Day 3 / Week 5 | 生成侧仓库错峰落地后，两轮 V0.2、V0.3、V0.4 共 4 轮 50 题生成及 6 并发官方评分均 0 重试、0 基础设施失败；远端隧道熔断与沙箱池待 Week 5 根治 |
 | [FIX-039](docs/week4-fix.md#fix-039) | P2 | Infra / Repo | `DONE` | Week 4 Day 2 收口 | 两个镜像包清理释放 6.21 GB，Day 1 目录降至 49.73 MB，50 题数据权限及校验和已验证 |
 | [FIX-040](docs/week4-fix.md#fix-040) | P2 | Eval / Billing & Config | `DONE` | Week 4 Day 2 收口 | 批跑日志按配置汇率显示 CNY，`.env.example` 默认启用思考，自定义汇率回归测试通过 |
+| [FIX-041](docs/week4-fix.md#fix-041) | P2 | Harness / ACI | `TODO` | Week 5（消融后） | `run_command` 缺少单条命令硬超时封顶，V0.3/V0.4 偶发 `576s~600s` 长尾拖慢整批墙钟；Week 5 补齐可配置 `max_command_timeout_seconds` |
 
 ---
 
