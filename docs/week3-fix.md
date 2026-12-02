@@ -108,26 +108,25 @@
 
 ---
 
-### <a id="fix-022"></a>FIX-022 · 剩余 4 道干净硬骨头与单次采样波动的定向攻关
+### <a id="fix-022"></a>FIX-022 · 剩余干净硬骨头与单次采样波动的定向攻关
 
-- **状态**：`TODO` | **优先级**：`P2` | **类别**：Harness / Core | **目标阶段**：Week 3 Day 4 ~ Day 6
-- **相关位置**：`src/harness/repomap/mapper.py`、`src/harness/agent/explorer.py`（待建）、`src/harness/eval/selector.py`（待建）
+- **状态**：`TODO` | **优先级**：`P2` | **类别**：Harness / Core | **目标阶段**：Week 3 Day 4 ~ Day 6 → Week 4 Day 6–7
+- **相关位置**：`src/harness/repomap/mapper.py`、`src/harness/agent/explorer.py`、`src/harness/eval/selector.py`
 - **现象与证据**：
-  - `ablation-fullprefix` 中仅剩 5 道干净未过题，且全部 **0 回归（`P2P_fail = 0`）**：
-    - **双轮（`boost-30` 与 `fullprefix`）均未攻克的 4 道硬骨头**：
-      1. `django__django-13212`（`finished` 38 步，F2P `3/5` — 多 validator / 字段类遗漏）
-      2. `matplotlib__matplotlib-26466`（`finished` 34 步，F2P `0/1` — 坐标数组/拷贝生命周期边界遗漏）
-      3. `pytest-dev__pytest-10356`（`finished` 38 步，F2P `0/1` — MRO 多继承 mark 合并逻辑偏差）
-      4. `sympy__sympy-14248`（`max_steps` 40 步，F2P `1/2` — 多 printer 子类未改全）
-    - **单次采样波动 1 题**：
-      5. `pytest-dev__pytest-7324`（`boost-30` 通过、`fullprefix` 第 40 步 F2P `1/3`）
+  - Week 3 Day 3 `ablation-fullprefix` 留下的 5 道干净未过题（全 0 P2P 回归）中：
+    - **已攻克 2 题（Week 3 Day 6 Best-of-3 `preflight-all-llm-review` 达 `24/30 · 去噪 23/26 = 88.5%`）**：
+      - `pytest-dev__pytest-10356`（Day 4 `repomap-tool`、Day 5 `preflight`、Day 6 Best-of-3 与 Week 4 V0.3/V0.4 均已稳定通过）；
+      - `pytest-dev__pytest-7324`（Day 6 `preflight-all-llm-review` 翻盘通过，Week 4 V0.4 单路未过留待 V0.5 复收）。
+    - **收敛至最后 3 道跨类/旧基线硬骨头（`deepseek-flash` 与 `glm-5.3-flash` 同档模型在 Week 3 多轮均未稳定攻克）**：
+      1. `django__django-13212`（常规 F2P `3/5` — 隐式跨 `django/forms/fields.py` 多字段校验器遗漏；注：Week 4 `v02-core` 曾单次攻克，证明在能力边界内）
+      2. `matplotlib__matplotlib-26466`（F2P `0/1` — 隐式兄弟类 `OffsetFrom.__init__` 坐标拷贝生命周期边界遗漏）
+      3. `sympy__sympy-14248`（Week 4 V0.3/V0.4 已推进至 F2P `1/2` 且 `0/433` P2P 回归 — 存在旧基线 `test_MatrixElement_printing` 断言冲突与多 printer 边界）
 - **根因**：
-  - 4 道硬骨头均为**多类/多子类遗漏或复杂抽象边界未一次看全**（E4），而非定位完全跑偏（E1=0）或循环卡死（E6=0）；`pytest-7324` 属于单次采样方差。
+  - 剩余 3 道硬骨头均为**未在 issue 文本显式点名的隐式兄弟类/多子类需求或旧基线测试冲突**（E4），需要更深层的跨模块代码推理能力而非单纯提示词微调。
 - **建议修复**：
-  1. **Day 4**：落地按需 `get_repo_map(focus_files, query)`，辅助模型在修改父类/基类前快速枚举全部兄弟子类与调用点；
-  2. **Day 5**：落地只读 Explorer Subagent（`explore_codebase`），在不污染主上下文的前提下专门排查多子类/MRO/调用链遗漏；
-  3. **Day 6**：落地 `Best-of-3` + 独立 Sandbox Verifier 择优，吃掉单次采样波动（仅 2 次采样 Oracle 并集已达 `22/26 = 84.6%`）。
-- **验收标准**：30 题官方 Pass@1 **≥ 23/30（76.7%）**，26 题去噪 **≥ 22/26（84.6%）**。
+  1. **Week 3 Day 4–6（已完成）**：按需 `get_repo_map` + 只读 `Explorer` + `Best-of-3` 双门禁与 LLM Diff Reviewer 已吃掉单次采样波动并攻克 `pytest-10356` / `pytest-7324`；
+  2. **Week 4 Day 6–7（进行中）**：在严格零泄露口径下，使用重型推理模型 **`qwen3.8-reasoner`** 与 **`smart/reasoning`** 对最后 3 道硬骨头做定向跨模型攻坚，并结合异构模型 Best-of-3 评估突破上限。
+- **验收标准**：Week 3 已达成 30 题 `24/30 (80.0%)` / 去噪 `23/26 (88.5%)`；Week 4 Day 6–7 产出重型推理模型对 3 道硬骨头的零泄露实测结果与最终能力边界定论。
 
 ---
 
@@ -157,6 +156,7 @@
   2. 在 `should_compact()` 与 `compact()` 中均要求**旧历史段净缩减 ≥ 25%**（且至少缩减 `512` 字节），收益不足时直接推迟并保护 KV Cache；
   3. 默认安全阀 `compaction_trigger_tokens` 提至 `65_000`（作为真正超长兜底安全阀）。
 - **验收标准**：单测覆盖「高占空保留 6 轮不连续抖动」与「净缩减不足自动推迟」；远端重跑 `scikit-learn-25102` 与 `django-13794` 消除连环压缩并恢复高缓存与通过状态。
+- **实施与验证**：已落地 6 轮冷却、旧段 25% 缩减门禁与 65K 默认安全阀；`day4-fix-recheck` 中 `scikit-learn-25102` 压缩 `19→2` 次、缓存 `34.1%→84.8%` 且与 `django-13794` 双双恢复 PASS（详见下方 Day 4 复验表）。
 
 ---
 
@@ -172,6 +172,7 @@
   1. 当 `not response.tool_calls` 且 `not response.content.strip()` 时（无论 `finish_reason` 为 `length` 还是 `stop`），向模型注入明确纠偏提示要求立刻输出工具调用或显式调用 `finish`（设连续空响应上限如 3 次防死循环）；
   2. 补充单元测试覆盖 `content=""` + `tool_calls=[]` + `finish_reason="stop"` 自动恢复。
 - **验收标准**：空文本零工具调用不再静默终止任务；远端重跑 `pytest-7324` 正常走完修复与验证流程。
+- **实施与验证**：已在 `AgentController` 补齐 `stop`/`length` 空响应统一纠偏（上限 3 次）与回归单测；`day4-fix-recheck` 中 `pytest-7324` 彻底消除第 5 步空补丁早退（正常执行 32 步并输出补丁，缓存 `94.7%`）。
 
 ---
 
@@ -181,9 +182,12 @@
 - **相关位置**：`src/harness/agent/controller.py`（L50–L53）、`src/harness/tools/aci.py`（L394–L403）
 - **现象与证据**：
   - `day4-repomap-tool` 全量 30 题中仅 `psf__requests-6028` 调用了 1 次 `get_repo_map`（其余 29 题均未调用），未能对多子类遗漏型硬骨头（`django-13212`、`sympy-14248`、`matplotlib-26466`）产生覆盖。
+- **根因**：
+  - 工具说明与系统提示词仅笼统提及“可按需调用 `get_repo_map`”，未明确指出修改基类/共享函数或排查多子类时的具体触发条件，模型默认沿用 `search_code` 惯性。
 - **建议修复**：
   1. 保留 `"get_repo_map on demand"` 关键词并补充明确触发时机：修改基类、共享工具函数或排查多子类/多模块边界前，优先调用 `get_repo_map(focus_files=[...], query=...)` 枚举兄弟实现与跨文件引用。
 - **验收标准**：单测全绿，且在多子类难例重测中模型能按需调用 `get_repo_map`。
+- **实施与验证**：强化提示后在 `day4-fix-recheck` 4 题复验中 `scikit-learn-25102` 主动调用 1 次并通过（触发率 `1/4`）；Week 4 V0.3 50 题中 2 次调用 `2/2` 全过、零负收益。
 
 ### Day 4 修复实测验收结果（`runs/week3/day4-fix-recheck`）
 
@@ -273,10 +277,14 @@
 
 - **状态**：`DONE` | **优先级**：`P2` | **类别**：Repo / Git | **目标阶段**：Week 3 Day 5 收口
 - **相关位置**：`src/harness/agent/explorer.py`、`tests/test_explorer.py`、`src/harness/runtime/docker.py`、`src/harness/runtime/local.py` 及相关修改文件（共 11 个文件）
+- **现象与证据**：
+  - Day 5 完成 Explorer 子 Agent、路径穿越防护、候选回归筛选器与 60+ 项单元测试后，11 个代码与文档文件停留在本地未提交工作区，且尚未同步至 GitHub 与 Gitee。
+- **根因**：
+  - 等待 `FIX-026`（真实前置触发验证）与 `FIX-028`（卸载重复保活脚本）闭环后统一按主题拆分提交，避免未验证代码直接入库。
 - **建议修复**：
   - 完成 `FIX-026`（Explorer 真正触发实测）与 `FIX-028`（停掉重复循环脚本）后，全量跑通 `pytest -v && ruff check src tests scripts && git diff --check`，按代码与文档拆分 Commit 推送双端。
 - **验收标准**：工作区干净，GitHub 与 Gitee 同步到最新 Day 5 里程碑。
-- 代码提交 `b3ca305` 固化了 Explorer、路径边界、候选筛选和任务入口。真实前置触发与独立报告已验证，65 项测试、Ruff 和 `git diff --check` 通过。全量表现仍按 `FIX-026` 和 `FIX-027` 的实测验收。
+- **实施与验证**：提交 `b3ca305` 与 `88d89fb` 固化了 Explorer、路径边界、候选筛选和任务入口并推送双端，65 项测试、Ruff 和 `git diff --check` 全绿。
 
 ---
 
@@ -318,7 +326,7 @@
     3. **候选多样性策略**：Best-of-3 采用 `2 路 fullprefix` + `1 路 preflight Explorer`（已实证可翻盘 `pytest-10356`），最大化候选池的真实解覆盖率。
 - **验收标准**：在 `sympy-14248`、`matplotlib-25960` 等硬骨头与 30 题全量 Best-of-3 评测中，双门控 Verifier 既拦截 P2P 回归、又拒绝未通过复现验证的半成品补丁，推动 30 题 Pass@1 突破 `22/30`（目标 ≥ `24/30`，去噪 ≥ `23/26`）。
 
-- **实现与验证**：同一份独立复现在干净基线上必须明确失败，在零回归候选上必须全部通过。异常、超时和基线已通过会阻止候选入选。Best-of-3 入口采用两路 full-prefix 和一路 preflight Explorer。两题 Docker 复验中，Matplotlib 拦下有 7 项回归的候选并选中通过复现的候选 3。SymPy 拦下两个回归候选，并因复现失败拒绝零回归的候选 3，最终弃选。两题官方复评 1/2，Matplotlib 通过。30 题官方评测和提分目标待验证。 [批跑入口](../scripts/run_best_of_k.py) · [复现清单](../tests/fixtures/selector_reproducers.json) · [双门禁判定](../runs/week3/day6/fix-030-031/decisions.json) · [官方评分](../runs/week3/day6/fix-030-031/summary.json)
+- **实施与验证**：同一份独立复现在干净基线上必须明确失败，在零回归候选上必须全部通过；两题先导复验中 Matplotlib 拦下 7 项回归并选中正确候选，SymPy 拦下 2 个回归并拒绝半成品候选。随后结合 `FIX-036` 升级为 4 级分层非空排序 + 零泄露 LLM Diff Reviewer 同 Tier 决胜器，完成 30 题全量 6 并发官方冷评：`archived-llm-review` 达 **`23/30（76.7%）` / 去噪 `22/26（84.6%）`**，`preflight-all-llm-review` 达 **`24/30（80.0%）` / 去噪 `23/26（88.5%）`**（`+2/-0`，0 空补丁、打满三池干净 Oracle 上限），正式闭环 `DONE`。 [批跑入口](../scripts/run_best_of_k.py) · [复现清单](../tests/fixtures/selector_reproducers.json) · [最终 30 题评分](../runs/week3/day6/tiered-replay/preflight-all-llm-review/score/summary.json)
 
 ---
 
@@ -337,6 +345,8 @@
 - **现象与证据**：
   - 远端 Windows 宿主机为 **16 物理核 / 32 线程 / 32 GB 内存**，但 `docker info` 实测 WSL2 仅分配 **11.68 GiB** 内存；单沙箱容器默认锁死 `SANDBOX_CPU_CORES=2.0`、`SANDBOX_MEMORY_LIMIT=2g`（4 并发仅占 8/32 线程）；
   - 经 Mac → 阿里云 → Windows SSH 隧道执行 `view_file`/`search_code`/`edit_file` 单次均耗 `1.7~2.3s`（前 19 题累计 `821s`）。
+- **根因**：
+  - WSL2 默认仅分配一半以下物理内存且未配置 `.wslconfig` 扩容；同时未按仓库错峰排程，高并发评测时 `matplotlib` C++ 扩展编译扎堆争抢 CPU/I/O。
 - **建议修复**：
   1. 等当前 Day 6 流水线结束后，调整 Windows `.wslconfig` 为 `memory=20GB`、`processors=24`、`swap=4GB`（留 12 GB / 8 线程给宿主机）并执行 `wsl --shutdown` 重启 Docker Desktop；
   2. 不调 API 的评测与双门禁验证阶段（`run_swebench_eval.py`、`evaluate.py`）将 `--workers` 提升至 **`6 ~ 8`**（吃满 16 物理核与 20 GB 内存，评测耗时减半）；
@@ -362,6 +372,8 @@
     - `django__django-13212` 连续 3 次单条 `run_command` 耗时 **`121s`**（共 6 分钟）；
     - `django__django-13401` 验证阶段一口气运行了 **30+ 个完整 Django 测试模块**；
     - `psf__requests-1724 / 2931 / 6028` 在断网容器内运行含 `httpbin.org` 的外网测试，4 次卡满 **`69~70s`** 触发强杀。
+- **根因**：
+  - 系统提示词要求运行“完整既有测试模块”时未区分「快速首错诊断」与「最终关联模块验证」，也未明确约束断网容器内跳过公网测试与范围上限。
 - **建议修复**：
   1. 在系统提示词中细化验证范围纪律：保留「运行修改文件直接对应的完整既有测试模块」（维持 `FIX-027` 零回归防线），但明确**禁止顺带扫几十个无关模块**，优先使用 `-x`（首错即停）快速定位失败，在断网容器内跳过明显依赖公网 DNS/HTTP 的外网用例；
   2. 为 `run_command` 补充合理的默认超时提示，避免无上限拉长单次等待。
@@ -378,6 +390,8 @@
 - **现象与证据**：
   - 每次 `view_file` / `search_code` / `edit_file` 均通过 `subprocess.run(["docker", "exec", ...])` 拉起独立 `docker` CLI 进程并新建连接；
   - 当 LLM 在同一轮批量发出多个只读 `tool_calls` 时，控制器按顺序串行执行，放大跨隧道延迟。
+- **根因**：
+  - 每次轻量只读调用都通过 `subprocess.run(["docker", "exec", ...])` 新建短连接与 CLI 进程，叠加 SSH 隧道往返与串行工具循环，放大了只读探索的墙钟开销。
 - **建议修复**：
   1. 在 `DockerSandboxRuntime` 支持复用常驻 `docker.DockerClient` 的 HTTP keep-alive 长连接执行 `exec_run`（保留 CLI 回退路径与全部超时/进程组强杀语义）；
   2. 在 `AgentController` 对同一轮中纯只读工具集合（`view_file`、`search_code`、`get_repo_map`）使用线程池并发执行，并保持返回 `Observation` 与事件流顺序与原始 `tool_calls` 严格一致（确保前缀确定性）。
@@ -393,6 +407,8 @@
 - **相关位置**：`scripts/run_best_of_k.py`、`src/harness/eval/selector.py`
 - **现象与证据**：
   - 当前 Best-of-3 对全部 30 题无差别跑齐 3 路完整 40 步采样（共 90 次 Agent 运行），在单 Key 20 RPM 约束下每多跑 1 路需额外等待 ~1.5 小时，而其中 20+ 题在第 1 路即可高置信通过。
+- **根因**：
+  - 固定 K 路采样未利用第 1 路已通过双门禁验证的高置信信号提前截断，在网关 20 RPM 限速下对简单题重复浪费 2/3 的采样算力与等待时间。
 - **建议修复**：
   1. 为 `run_best_of_k.py` 新增可选 `--early-exit`（按需分层采样模式）：第 1 路（`fullprefix`）完成后立即跑双门禁验证（独立复现转绿 + 关联模块零回归），已高置信通过的题目直接锁定、跳过第 2/3 路；仅对未通过双门禁或复现未验证的题目自动补跑第 2 路与 `preflight` Explorer 第 3 路；
   2. 保留全量固定 K 路模式以支持严谨对照消融。

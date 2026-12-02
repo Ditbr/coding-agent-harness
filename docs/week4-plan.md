@@ -49,10 +49,12 @@
 
 ### Day 5：50 题 Best-of-3 双门禁 + LLM Diff Reviewer 与早停验收（V0.5）
 
-- [ ] **零泄露复现制备**：为 50 题生成公开 issue-only 复现清单（遵循 Day 6 公开 API 规范，禁止反射私有属性）。
+2026-12-02 已启动。复用 V0.3 与 V0.4 各 50 份预测，以 `temperature=0.4` 补采第二路 full-prefix，同时准备独立复现。 [批跑入口](../scripts/run_week4_day5.sh) · [后台日志](../runs/week4/day5/run.log)
+
+- [ ] **零泄露复现制备**：用公开 issue 和公开 API 准备复现，统一要求干净基线明确失败、独立 Gold worktree 通过后才纳入门禁。Gold 验证在复现草稿冻结后离线进行，未达资格的题保留状态，仍纳入 50 题官方评分。
 - [ ] **V0.5 Best-of-3 全量 vs `--early-exit` 双轨验收（闭环 `FIX-035`）**：
   - 使用 `scripts/run_best_of_k.py --llm-reviewer` 完成 50 题 3 路采样（2 路 `fullprefix` + 1 路 `preflight`）、双门禁 4 级分层筛选与 6 并发错峰官方评分；
-  - 同步对照 `--early-exit` 早停轨迹的采样节省比例（目标省去 30%~50% 后两路采样）与官方 Pass@1 等效性。
+  - 用同一批归档候选回放 `--early-exit`，仅双门禁都通过的题可提前停止。报告估算可省采样量、候选生成成本以及两轨官评分数与逐题通过差异；真实线上早停费用另计。
 - [ ] **生成 50 题完整 V0.1→V0.5 消融报告**：使用 `scripts/compare_harness_runs.py` 导出总表与 E1~E6 失败归因演变。
 
 ---
