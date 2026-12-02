@@ -161,6 +161,9 @@ def related_modules(source_paths: set[str], files: list[str]) -> list[str]:
             test for test in tests if test.stem.removeprefix("test_") in stems
             or test.name == "tests.py" and test.parent.name in stems
         ]
+        if not matched and len(source.parts) >= 4:
+            package_stem = "_".join(source.with_suffix("").parts[1:])
+            matched = [test for test in tests if test.stem == f"test_{package_stem}"]
         if not matched:
             adjacent = [test for test in tests if source.parent / "tests" in test.parents]
             if adjacent:

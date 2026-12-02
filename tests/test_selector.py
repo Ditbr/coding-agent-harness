@@ -35,6 +35,20 @@ def test_related_modules_prefer_package_and_preserve_distinct_touched_modules():
     assert related_modules({"missing/unknown.py"}, files) == []
 
 
+def test_related_modules_match_flattened_package_path_for_sphinx_extension():
+    source = {"sphinx/ext/napoleon/docstring.py"}
+    files = [
+        "tests/test_ext_napoleon.py",
+        "tests/test_ext_napoleon_docstring.py",
+        "tests/test_ext_napoleon_iterators.py",
+        "tests/test_other_napoleon_docstring.py",
+        "tests/test_ext_napoleon_docstring_helpers.py",
+    ]
+    assert related_modules(source, files) == ["tests/test_ext_napoleon_docstring.py"]
+    exact = "sphinx/ext/napoleon/tests/test_docstring.py"
+    assert related_modules(source, [*files, exact]) == [exact]
+
+
 def test_candidate_rejected_for_new_failure_with_spaced_parameter():
     baseline, candidate = MagicMock(), MagicMock()
     baseline.__enter__.return_value = baseline

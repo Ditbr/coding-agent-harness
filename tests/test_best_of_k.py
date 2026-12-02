@@ -15,8 +15,8 @@ from harness.eval.runner import read_jsonl
 from harness.runtime.base import CommandResult
 
 
-@pytest.mark.parametrize("archived", [False, True])
-def test_early_exit_locks_only_double_gate_candidates(monkeypatch, tmp_path, archived):
+@pytest.mark.parametrize("archived, preflight_first", [(False, False), (True, False), (True, True)])
+def test_early_exit_locks_only_double_gate_candidates(monkeypatch, tmp_path, archived, preflight_first):
     dataset = tmp_path / "tasks.jsonl"
     dataset.write_text("".join(
         json.dumps({"instance_id": iid, "problem_statement": iid}) + "\n" for iid in ("a", "b")
@@ -40,6 +40,7 @@ def test_early_exit_locks_only_double_gate_candidates(monkeypatch, tmp_path, arc
                     json.dumps({"instance_id": iid, **fields}) + "\n" for iid in ("a", "b")
                 ))
             archive_args.append(str(pool))
+    expected_order = [2, 1, 0] if preflight_first else [0, 1, 2]
 
     def stage(command, **kwargs):
         def option(flag):
@@ -56,6 +57,11 @@ def test_early_exit_locks_only_double_gate_candidates(monkeypatch, tmp_path, arc
         else:
             assert option("--verification-cache") == root / "verification-cache"
             selections.append(ids)
+            if archived:
+                start = command.index("--candidates") + 1
+                assert [Path(path).parent.name for path in command[start:start + len(selections)]] == [
+                    f"archive-{index}" for index in expected_order[:len(selections)]
+                ]
             tier = 1 if len(selections) == 3 else 2
             write_json(out / "decisions.json", [
                 {"instance_id": iid, "selected": 1, "candidates": [
@@ -72,14 +78,17 @@ def test_early_exit_locks_only_double_gate_candidates(monkeypatch, tmp_path, arc
     monkeypatch.setattr(sys, "argv", [
         "run_best_of_k.py", "--dataset", str(dataset), "--reproducers", str(reproductions),
         "--output-dir", str(root), "--early-exit", *archive_args,
+        *(["--preflight-first"] if preflight_first else []),
     ])
     assert main() == 0
     assert selections == [["a", "b"], ["b"], ["b"]]
     assert samples == ([] if archived else selections)
     selected = json.loads((root / "selection/decisions.json").read_text())
     assert [row["early_exit"] for row in selected] == [True, False]
-    assert [row["sampling_stage"] for row in selected] == ["fullprefix-1", "preflight"]
+    profile_names = ["fullprefix-1", "fullprefix-2", "preflight"]
+    assert [row["sampling_stage"] for row in selected] == [profile_names[expected_order[i]] for i in (0, 2)]
     metrics = json.loads((root / "selection/sampling.json").read_text())
+    assert [profile["name"] for profile in metrics["profiles"]] == [profile_names[i] for i in expected_order]
     assert (metrics["sampled"], metrics["fixed_k_samples"]) == (4, 6)
 
 

@@ -38,6 +38,7 @@ def main() -> int:
         "--archived-pools", type=Path, nargs=3, metavar="RUN",
         help="Replay three completed run directories in profile order, including for early-exit accounting",
     )
+    parser.add_argument("--preflight-first", action="store_true", help="Replay the archived preflight pool first")
     parser.add_argument(
         "--repair-regressions", action="store_true",
         help="Repair repro-passing regression candidates when no Tier 1/2 candidate exists",
@@ -45,6 +46,8 @@ def main() -> int:
     args = parser.parse_args()
     if min(args.workers, args.verify_workers, args.timeout) < 1:
         parser.error("Workers and timeout must be positive")
+    if args.preflight_first and not args.archived_pools:
+        parser.error("--preflight-first requires --archived-pools")
 
     root = args.output_dir
     selection = root / "selection"
@@ -69,6 +72,11 @@ def main() -> int:
                for rows in (predictions, outcomes)) or any(row["status"] == "error" for row in outcomes):
             parser.error(f"{directory} must contain one completed prediction and result per task")
         archived.append((directory, predictions, outcomes))
+    profile_order = PROFILES
+    if args.preflight_first:
+        order = (2, 1, 0)
+        profile_order = tuple(PROFILES[i] for i in order)
+        archived = [archived[i] for i in order]
 
     root.mkdir(parents=True, exist_ok=True)
     manifest = root / "best-of-k-inputs.json"
@@ -87,7 +95,7 @@ def main() -> int:
     profiles = []
     selected = {}
     decisions = {}
-    for index, (name, temperature, options) in enumerate(PROFILES, start=1):
+    for index, (name, temperature, options) in enumerate(profile_order, start=1):
         if not pending:
             break
         output = root / name
@@ -129,7 +137,7 @@ def main() -> int:
             "agent_seconds": sum(row["seconds"] for row in outcomes),
             **({"source": str(source)} if archived else {}),
         })
-        final_stage = index == len(PROFILES)
+        final_stage = index == len(profile_order)
         if not args.early_exit and not final_stage:
             continue
 
