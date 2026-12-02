@@ -86,7 +86,7 @@ def main() -> None:
     sandbox.pipefail = True
     sandbox.network_disabled = True
     sandbox.max_output_chars = max(sandbox.max_output_chars, 200_000)
-    cache_scope = [1, args.timeout, asdict(sandbox), os.getenv("DOCKER_CONTEXT"), os.getenv("DOCKER_HOST")]
+    cache_scope = [2, args.timeout, asdict(sandbox), os.getenv("DOCKER_CONTEXT"), os.getenv("DOCKER_HOST")]
     if args.verification_cache is not None:
         args.verification_cache.mkdir(parents=True, exist_ok=True)
 

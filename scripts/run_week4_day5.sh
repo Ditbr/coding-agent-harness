@@ -3,7 +3,11 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 python=.venv/bin/python
 archive=runs/week4/day5
-root="$archive/zero-leakage"
+qualification_root="$archive/zero-leakage"
+root="$qualification_root"
+mode_arg="${1:-}"
+if [[ "$mode_arg" == --locked ]]; then mode_arg="${2:-}"; fi
+if [[ "$mode_arg" == --preflight-first ]]; then root="$archive/zero-leakage-preflight-first"; fi
 day3=runs/week4/day3
 dataset=data/swebench_verified_50.jsonl
 fullprefix="$day3/v03-reasoning-20261201-194301/agent"
@@ -26,8 +30,8 @@ os.execl("/bin/bash", "bash", sys.argv[2], "--locked", *sys.argv[3:])
 PY
 fi
 shift
-if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --replay-only ) ]]; then
-    printf 'Usage: %s [--replay-only]\n' "$0" >&2
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --replay-only && "$1" != --preflight-first ) ]]; then
+    printf 'Usage: %s [--replay-only | --preflight-first]\n' "$0" >&2
     exit 2
 fi
 second_pool="$root/fullprefix-2"
@@ -37,7 +41,7 @@ if [[ -f "$archive/fullprefix-2/.done" ]]; then
     if [[ -f "$archive/fullprefix-2-score/.done" ]]; then
         second_score="$archive/fullprefix-2-score"
     fi
-elif [[ "${1:-}" == --replay-only ]]; then
+elif [[ -n "$mode_arg" ]]; then
     printf 'Archived fullprefix-2 pool is required for replay\n' >&2
     exit 1
 fi
@@ -76,10 +80,15 @@ run_batch() {
     fi
 }
 
-stage "PREPARING issue-only reproducers and ensuring fullprefix-2 is available"
+if [[ "$mode_arg" == --preflight-first ]]; then
+    stage "REUSING issue-only reproducers for preflight-first comparison"
+    test -s "$qualification_root/reproducers.json"
+    test -s "$qualification_root/qualification-summary.json"
+fi
+stage "ENSURING issue-only reproducers and fullprefix-2 are available"
 (
-    if [[ ! -s "$root/reproducers.json" ]]; then
-        "$python" scripts/prepare_week4_reproducers.py --dataset "$dataset" --output-dir "$root"
+    if [[ ! -s "$qualification_root/reproducers.json" ]]; then
+        "$python" scripts/prepare_week4_reproducers.py --dataset "$dataset" --output-dir "$qualification_root"
     fi
 ) >>"$root/qualification.log" 2>&1 &
 qualification_pid=$!
@@ -113,10 +122,11 @@ fi
 for mode in fixed early; do
     if [[ ! -d "$root/$mode/selection" ]]; then
         stage "VERIFYING $mode using three archived pools"
-        select=("$python" scripts/run_best_of_k.py --dataset "$dataset" --reproducers "$root/reproducers.json"
+        select=("$python" scripts/run_best_of_k.py --dataset "$dataset" --reproducers "$qualification_root/reproducers.json"
             --output-dir "$root/$mode" --verify-workers 6 --timeout 300 --llm-reviewer --resume
             --archived-pools "$fullprefix" "$second_pool" "$preflight")
         if [[ "$mode" == early ]]; then select+=(--early-exit); fi
+        if [[ "$mode_arg" == --preflight-first ]]; then select+=(--preflight-first); fi
         "${select[@]}" >>"$root/$mode-verification.log" 2>&1
     fi
     dest="$root/$mode/score"
@@ -129,7 +139,7 @@ for mode in fixed early; do
     fi
 done
 
-"$python" - "$root" "$fullprefix" "$preflight" "$second_score" <<'PY'
+"$python" - "$root" "$fullprefix" "$preflight" "$second_score" "$qualification_root" <<'PY'
 import json
 import sys
 from collections import Counter
@@ -138,7 +148,7 @@ from pathlib import Path
 from harness.config import usd_to_cny_rate
 from harness.eval.artifacts import write_json
 
-root, fullprefix, preflight, second_score = map(Path, sys.argv[1:])
+root, fullprefix, preflight, second_score, qualification_root = map(Path, sys.argv[1:])
 def read(path):
     return json.loads(path.read_text())
 
@@ -146,7 +156,7 @@ def results(root):
     score = read(root / "score/summary.json")
     return {row["instance_id"] for row in score["instances"] if row["resolved"]}
 
-qualification = read(root / "qualification-summary.json")
+qualification = read(qualification_root / "qualification-summary.json")
 report = {"reproducer_qualification": qualification["statuses"], "sampling_mode": "archived_replay"}
 passed = {}
 for mode in ("fixed", "early"):
@@ -162,10 +172,14 @@ for mode in ("fixed", "early"):
         for row in decisions
     )
     passed[mode] = results(path)
+    stopped = {row["instance_id"] for row in decisions if row["early_exit"]}
     report[mode] = {
         "resolved": score["resolved"], "total": score["total"], "pass_at_1": score["pass_at_1"],
         "selected_tiers": {str(key) if key is not None else "unselected": value for key, value in tiers.items()},
-        "early_exits": sum(row["early_exit"] for row in decisions),
+        "early_exits": len(stopped),
+        "early_exit_true_positives": len(stopped & passed[mode]),
+        "early_exit_false_positives": sorted(stopped - passed[mode]),
+        "early_exit_precision": len(stopped & passed[mode]) / len(stopped) if stopped else None,
         "sampled": sampling["sampled"],
         "sample_cost_cny": round(sum(p["cost_usd"] for p in sampling["profiles"]) * usd_to_cny_rate(), 4),
         "profiles": sampling["profiles"],
