@@ -21,8 +21,8 @@
 | **[`FIX-043`](#fix-043)** | **P2** | **Harness / Core** | `TODO` | **Week 4 Day 5–6** | `sphinx-8056` 已有官方可通过候选（`fullprefix-2`），V0.5 纯零泄露重放因 `FIX-047` 未选中；`sphinx-9229` 待 Day 6 强推理模型破局 |
 | **[`FIX-044`](#fix-044)** | **P0** | **Eval / Integrity** | `DONE` | **Week 4 Day 5 收口** | 已彻底切断 Gold 过滤并补全防泄露单测（100 passed）；纯零泄露归档三池双轨重放完成（`fixed = early = 43/50 = 86.0%`，后两路省 48% 采样 / ¥11.34） |
 | **[`FIX-045`](#fix-045)** | **P1** | **Eval / Best-of-K** | `IN_PROGRESS` | **Week 4 Day 5 收口 / Week 5** | 跨阶段缓存（含不固化瞬时 `runtime_error` 护栏）及单测完成，归档中有 50 份缓存、88 条候选证据。重放 `early` 验证 `28m57s`，比同次 `fixed` 慢 `2m32s`，待性能验收 |
-| **[`FIX-046`](#fix-046)** | **P1** | **Eval / Best-of-K** | `TODO` | **Week 4 Day 5 收口** | 原顺序零泄露重放早停准确率为 `21/24（87.5%）`，待 `V0.4 preflight` 首路对照 |
-| **[`FIX-047`](#fix-047)** | **P1** | **Harness / Verification** | `TODO` | **Week 4 Day 5 收口 / Week 5** | `sphinx-8056` 的 `napoleon/docstring.py` 未匹配到已有回归模块，官方可通过的 `c2` 降为 Tier 2，待修复模块关联 |
+| **[`FIX-046`](#fix-046)** | **P1** | **Eval / Best-of-K** | `IN_PROGRESS` | **Week 4 Day 5 收口** | `V0.4 preflight` 首路重放 `fixed` 官方评分 `43/50（86.0%）`，`early` 正在续跑 |
+| **[`FIX-047`](#fix-047)** | **P1** | **Harness / Verification** | `DONE` | **Week 4 Day 5 收口 / Week 5** | Napoleon 回归模块匹配通过，Windows 定向验证将 `fullprefix-2` 提至 Tier 1，Reviewer 选中该补丁 |
 | **[`FIX-048`](#fix-048)** | **P2** | **Repo / Git** | `DONE` | **Week 4 Day 5 收口** | V0.1→V0.5 消融及 E1～E6 已归档，`FIX-037` 完成，全量 100 passed / Ruff 0 警告并拆分提交推送至 GitHub 与 Gitee |
 | **[`FIX-049`](#fix-049)** | **P2** | **Eval / Ablation** | `TODO` | **Week 4 Day 5 收口 / Day 6** | 待补测：V0.4 Preflight 目前仅有单次 `temp=0.0`（`44/50`），补充 `V0.4 preflight (temp=0.4)` 或对 V0.4 剩余 6 题定向补测，验证 `2 preflight + 1 fullprefix` 冲击 `46~47/50` 与同构方差 |
 
@@ -123,7 +123,7 @@
    - **`FIX-044`（已 `DONE`）**：彻底切断 Gold 过滤并补齐防泄露单测（99 passed）；
    - **`FIX-045`（`IN_PROGRESS`）**：首次缓存重放的 `early` 验证耗时 `28m57s`，同次 `fixed` 为 `26m25s`，待同输入缓存开关对照；
    - **`FIX-046`（待收尾）**：将单路最强 `V0.4 preflight (44/50)` 置为第 1 路补跑一次纯零泄露重放对照；
-   - **`FIX-047`（待收尾）**：`sphinx-doc__sphinx-8056` 的 `napoleon` 已有测试模块匹配为空，`c2` 为 Tier 2，`docfields.py` 候选 `c1` 为 Tier 1；
+   - **`FIX-047`（已完成）**：原顺序重放的 Napoleon 模块曾匹配为空，修复后 Windows 定向验证将 `fullprefix-2` 提至 Tier 1，Reviewer 选中该补丁；
    - **`FIX-048`（`IN_PROGRESS`）**：消融汇总已归档，待提交、双端同步和远端 CI 验证；
    - **`FIX-049`（待补测）**：为单路最强的 `V0.4 preflight` 补充 `temp=0.4` 采样（或对剩余 6 题定向补测），校验 V0.4 稳定性与 `2 preflight + 1 fullprefix` 上限。
 
@@ -296,7 +296,7 @@
 
 ### <a id="fix-046"></a>FIX-046 · V0.5 候选池顺序倒挂（最强 `V0.4` 置底）叠加偏松复现早停假阳性
 
-- **状态**：`TODO` | **优先级**：`P1` | **类别**：Eval / Best-of-K | **目标阶段**：Week 4 Day 5 收口
+- **状态**：`IN_PROGRESS` | **优先级**：`P1` | **类别**：Eval / Best-of-K | **目标阶段**：Week 4 Day 5 收口
 - **相关位置**：[run_week4_day5.sh](../scripts/run_week4_day5.sh#L104) · [runs/week4/day5/zero-leakage/result.json](../runs/week4/day5/zero-leakage/result.json)
 - **现象与证据**：
   - 首轮与纯零泄露重放均按 `V0.3 (41/50) → fullprefix-2 (42/50) → V0.4 preflight (44/50)` 顺序排布，将单路最强的 `V0.4` 置于最末；
@@ -305,25 +305,26 @@
 - **根因**：
   1. 沿用了 Week 3 时 `preflight` 单路较弱的旧排布顺序，未根据 Week 4 实测（`V0.4 preflight 44/50 > V0.3 41/50`）把最强单路前置为 Candidate 1；
   2. 部分自动生成的 issue-only 复现仅覆盖主干路径未校验边界分支，使部分半成品补丁也能进入 Tier 1。
-- **解决方案（待收尾任务 #1）**：
-  1. 复用已归档三池与纯零泄露 `reproducers.json`，按 **`V0.4 preflight → fullprefix-2 → V0.3`** 顺序补跑一次轻量化零泄露重放对照（0 Agent 采样费，~25 分钟），评估早停真阳性率、后两路采样节省率与冲击 `44~45/50` 的表现；
-  2. 后续自动复现生成 Prompt 增加边界用例要求（如多参数/反向操作/空值或符号化简边界），降低 Tier 1 假阳性率。
+- **实施与验证**：2026-12-02 20:58 已启动 `bash scripts/run_week4_day5.sh --preflight-first`，池顺序为 **`V0.4 preflight → fullprefix-2 → V0.3`**。双轨复用原顺序重放的复现集与三套候选池，并使用 `FIX-047` 更新后的模块匹配。受控调度单测验证候选顺序、早停与采样统计。与历史结果的差异同时包含候选顺序和模块匹配变化。[运行日志](../runs/week4/day5/zero-leakage-preflight-first-run.log)
+- **当前结果**：`fixed` 轨官方离线评分为 `43/50（86.0%）`，无基础设施失败。`early` 轨中断后于 22:10 从验证缓存续跑。[固定三路评分](../runs/week4/day5/zero-leakage-preflight-first/fixed/score/summary.json) · [运行日志](../runs/week4/day5/zero-leakage-preflight-first-run.log)
 - **验收标准**：完成 `V0.4` 首路排序的纯零泄露重放对照，记录早停精确率、采样节省率与最终官方 Pass@1。
 
 ---
 
 ### <a id="fix-047"></a>FIX-047 · `sphinx-8056` 的 `napoleon` 源文件未匹配到已有回归测试模块
 
-- **状态**：`TODO` | **优先级**：`P1` | **类别**：Harness / Verification | **目标阶段**：Week 4 Day 5 收口 / Week 5
+- **状态**：`DONE` | **优先级**：`P1` | **类别**：Harness / Verification | **目标阶段**：Week 4 Day 5 收口 / Week 5
 - **相关位置**：[selector.py](../src/harness/eval/selector.py) · [zero-leakage/fixed/selection/decisions.json](../runs/week4/day5/zero-leakage/fixed/selection/decisions.json)
 - **现象与证据**：
   - 纯零泄露重放中，`fixed` 与 `early` 从首轮 `44/50` 降至 `43/50`，**唯一丢失的 1 题正是 `sphinx-doc__sphinx-8056`**；
   - `c1` 修改 `sphinx/util/docfields.py`，关联 `tests/test_util.py` 并通过双门禁，获得 Tier 1。`c2` 和 `c3` 修改 `sphinx/ext/napoleon/docstring.py`，复现均通过，回归证据均为 `status=no_existing_test_modules`、`modules=[]`、`regression_status=unverified`，获得 Tier 2。`c2` 在单池官方评分通过，`c3` 在单池官方评分有 1 项 P2P 回归。原顺序 `early` 在首路锁定了 `c1`。[筛选决策](../runs/week4/day5/zero-leakage/fixed/selection/decisions.json) · [第二路官方评分](../runs/week4/day5/fullprefix-2-score/summary.json) · [V0.4 官方评分](../runs/week4/day3/v04-preflight-20261202-090116/score/summary.json)
 - **根因**：
   - 用缓存中的干净基线文件清单调用 `related_modules()`，得到空列表。清单含 `tests/test_ext_napoleon_docstring.py`，现有命名规则未匹配 `ext_napoleon_docstring` 前缀，流程在运行 pytest 前就失去回归证据。
-- **待修复与验收**：
-  1. 扩展关联规则识别 `tests/test_ext_napoleon_docstring.py`，补单测覆盖该命名，并校验相邻但无关的模块匹配行为。
-  2. 在离线沙箱中运行干净基线及归档候选，记录命令、退出码及测试摘要，验证 `c2` 的回归结论，并检查 `c3` 的已知回归及最终选择。归档评分的通过数以重放实测为准。
+- **实施与验证**：精确名称缺失时匹配下划线连接的包内路径，`ext/napoleon/docstring.py` 可关联 `tests/test_ext_napoleon_docstring.py`。单测覆盖精确名称优先、相邻无关模块以及辅助模块。验证缓存版本已更新以隔离旧判定。[模块匹配单测](../tests/test_selector.py)
+- **影响范围**：使用原顺序重放缓存中的 50 份干净基线文件清单，对比三套归档池的旧、新模块匹配。匹配变化仅出现在 `sphinx-8056` 的 `fullprefix-2` 和 `V0.4` 候选。
+- **Windows 沙箱定向验证**：干净基线、归档 `V0.4` 和 `fullprefix-2` 均在 Napoleon 模块得到 `39 passed, 2 failed`，失败项相同，命令未超时且输出完整。`V0.4` 官方评分的 P2P 失败 `test_docstrings` 在本地干净基线也失败，现有门禁按新增失败判定，因此该结果可能通过门禁。[定向验证日志](../runs/week4/day5/sphinx-matching/verification.log)
+- **定向选择结果**：按 V0.4 首路顺序，三份候选均为 Tier 1，Reviewer 选中第 2 路 `fullprefix-2`。项目测试 102 项、2 项子测试和 Ruff 均通过。[定向决策](../runs/week4/day5/sphinx-matching/selection/decisions.json)
+- **全量固定三路选择**：三份候选再次均为 Tier 1，Reviewer 此次选中第 3 路 `V0.3`。两次选择使用相同候选顺序；模块匹配恢复了回归证据，同层 Reviewer 仍可能给出不同选择。[全量决策](../runs/week4/day5/zero-leakage-preflight-first/fixed/selection/decisions.json)
 
 ---
 
