@@ -20,8 +20,8 @@
 | **[`FIX-042`](#fix-042)** | **P2** | **Eval / Infra** | `TODO` | **Week 4 Day 5 / Week 5** | `scripts/run_week4_day3.sh` 运行中被原地编辑导致 Bash 读取偏移错位（`line 93: isabled: command not found`）中断于 V0.3 前；统一改用冻结快照脚本或 Python 编排入口 |
 | **[`FIX-043`](#fix-043)** | **P2** | **Harness / Core** | `TODO` | **Week 4 Day 5–6** | `sphinx-8056` 已有官方可通过候选（`fullprefix-2`），V0.5 纯零泄露重放因 `FIX-047` 未选中；`sphinx-9229` 待 Day 6 强推理模型破局 |
 | **[`FIX-044`](#fix-044)** | **P0** | **Eval / Integrity** | `DONE` | **Week 4 Day 5 收口** | 已彻底切断 Gold 过滤并补全防泄露单测（100 passed）；纯零泄露归档三池双轨重放完成（`fixed = early = 43/50 = 86.0%`，后两路省 48% 采样 / ¥11.34） |
-| **[`FIX-045`](#fix-045)** | **P1** | **Eval / Best-of-K** | `IN_PROGRESS` | **Week 4 Day 5 收口 / Week 5** | 跨阶段缓存（含不固化瞬时 `runtime_error` 护栏）及单测完成，归档中有 50 份缓存、88 条候选证据。重放 `early` 验证 `28m57s`，比同次 `fixed` 慢 `2m32s`，待性能验收 |
-| **[`FIX-046`](#fix-046)** | **P1** | **Eval / Best-of-K** | `IN_PROGRESS` | **Week 4 Day 5 收口** | `V0.4 preflight` 首路重放 `fixed` 官方评分 `43/50（86.0%）`，`early` 正在续跑 |
+| **[`FIX-045`](#fix-045)** | **P1** | **Eval / Best-of-K** | `IN_PROGRESS` | **Week 4 Day 5 收口 / Week 5** | 跨阶段缓存（含不固化瞬时 `runtime_error` 护栏）及单测完成；`V0.4` 置首重放 `early` 验证 `26m02s` 已基本持平 `fixed` `25m33s`（`+29s`），待同条件性能封板 |
+| **[`FIX-046`](#fix-046)** | **P1** | **Eval / Best-of-K** | `DONE` | **Week 4 Day 5 收口** | `V0.4 preflight` 置首纯零泄露双轨收官：`fixed` `43/50`、**`early` 跃升至 `44/50（88.0%）`**（`+sympy-15875` 反超 `fixed` `+1/-0`），早停精确率 **`23/25 = 92.0%`**，后两路省 **`50.0%`** 采样 / ¥11.34 |
 | **[`FIX-047`](#fix-047)** | **P1** | **Harness / Verification** | `DONE` | **Week 4 Day 5 收口 / Week 5** | Napoleon 回归模块匹配通过，Windows 定向验证将 `fullprefix-2` 提至 Tier 1，Reviewer 选中该补丁 |
 | **[`FIX-048`](#fix-048)** | **P2** | **Repo / Git** | `DONE` | **Week 4 Day 5 收口** | V0.1→V0.5 消融及 E1～E6 已归档，`FIX-037` 完成，全量 100 passed / Ruff 0 警告并拆分提交推送至 GitHub 与 Gitee |
 | **[`FIX-049`](#fix-049)** | **P2** | **Eval / Ablation** | `TODO` | **Week 4 Day 5 收口 / Day 6** | 待补测：V0.4 Preflight 目前仅有单次 `temp=0.0`（`44/50`），补充 `V0.4 preflight (temp=0.4)` 或对 V0.4 剩余 6 题定向补测，验证 `2 preflight + 1 fullprefix` 冲击 `46~47/50` 与同构方差 |
@@ -296,18 +296,20 @@
 
 ### <a id="fix-046"></a>FIX-046 · V0.5 候选池顺序倒挂（最强 `V0.4` 置底）叠加偏松复现早停假阳性
 
-- **状态**：`IN_PROGRESS` | **优先级**：`P1` | **类别**：Eval / Best-of-K | **目标阶段**：Week 4 Day 5 收口
-- **相关位置**：[run_week4_day5.sh](../scripts/run_week4_day5.sh#L104) · [runs/week4/day5/zero-leakage/result.json](../runs/week4/day5/zero-leakage/result.json)
+- **状态**：`DONE` | **优先级**：`P1` | **类别**：Eval / Best-of-K | **目标阶段**：Week 4 Day 5 收口
+- **相关位置**：[run_week4_day5.sh](../scripts/run_week4_day5.sh#L104) · [原顺序结果](../runs/week4/day5/zero-leakage/result.json) · [Preflight 首路结果](../runs/week4/day5/zero-leakage-preflight-first/result.json)
 - **现象与证据**：
-  - 首轮与纯零泄露重放均按 `V0.3 (41/50) → fullprefix-2 (42/50) → V0.4 preflight (44/50)` 顺序排布，将单路最强的 `V0.4` 置于最末；
-  - 首轮 `early` 28 题早停中出现 **`3/28（10.7%）` 假阳性**（`django-13212`、`matplotlib-26466`、`sympy-15875`，全在第 1 路 `fullprefix-1` 触发），其中 `sympy-15875` 在 `V0.4` 已通过却因第 1 路锁定（及 `fixed` Reviewer 误选 `c2`）错失。
-  - 原顺序纯零泄露重放中，首路早停 24 题，官方通过 21 题，早停准确率 **`87.5%`**。3 个假阳性为 `django-13212`、`sympy-15875`、`sphinx-8056`。全轨 `43/50`，后两路省 `48/100` 次采样，总采样节省 `48/150`。这些数值用于 `V0.4` 首路对照。[早停决策](../runs/week4/day5/zero-leakage/early/selection/decisions.json) · [官方评分](../runs/week4/day5/zero-leakage/early/score/summary.json)
+  - 首轮与原顺序纯零泄露重放均按 `V0.3 (41/50) → fullprefix-2 (42/50) → V0.4 preflight (44/50)` 顺序排布，将单路最强的 `V0.4` 置于最末；
+  - 原顺序纯零泄露重放中，首路早停 24 题，官方通过 21 题，早停准确率 **`87.5%`**（3 例假阳性：`django-13212`、`sympy-15875`、`sphinx-8056`），双轨均 `43/50`，后两路省 `48.0%` 采样。[原顺序早停决策](../runs/week4/day5/zero-leakage/early/selection/decisions.json) · [原顺序评分](../runs/week4/day5/zero-leakage/early/score/summary.json)
 - **根因**：
   1. 沿用了 Week 3 时 `preflight` 单路较弱的旧排布顺序，未根据 Week 4 实测（`V0.4 preflight 44/50 > V0.3 41/50`）把最强单路前置为 Candidate 1；
   2. 部分自动生成的 issue-only 复现仅覆盖主干路径未校验边界分支，使部分半成品补丁也能进入 Tier 1。
-- **实施与验证**：2026-12-02 20:58 已启动 `bash scripts/run_week4_day5.sh --preflight-first`，池顺序为 **`V0.4 preflight → fullprefix-2 → V0.3`**。双轨复用原顺序重放的复现集与三套候选池，并使用 `FIX-047` 更新后的模块匹配。受控调度单测验证候选顺序、早停与采样统计。与历史结果的差异同时包含候选顺序和模块匹配变化。[运行日志](../runs/week4/day5/zero-leakage-preflight-first-run.log)
-- **当前结果**：`fixed` 轨官方离线评分为 `43/50（86.0%）`，无基础设施失败。`early` 轨中断后于 22:10 从验证缓存续跑。[固定三路评分](../runs/week4/day5/zero-leakage-preflight-first/fixed/score/summary.json) · [运行日志](../runs/week4/day5/zero-leakage-preflight-first-run.log)
-- **验收标准**：完成 `V0.4` 首路排序的纯零泄露重放对照，记录早停精确率、采样节省率与最终官方 Pass@1。
+- **实施与验证**：
+  1. 2026-12-02 完成 `bash scripts/run_week4_day5.sh --preflight-first` 全量纯零泄露双轨对照（`V0.4 preflight → fullprefix-2 → V0.3`，复用 35 条纯零泄露复现、已归档三池及 `FIX-047` 模块匹配；`early` 于 `21:40` 中断后在 `22:10` 由守护脚本无损续跑至 `22:45` 完成，全程 0 基础设施失败）：
+     - **`fixed` 轨道**：官方 **`43/50（86.0%）`**（0 空补丁、0 P2P 回归、验证 `25m33s`、采样 150 次 / ¥43.43）；`sphinx-8056` 三候选均进入 Tier 1，Reviewer 误选 `c3`；
+     - **`early` 轨道**：官方 **`44/50（88.0%）`**（**反超同次 `fixed` `+1 / -0`**，新增通过 `sympy__sympy-15875`，在首路即锁定 V0.4 正确解避开 Reviewer 误判；验证 `26m02s` 已基本持平 `fixed`）；
+     - **早停精确率与省耗双升**：首路早停 25 题、真阳性 **`23/25（92.0%）`**（较原顺序 `87.5%` 提升 +4.5%，仅 2 例假阳性：`django-13212`、`sphinx-8056`），总采样 **`100/150（-33.3%）`**，后两路冗余采样整整省去 **`50.0%`**（省 50 次采样 / **¥11.34**）。
+  2. 结论明确、全部验收标准达成，正式闭环 `DONE`。[Preflight 首路总结果](../runs/week4/day5/zero-leakage-preflight-first/result.json) · [运行日志](../runs/week4/day5/zero-leakage-preflight-first-run.log) · [监控日志](../runs/week4/day5/zero-leakage-preflight-first/monitor.log)
 
 ---
 
@@ -346,7 +348,8 @@
 | [V0.3 Reasoning + Full-Prefix](../runs/week4/day3/v03-reasoning-20261201-194301/score/summary.json) | 41/50（82%） | 50 | 30.20 | 42,692,422 / 40,883,456 / 1,385,101 | 95.76% | ¥14.56 | ¥0.355 |
 | [V0.4 Preflight](../runs/week4/day3/v04-preflight-20261202-090116/score/summary.json) | 44/50（88%） | 50 | 29.34 | 45,586,901 / 43,425,792 / 1,524,033 | 95.26% | ¥16.06 | ¥0.365 |
 | [V0.5 fixed](../runs/week4/day5/zero-leakage/fixed/score/summary.json) | 43/50（86%） | 150 | 30.18 | 129,633,810 / 124,334,592 / 3,980,786 | 95.91% | ¥43.43 | ¥1.010 |
-| [V0.5 early](../runs/week4/day5/zero-leakage/early/score/summary.json) | 43/50（86%） | 102 | 31.14 | 94,193,183 / 90,131,584 / 2,966,610 | 95.69% | ¥32.08 | ¥0.746 |
+| [V0.5 early（原顺序）](../runs/week4/day5/zero-leakage/early/score/summary.json) | 43/50（86%） | 102 | 31.14 | 94,193,183 / 90,131,584 / 2,966,610 | 95.69% | ¥32.08 | ¥0.746 |
+| **[V0.5 early（`V0.4` 置首）](../runs/week4/day5/zero-leakage-preflight-first/early/score/summary.json)** | **44/50（88%）** | **100** | **30.82** | **93,835,329 / 89,729,408 / 2,962,768** | **95.62%** | **¥32.08** | **¥0.729** |
 
 E1～E6 沿用已有离线归因规则。E1 为目标测试失败且提交路径与 Gold 不重合，提示可能定位偏差。E2 为补丁无法应用或编辑失败留下空补丁。E3 为明确的上下文窗口错误。E4 为目标测试仍失败且路径与 Gold 重合。E5 为目标通过但有 P2P 回归。E6 为步数耗尽或循环终止且补丁为空。V0.5 使用最终选中补丁及其归档轨迹归因。[归因规则](../scripts/report_week3_day3.py) · [单路指标聚合](../scripts/compare_harness_runs.py)
 
@@ -357,9 +360,10 @@ E1～E6 沿用已有离线归因规则。E1 为目标测试失败且提交路径
 | V0.2 同配置复跑 | 2 | 0 | 0 | 14 | 1 | 8 | 25 |
 | V0.3 | 2 | 0 | 0 | 6 | 0 | 1 | 9 |
 | V0.4 | 0 | 0 | 0 | 6 | 0 | 0 | 6 |
-| V0.5 fixed / early（各轨） | 1 | 0 | 0 | 6 | 0 | 0 | 7 |
+| V0.5 fixed / early（原顺序） | 1 | 0 | 0 | 6 | 0 | 0 | 7 |
+| **V0.5 early（`V0.4` 置首）** | **0** | **0** | **0** | **6** | **0** | **0** | **6** |
 
-V0.5 双轨通过集合一致，均比 V0.4 少通过 `sympy-15875` 一题。`sphinx-8056` 是相对带 Gold 过滤的首轮 V0.5 少通过的那一题，其候选选择原因见 [FIX-047](#fix-047)。
+原顺序 V0.5 双轨通过集合一致（`43/50`）；切换为 `V0.4 preflight` 置首后，`early` 轨直接在首路锁定 `sympy-15875` 重回 **`44/50（88.0%）`**（早停精确率 `92.0%`，后两路省 `50.0%` 采样），仅 `sphinx-8056` 带入 `V0.4` 的 1 项官方 P2P 失败（详见 [FIX-046](#fix-046) / [FIX-047](#fix-047)）。
 
 - **发布验收**：全量测试、Ruff 和 `git diff --check` 通过，Day 5 改动提交并同步双端，确认 `HEAD == origin/main == gitee/main`、工作区干净及远端 CI 通过。
 
