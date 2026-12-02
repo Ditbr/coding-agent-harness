@@ -63,6 +63,8 @@
 | [FIX-039](docs/week4-fix.md#fix-039) | P2 | Infra / Repo | `DONE` | Week 4 Day 2 收口 | 两个镜像包清理释放 6.21 GB，Day 1 目录降至 49.73 MB，50 题数据权限及校验和已验证 |
 | [FIX-040](docs/week4-fix.md#fix-040) | P2 | Eval / Billing & Config | `DONE` | Week 4 Day 2 收口 | 批跑日志按配置汇率显示 CNY，`.env.example` 默认启用思考，自定义汇率回归测试通过 |
 | [FIX-041](docs/week4-fix.md#fix-041) | P2 | Harness / ACI | `TODO` | Week 5（消融后） | `run_command` 缺少单条命令硬超时封顶，V0.3/V0.4 偶发 `576s~600s` 长尾拖慢整批墙钟；Week 5 补齐可配置 `max_command_timeout_seconds` |
+| [FIX-042](docs/week4-fix.md#fix-042) | P2 | Eval / Infra | `TODO` | Week 4 Day 5 / Week 5 | `scripts/run_week4_day3.sh` 运行中原地编辑触发 Bash 偏移错读（`line 93: isabled: command not found`）中断于 V0.3 前；统一改用冻结快照脚本或 Python 编排入口 |
+| [FIX-043](docs/week4-fix.md#fix-043) | P2 | Harness / Core | `TODO` | Week 4 Day 5–6 | 50 题新增仓库中 `sphinx` 仅 `1/3 (33.3%)` 成唯一明显短板（`sphinx-8056` / `sphinx-9229` 在 V0.4 已定位正确文件但未完全通过）；在 V0.5 Best-of-3 与 Day 6 强推理模型定向攻关 |
 
 ---
 
@@ -152,34 +154,44 @@
   1. 待 V0.1 30 题 Baseline 产出完整 E1~E6 分布后，针对性优化 `edit_file` 报错反馈与重复调用恢复提示（而非直接硬停）。
   2. 将 `SandboxRuntime` 已实现的 `checkpoint()` / `rollback()` 暴露为 ACI 能力或在失败分支中自动管理。
   3. 在 V0.4 接入 Reproduce → Fix → Verify 门禁，要求 `finish` 前检查 `git diff` 非空且至少跑过与修改文件关联的官方测试模块。
+- **根因**：
+  - 早期默认窗口过小（`keep_recent_observations=5` / `mask_threshold=600`）与 `view_file` 仅 80~120 行导致模型失忆并反复试探；同时硬循环熔断直接终止任务、验证环节仅跑局部脚本未覆盖整模块回归。
 - **验收标准**：在同 30 题集上，空补丁/死循环（E6）与验证不足（E4）占比显著下降。
+- **实施与验证**：Week 3 通过全前缀不可变上下文 + 300 行阅读窗 + 软循环恢复 + 整模块验证 + 双门禁 4 级 Verifier 完整落地，在 `deepseek-flash`（30 题达 `24/30`，去噪 `23/26 = 88.5%`）与 `glm-5.3-flash`（`20/30`）上均实现 **0 空补丁、0 循环、0 干净 P2P 回归**；Week 4 V0.4 50 题再验证 **0 空补丁、0 循环、`44/50 (88.0%)`**。
 
 ---
 
 ### <a id="fix-007"></a>FIX-007 · `RepoMapper` 仍为 Python AST 基础版且未接入批跑
 
-- **状态**：`IN_PROGRESS` | **优先级**：`P2` | **类别**：Harness / RepoMap | **目标阶段**：V0.2
-- **相关位置**：`src/harness/repomap/mapper.py`、`scripts/run_agent_batch.py`（L40）
+- **状态**：`DONE` | **优先级**：`P2` | **类别**：Harness / RepoMap | **目标阶段**：V0.2 / Week 3 Day 4
+- **相关位置**：`src/harness/repomap/mapper.py`、`src/harness/tools/aci.py`、`scripts/run_agent_batch.py`
 - **现象与证据**：
-  - 当前 `RepoMapper` 仅基于标准库 `ast` 扫描文件并简单截断，未建立跨文件引用图与 Personalized PageRank 排序；且 `run_agent_batch.py` 调用 `controller.run(...)` 时未传入 `repo_map`。
+  - 早期 `RepoMapper` 仅基于标准库 `ast` 扫描文件并简单截断，未建立跨文件引用图与 Personalized PageRank 排序；且 `run_agent_batch.py` 初期未接入 `repo_map`。
+  - Week 2 静态前置灌注版 RepoMap v1（`--with-repomap`）在 30 题上实测退化至 `12/30（40.0%）`。
+- **根因**：
+  - 静态前置注入在 Step 1 引入大量无关文件噪声并污染 Prompt Cache 前缀，反而干扰定位与推理。
 - **建议修复**：
-  1. V0.1 保持不注入 `repo_map`，作为干净 Baseline。
-  2. V0.2 升级为 Tree-sitter + 符号引用图 + Personalized PageRank，在 `run_agent_batch.py` 提供 `--with-repomap` 开关以便严格消融。
-- **验收标准**：在 30 题评测集上完成 `w/o RepoMap` vs `w/ Tree-sitter PageRank RepoMap` 同条件消融对比，记录定位步数与 Pass@1 变化。
+  1. V0.1 保持不注入 `repo_map`，作为干净 Baseline；
+  2. 升级为 Tree-sitter + 符号引用图 + Personalized PageRank，并重构为**按需 ACI 工具 `get_repo_map(focus_files, query)`**（`--with-repomap-tool`），零初始噪声。
+- **验收标准**：在 30 题评测集上完成同条件消融对比，验证不再出现 v1 负收益并记录定位与 Pass@1 变化。
+- **实施与验证**：Week 3 Day 4 落地 Tree-sitter + NetworkX Personalized PageRank 的按需工具 `get_repo_map`（并成为 `coding-harness repomap` 默认实现）。30 题实测 `day4-repomap-tool` 取得 **`22/30（73.3%）` / 去噪 `21/26（80.8%）`**，彻底消除 v1 负收益并首次攻克 `pytest-dev__pytest-10356`；Week 4 V0.3 50 题中被主动调用 2 次且 `2/2` 全过。
 
 ---
 
 ### <a id="fix-008"></a>FIX-008 · `ContextManager.compact()` 未自动触发 & Masking 对 Prompt Cache 的影响
 
-- **状态**：`IN_PROGRESS` | **优先级**：`P2` | **类别**：Harness / Context | **目标阶段**：V0.3
-- **相关位置**：`src/harness/context/manager.py`（L72–L103）、`src/harness/agent/controller.py`
+- **状态**：`DONE` | **优先级**：`P2` | **类别**：Harness / Context | **目标阶段**：V0.3 / Week 3 Day 3–4
+- **相关位置**：`src/harness/context/manager.py`、`src/harness/agent/controller.py`、`src/harness/config.py`
 - **现象与证据**：
-  - `ContextManager.compact()` 已定义接口，但 `AgentController` 尚未接入基于 Token 占用的自动触发逻辑。
-  - `build_messages()` 每次新工具结果超过 `keep_recent_observations` 时，都会原地替换历史上第 `N - keep` 条工具消息内容，导致从该位置之后的 Prompt Cache 前缀失效（当前 5 题冒烟缓存命中率为 67.8%）。
+  - 早期 `ContextManager.compact()` 仅定义接口未自动触发；
+  - `build_messages()` 每次新工具结果超过 `keep_recent_observations` 时，都会原地替换历史上第 `N - keep` 条工具消息内容，导致从该位置之后的 Prompt Cache 前缀反复失效（5 题冒烟缓存命中率仅 `67.8%`，Week 4 V0.1 `mask5/600` 仅 `60.5%`）。
+- **根因**：
+  - 逐轮滑动 Masking 破坏 append-only 前缀不可变性，在 10× 缓存价差网关上同时引发 KV Cache 失效与长轨迹失忆；同时早期规则压缩会抹掉关键代码行号与失败假设。
 - **建议修复**：
-  1. 在 `AgentController` 中接入基于上下文 Token 阈值的自动 Compaction（提取已验证事实、已修改文件、当前失败假设）。
-  2. 在 V0.3 对比「逐轮滑动 Masking」与「分段/按阈值批量 Masking + Compaction」对缓存命中率、单题成本与 Pass@1 的影响。
+  1. 将默认上下文策略切换为**全前缀不可变**（`HARNESS_KEEP_RECENT_OBSERVATIONS=0`），最大化 Prompt Cache 命中率；
+  2. 将 `AgentController` 自动 Compaction 升级为 **LLM 语义级 4 段结构化摘要**，并设为超长安全阀（默认 `65K` tokens + 6 轮冷却 + 旧段 `≥ 25%` 净缩减门禁 + 保留最近 6 轮原始消息）。
 - **验收标准**：长轨迹（30~40 步）不因上下文膨胀显著劣化，且缓存命中率与单位任务成本可量化改善。
+- **实施与验证**：Week 3 Day 3 全前缀不可变将 30 题缓存命中率推至 **`97.68%`**、总成本降 `-35.5%`（`¥12.43 → ¥8.02`）、Pass@1 达 `22/30`；Day 4 补齐 65K 语义压缩安全阀（`FIX-023`）；Week 4 V0.3/V0.4 50 题实测 9~10 题安全触发压缩且整体缓存稳在 **`95.26%–95.76%`**，单路达 `44/50 (88.0%)`。
 
 ---
 
@@ -309,6 +321,7 @@
   1. 在 V0.2 消融中重点验证 `--with-loop-recovery`（缓解 `sympy-13551` 类 3 次硬停）和 `--with-verification`（拦截修改官方测试文件未还原、以及未修改业务源码即提交的问题）。
   2. 考虑在末尾预算提醒（final 5 steps）中附加「若 `git diff` 仍为空且已定位问题，优先提交最小可行修复并验证」的引导，减少 `psf__requests-6028` 类“只看不改”打满步数现象。
 - **验收标准**：在 36 步消融组中，空补丁率、测试文件误改导致的 `patch_apply_failed` 及 `loop_detected` 提前终止数明显下降。
+- **实施与验证**：Week 3 通过全前缀不可变 + 300 行阅读窗 + 系统提示词纪律 + 软循环恢复完整闭环，在 `boost-30` 与 `ablation-fullprefix` 上实现 **0 空补丁、0 循环熔断**，并先后攻克 `psf__requests-6028` 与 `sympy__sympy-13551`。
 
 ---
 
@@ -329,7 +342,7 @@
      - 相关性校验：仅依据 `git_diff()` 实际修改的业务源码路径做启发式关联，或接受任意在最终业务修改之后通过的真实测试命令（`pytest` / `runtests.py` / `unittest` / `bin/test`），不泄露任何官方测试路径。
   3. 补充回归测试，断言 `run_instance` 传给工具层/上下文的输入不包含 `test_patch` 信息。
 - **验收标准**：`--with-verification` 完全不读取 `test_patch` / `FAIL_TO_PASS` / `PASS_TO_PASS`，所有单元测试与 30 题消融在严格零泄露口径下通过。
-- 推理批跑使用独立的 `AgentTask` 投影。端到端回归覆盖工具 schema、模型消息和轨迹，带标记的评测字段均未进入这些输出。门禁只从工作树识别需恢复的既有测试。30 题验证正在运行。 [后台日志](runs/week3/fix-017-019-eval.log)
+- **实施与验证**：推理批跑改用独立的 `AgentTask` 投影，端到端回归测试 `test_batch_does_not_expose_grading_inputs_to_verification` 覆盖工具 schema、模型消息和轨迹，确认 `patch`/`test_patch`/`FAIL_TO_PASS`/`PASS_TO_PASS` 零进入；门禁仅从工作树识别需恢复的既有测试。零泄露 30 题护栏评测完成（`15/30`），后续 `boost-30`（`21/30`）、`ablation-fullprefix`（`22/30`）、Best-of-3（`24/30`）及 Week 4 50 题（`44/50`）全程严格零泄露。
 
 ---
 
@@ -365,7 +378,15 @@
   2. 强化结构化压缩摘要模板，强制保留 `已确认根因`、`已修改文件与现状`、`已证伪假设（Failed Attempts）`、`下一步验证计划`，防止压缩后重复踩坑或丢状态。
   3. 在 Week 3 Day 5 重新跑同条件 30 题消融，验证真实触发 Compaction 后的缓存命中率、Token 降幅、循环次数与 Pass@1 变化。
 - **验收标准**：30 题消融中长轨迹实际触发 Compaction，且在不显著损失 Pass@1 的前提下有效抑制总 Prompt Token 膨胀与 `loop_detected`。
-- 历史轨迹回放中，默认 18K 阈值触发 12/30 题，估算输入总量减少约 20%。摘要保留根因、当前改动、失败尝试和验证计划。新 30 题消融已入队，实际提分与循环变化待评分。 [回放数据](runs/week3/fix-019-calibration.json) · [后台日志](runs/week3/fix-017-019-eval.log)
+- **实施与验证**：18K 规则正则压缩 30 题实测仅 `10/30（33.3%）`（5 次循环、6 份空补丁），正式证伪破坏性规则压缩；随后切换为非破坏性全前缀不可变（`keep=0`）+ 65K LLM 语义压缩安全阀（`FIX-021`/`FIX-023`），使 30 题缓存升至 **`97.68%`** 且 Pass@1 达 **`22/30（去噪 80.8%）`**。 [回放数据](runs/week3/fix-019-calibration.json)
+
+---
+
+## 分卷问题详情索引（`FIX-020` 起按周拆分）
+
+> 为避免总台账单文件过长，自 Week 3 起各阶段新增问题详情按周独立维护，并在本文档顶部「问题总览」保持全量双向锚点索引：
+> - **Week 3 问题详情（`FIX-020` ~ `FIX-036`）**：见 [docs/week3-fix.md](docs/week3-fix.md)
+> - **Week 4 问题详情（`FIX-037` ~ `FIX-043`，含跨周承接项状态）**：见 [docs/week4-fix.md](docs/week4-fix.md)
 
 ---
 

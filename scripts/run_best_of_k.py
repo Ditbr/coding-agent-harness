@@ -35,6 +35,10 @@ def main() -> int:
     parser.add_argument("--early-exit", action="store_true", help="Skip later samples after both gates pass")
     parser.add_argument("--llm-reviewer", action="store_true", help="Break same-tier ties with an LLM diff reviewer")
     parser.add_argument(
+        "--archived-pools", type=Path, nargs=3, metavar="RUN",
+        help="Replay three completed run directories in profile order, including for early-exit accounting",
+    )
+    parser.add_argument(
         "--repair-regressions", action="store_true",
         help="Repair repro-passing regression candidates when no Tier 1/2 candidate exists",
     )
@@ -57,12 +61,22 @@ def main() -> int:
     if not tasks or len(tasks) != len(ids):
         parser.error("Dataset must contain unique instance IDs")
 
+    archived = []
+    for directory in args.archived_pools or ():
+        predictions = read_jsonl(directory / "predictions.jsonl")
+        outcomes = read_jsonl(directory / "results.jsonl")
+        if any(len(rows) != len(ids) or {row["instance_id"] for row in rows} != ids
+               for rows in (predictions, outcomes)) or any(row["status"] == "error" for row in outcomes):
+            parser.error(f"{directory} must contain one completed prediction and result per task")
+        archived.append((directory, predictions, outcomes))
+
     root.mkdir(parents=True, exist_ok=True)
     manifest = root / "best-of-k-inputs.json"
     fingerprint = input_fingerprint([
         [asdict(task) for task in tasks], reproducers, args.early_exit, args.timeout,
         *(["llm-reviewer"] if args.llm_reviewer else []),
         *(["repair-regressions"] if args.repair_regressions else []),
+        *([[(str(path), predictions, outcomes) for path, predictions, outcomes in archived]] if archived else []),
     ])
     if manifest.is_file() and json.loads(manifest.read_text())["fingerprint"] != fingerprint:
         parser.error("Resume requires the same tasks, reproducers, timeout and early-exit mode")
@@ -93,7 +107,12 @@ def main() -> int:
         if args.resume and (output / "inputs.json").is_file():
             command.append("--resume")
         pool_path = output / "predictions.jsonl"
-        if not stage_complete:
+        if archived:
+            source, _, outcomes = archived[index - 1]
+            pool_path = source / "predictions.jsonl"
+            pending_ids = {task.instance_id for task in pending}
+            outcomes = [row for row in outcomes if row["instance_id"] in pending_ids]
+        elif not stage_complete:
             result = subprocess.run(command, env=env, check=False)
             if result.returncode and not (
                 args.early_exit and result.returncode == 1 and pool_path.is_file()
@@ -102,11 +121,13 @@ def main() -> int:
             ):
                 return result.returncode
         pools.append(str(pool_path))
-        outcomes = read_jsonl(output / "results.jsonl")
+        if not archived:
+            outcomes = read_jsonl(output / "results.jsonl")
         profiles.append({
             "name": name, "sampled": len(outcomes),
             "cost_usd": sum(row["total_cost_usd"] for row in outcomes),
             "agent_seconds": sum(row["seconds"] for row in outcomes),
+            **({"source": str(source)} if archived else {}),
         })
         final_stage = index == len(PROFILES)
         if not args.early_exit and not final_stage:
@@ -149,6 +170,7 @@ def main() -> int:
         write_json(staged / "decisions.json", [decisions[task.instance_id] for task in tasks])
         write_json(staged / "sampling.json", {
             "early_exit": args.early_exit, "profiles": profiles,
+            **({"sampling_mode": "archived_replay"} if archived else {}),
             "sampled": sum(profile["sampled"] for profile in profiles),
             "fixed_k_samples": len(tasks) * len(PROFILES),
         })

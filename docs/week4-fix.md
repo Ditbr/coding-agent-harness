@@ -17,6 +17,8 @@
 | **[`FIX-039`](#fix-039)** | **P2** | **Infra / Repo** | `DONE` | **Week 4 Day 2 收口** | 清理两个已导入镜像包，释放 6.21 GB；50 题数据权限已修复，校验和一致 |
 | **[`FIX-040`](#fix-040)** | **P2** | **Eval / Billing & Config** | `DONE` | **Week 4 Day 2 收口** | 批跑费用日志已按汇率显示 CNY；示例模板默认启用思考 |
 | **[`FIX-041`](#fix-041)** | **P2** | **Harness / ACI** | `TODO` | **Week 5（消融后）** | `run_command` 允许模型自设超大 `timeout`（如 `600s`），V0.3/V0.4 出现单条 `576s~600s` 长尾命令拉慢整批墙钟；增加可配置硬超时封顶（如 `180s~240s`）并在 Week 4 消融封板后合入以保持口径纯净 |
+| **[`FIX-042`](#fix-042)** | **P2** | **Eval / Infra** | `TODO` | **Week 4 Day 5 / Week 5** | `scripts/run_week4_day3.sh` 运行中被原地编辑导致 Bash 读取偏移错位（`line 93: isabled: command not found`）中断于 V0.3 前；统一改用冻结快照脚本或 Python 编排入口 |
+| **[`FIX-043`](#fix-043)** | **P2** | **Harness / Core** | `TODO` | **Week 4 Day 5–6** | 50 题新增仓库中 `sphinx` 仅 `1/3 (33.3%)` 成为全集唯一明显短板（`sphinx-8056` 触发唯一 P2P 失败、`sphinx-9229` 40 步未收完）；在 V0.5 Best-of-3 与 Day 6 强推理模型定向破局 |
 
 ---
 
@@ -100,7 +102,15 @@
 
 ---
 
-## 三、Day 1 Review 新增待修复项详情
+## 三、Week 4 问题详情（含跨周承接说明与新增项 `FIX-037` ~ `FIX-043`）
+
+### 跨周承接项 Week 4 最新进展索引
+
+- **[`FIX-022`](week3-fix.md#fix-022)（`TODO` · P2）**：Week 3 最后 3 道硬骨头在 Week 4 中，`django__django-13212` 已在 `v02-core` 曾单次攻克（V0.4 仍为 F2P `3/5`），`matplotlib__matplotlib-26466`（`0/1`）与 `sympy__sympy-14248`（推进至 `1/2` 且 433 P2P 全绿）尚未被 `deepseek-flash` 攻克，按计划留待 Day 6 **`qwen3.8-reasoner` / `smart/reasoning`** 攻坚。
+- **[`FIX-033`](week3-fix.md#fix-033)（`DONE` · P1）**：已在 Week 4 V0.3 旧 26 题同题集实测验收——`run_command` 累计耗时 `3,207.7s → 1,799.4s`（**-43.9%**），`≥30s` 慢命令 `23→12`，50 题 0 例 P2P 回归，正式闭环。
+- **[`FIX-035`](week3-fix.md#fix-035)（`IN_PROGRESS` · P2）**：Best-of-K 双门禁 `--early-exit` 将在 Day 5 50 题 **V0.5 Best-of-3** 中完成采样节省比例与官方 Pass@1 等效性双轨验收。
+
+---
 
 ### <a id="fix-037"></a>FIX-037 · 50 题 V0.1 出现循环、步数耗尽和缓存下降，待 V0.2/V0.3 分阶段验证
 
@@ -190,3 +200,35 @@
   1. 在 `SandboxConfig` 新增可配置 `max_command_timeout_seconds`（默认 `180` 或 `240`），`aci.py` 自动 clamp 并在 observation 元信息中提示已截断上限、建议缩小测试目标；
   2. 为维持 Week 4 V0.1→V0.5 消融横向可比性，该改动排入 Week 5 与异步沙箱池一并合入并补齐单测。
 - **验收标准**：`run_command(timeout=600)` 被安全 clamp 至配置硬上限，单测覆盖边界与提示文本，50 题长尾命令耗时显著收敛且不损失回归覆盖率。
+
+---
+
+### <a id="fix-042"></a>FIX-042 · 长跑 Shell 编排脚本运行中被原地编辑导致 Bash 偏移错读中断
+
+- **状态**：`TODO` | **优先级**：`P2` | **类别**：Eval / Infra | **目标阶段**：Week 4 Day 5 / Week 5
+- **相关位置**：[run_week4_day3.sh](../scripts/run_week4_day3.sh) · [runs/week4/day3/run.log](../runs/week4/day3/run.log)
+- **现象与证据**：
+  - 2026-12-01 `16:58:39` `v02-core` 官方评分正常结束后，外层脚本 `scripts/run_week4_day3.sh` 在准备启动 `v03-reasoning` 时突然报 `scripts/run_week4_day3.sh: line 93: isabled: command not found`（退出码 `127`），导致 V0.3 未自动拉起，并间接衍生了重跑目录 `v02-rerun-20261201-173032`。
+- **根因**：
+  - Bash 按字节偏移增量读取 `.sh` 脚本；长批跑运行期间若原地修改同一 `.sh` 文件，文件字节长度变化会使 Bash 在当前命令结束后从错位字节继续解析（把 `disabled` 截成 `isabled`）。
+- **解决方案**：
+  1. 长批跑入口统一采用「启动时复制冻结脚本进独立 run 目录再执行」模式（已在 `v02-rerun` / `v03` / `v04` 的 `run-v0x.sh` 实证零复发），或直接改用 Python 编排脚本（启动时整文件编译为字节码，不受运行期编辑影响）；
+  2. 在 `scripts/` 运维规范中禁止原地覆盖正在执行的 `.sh` 批跑脚本。
+- **验收标准**：后续 Day 5 V0.5、Day 6 跨模型批跑与 Week 5 编排入口均采用冻结快照或 Python 编排，不再发生脚本偏移中断。
+
+---
+
+### <a id="fix-043"></a>FIX-043 · 50 题新增仓库中 `sphinx` 仅 `1/3 (33.3%)`，成为全集唯一明显短板
+
+- **状态**：`TODO` | **优先级**：`P2` | **类别**：Harness / Core | **目标阶段**：Week 4 Day 5–6
+- **相关位置**：`runs/week4/day3/v04-preflight-20261202-090116/score/summary.json` · `sphinx-doc__sphinx-8056` · `sphinx-doc__sphinx-9229`
+- **现象与证据**：
+  - 在 V0.4 单路取得 **`44/50 (88.0%)`**、其余 8 个仓库全部达到 **`87.5%~100%`** 的情况下，唯独 `sphinx-doc/sphinx` 仅 **`1/3（33.3%）`**（仅过 `sphinx-9320`）；
+  - **`sphinx-doc__sphinx-8056`**：V0.3 错改 `sphinx/util/docfields.py`；V0.4 经 Explorer 精准定位到正确文件 `sphinx/ext/napoleon/docstring.py`（37 步主动 `finish`），但官方 `f2p=0/1` 且触发 V0.4 全场唯一 1 例 P2P 回归（`1/40`）；
+  - **`sphinx-doc__sphinx-9229`**：V0.3 撞满 40 步交空补丁；V0.4 经 Explorer 精准定位到正确文件 `sphinx/ext/autodoc/__init__.py` 并产出 781 字符补丁（0 回归），但撞满 40 步 `f2p=0/1`。
+- **根因**：
+  - `sphinx` 的 docstring 解析（Napoleon NumPy 参数多变量/optional 语法）与 autodoc 注解/文档优先级链路涉及多处隐式状态与测试夹具，单路 `deepseek-flash` 虽已找对文件，但在边界规则与回归收敛上仍缺一步。
+- **解决方案**：
+  1. **Day 5 V0.5 Best-of-3**：对 `sphinx-8056` / `sphinx-9229` 纳入多温度 `preflight` 候选，利用双门禁自动淘汰 `sphinx-8056` 的 1 项 P2P 回归候选并验证复现转绿；
+  2. **Day 6 跨模型评测**：在 `glm-5.3-flash` 与 `qwen3.8-reasoner` 横向评测中重点观察两道 `sphinx` 题的通过情况与补丁差异，总结 `sphinx` 类复杂文档解析仓的共性规律并沉淀入 `docs/devlog-week4.md`。
+- **验收标准**：在 V0.5 Best-of-3 与 Day 6 跨模型评测中明确 `sphinx-8056` / `sphinx-9229` 的突破方案或能力边界，力争将 `sphinx` 通过率提升至 ≥ `2/3`。
