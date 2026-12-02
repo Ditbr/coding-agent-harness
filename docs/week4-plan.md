@@ -55,7 +55,7 @@
 - [ ] **V0.5 Best-of-3 全量 vs `--early-exit` 双轨验收（闭环 `FIX-035`）**：
   - 使用 `scripts/run_best_of_k.py --llm-reviewer` 完成 50 题 3 路采样（2 路 `fullprefix` + 1 路 `preflight`）、双门禁 4 级分层筛选与 6 并发错峰官方评分；
   - 用同一批归档候选回放 `--early-exit`，仅双门禁都通过的题可提前停止。报告估算可省采样量、候选生成成本以及两轨官评分数与逐题通过差异；真实线上早停费用另计。
-  - 已归档原顺序回放，双轨通过集合一致（`43/50`），总采样省 `32.0%`、估算采样费省 `26.1%`。仍待线上成本验收及 `V0.4` 首路对照。[双轨结果](../runs/week4/day5/zero-leakage/result.json)
+  - 已完成两套纯零泄露归档回放对照：① 原顺序双轨均为 `43/50`（后两路省 `48.0%` 采样）；② **`V0.4 preflight` 置首（闭环 `FIX-046`）** 中 `fixed` 为 `43/50`、**`early` 跃升至 `44/50（88.0%）`**（`+sympy-15875` 反超 `fixed` `+1/-0`，早停精确率 **`92.0%`**，后两路省 **`50.0%`** 采样 / ¥11.34，验证耗时 `26m02s` 持平 `fixed`）。`FIX-035` 仅余真实线上早停成本验收。[原顺序结果](../runs/week4/day5/zero-leakage/result.json) · [Preflight 首路结果](../runs/week4/day5/zero-leakage-preflight-first/result.json)
 - [x] **生成 50 题完整 V0.1→V0.5 消融报告**。已归档版本总表和 E1～E6 分布。[消融矩阵](week4-fix.md#fix-048)
 
 ---

@@ -66,8 +66,8 @@
 | [FIX-042](docs/week4-fix.md#fix-042) | P2 | Eval / Infra | `TODO` | Week 4 Day 5 / Week 5 | `scripts/run_week4_day3.sh` 运行中原地编辑触发 Bash 偏移错读（`line 93: isabled: command not found`）中断于 V0.3 前；统一改用冻结快照脚本或 Python 编排入口 |
 | [FIX-043](docs/week4-fix.md#fix-043) | P2 | Harness / Core | `TODO` | Week 4 Day 5–6 | `sphinx-8056` 已有官方可通过候选，V0.5 零泄露重放未选中，见 `FIX-047`。`sphinx-9229` 待 Day 6 验证 |
 | [FIX-044](docs/week4-fix.md#fix-044) | P0 | Eval / Integrity | `DONE` | Week 4 Day 5 收口 | 已彻底切断 Gold 过滤并补全防泄露单测（100 passed）；纯零泄露归档三池双轨重放完成（`fixed = early = 43/50 = 86.0%`，后两路省 48% 采样 / ¥11.34） |
-| [FIX-045](docs/week4-fix.md#fix-045) | P1 | Eval / Best-of-K | `IN_PROGRESS` | Week 4 Day 5 收口 / Week 5 | 缓存（含不固化瞬时 `runtime_error`）及单测已完成，重放 `early` 验证 `28m57s`，同次 `fixed` 为 `26m25s`，待同输入性能对照 |
-| [FIX-046](docs/week4-fix.md#fix-046) | P1 | Eval / Best-of-K | `IN_PROGRESS` | Week 4 Day 5 收口 | `V0.4 preflight` 首路重放 `fixed` 官方评分 `43/50（86.0%）`，`early` 正在续跑 |
+| [FIX-045](docs/week4-fix.md#fix-045) | P1 | Eval / Best-of-K | `IN_PROGRESS` | Week 4 Day 5 收口 / Week 5 | 缓存（含不固化瞬时 `runtime_error`）及单测完成；`V0.4` 置首 `early` 验证 `26m02s` 基本持平 `fixed` `25m33s`（`+29s`），待同输入性能封板 |
+| [FIX-046](docs/week4-fix.md#fix-046) | P1 | Eval / Best-of-K | `DONE` | Week 4 Day 5 收口 | `V0.4 preflight` 置首纯零泄露双轨完成：`fixed` `43/50`、**`early` 跃升至 `44/50（88.0%）`**（`+sympy-15875`），早停精确率 `92.0%`，后两路省 `50.0%` 采样 / ¥11.34 |
 | [FIX-047](docs/week4-fix.md#fix-047) | P1 | Harness / Verification | `DONE` | Week 4 Day 5 收口 / Week 5 | Napoleon 回归模块匹配通过，Windows 定向验证将 `fullprefix-2` 提至 Tier 1，Reviewer 选中该补丁 |
 | [FIX-048](docs/week4-fix.md#fix-048) | P2 | Repo / Git | `DONE` | Week 4 Day 5 收口 | 50 题消融与 E1～E6 已归档，`FIX-037` 完成，100 passed / Ruff 全绿并拆分提交同步 GitHub 与 Gitee |
 | [FIX-049](docs/week4-fix.md#fix-049) | P2 | Eval / Ablation | `TODO` | Week 4 Day 5 收口 / Day 6 | 待补测：V0.4 Preflight 目前仅有单次 `temp=0.0`（`44/50`），补充 `V0.4 preflight (temp=0.4)` 采样或对 V0.4 剩余 6 题定向补测，验证 `2 preflight + 1 fullprefix` 组合冲击 `46~47/50` 与同构方差基线 |
