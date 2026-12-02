@@ -141,6 +141,7 @@ def main() -> int:
                     "--dataset", str(dataset), "--reproducers", str(args.reproducers),
                     "--workers", str(args.verify_workers), "--timeout", str(args.timeout),
                     "--output-dir", str(staged), "--candidates", *pools,
+                    *(["--verification-cache", str(root / "verification-cache")] if args.early_exit else []),
                     *(["--llm-reviewer"] if args.llm_reviewer else []),
                     *(["--repair-regressions"] if args.repair_regressions else []),
                 ], check=False)

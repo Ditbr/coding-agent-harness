@@ -4,12 +4,12 @@ import argparse
 import json
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from harness.config import HarnessConfig
-from harness.eval.artifacts import write_json
-from harness.eval.runner import interleave_by_repo, load_agent_tasks_jsonl, read_jsonl
+from harness.eval.artifacts import input_fingerprint, write_json
+from harness.eval.runner import interleave_by_repo, load_agent_tasks_jsonl
 from harness.eval.selector import _run_reproducer, load_reproducers
 from harness.llm.client import OpenAICompatibleClient
 from harness.runtime.docker import DockerSandboxRuntime
@@ -43,7 +43,9 @@ def main() -> None:
     directory.mkdir(parents=True, exist_ok=True)
 
     def author(task):
-        checkpoint = directory / f"{task.instance_id}.json"
+        prior = known.get(task.instance_id, {})
+        fingerprint = input_fingerprint([asdict(task), prior, PROMPT, asdict(cfg.sandbox)])
+        checkpoint = directory / f"{fingerprint}.json"
         if checkpoint.is_file():
             return json.loads(checkpoint.read_text())
 
@@ -52,7 +54,6 @@ def main() -> None:
                 return _run_reproducer(work, source, 75)
 
         attempts = []
-        prior = known.get(task.instance_id, {})
         draft = None
         for name, source in prior.items():
             outcome = baseline(source)
@@ -102,29 +103,13 @@ def main() -> None:
     with ThreadPoolExecutor(max_workers=3) as pool:
         reports = list(pool.map(author, scheduled))
 
-    # Load reference patches only after every issue-only draft is frozen.
-    gold = {row["instance_id"]: row["patch"] for row in read_jsonl(args.dataset)}
-    by_id = {task.instance_id: task for task in tasks}
-
-    def qualify(report):
-        iid = report["instance_id"]
-        draft = report["draft"]
-        if draft is None:
-            return {**report, "status": "baseline_unverified"}
-        try:
-            with runtime(by_id[iid]) as work:
-                work.apply_patch(gold[iid])
-                outcome = _run_reproducer(work, draft["source"], 75)
-        except (OSError, RuntimeError):
-            outcome = "unverified"
-        print(iid, "gold", outcome, flush=True)
-        return {**report, "gold": outcome, "status": "qualified" if outcome == "passed" else "gold_unverified"}
-
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        reports = list(pool.map(qualify, reports))
+    reports = [
+        {**report, "status": "baseline_failed" if report["draft"] else "baseline_unverified"}
+        for report in reports
+    ]
     checks = {
         row["instance_id"]: {row["draft"]["name"]: row["draft"]["source"]}
-        for row in reports if row["status"] == "qualified"
+        for row in reports if row["status"] == "baseline_failed"
     }
     counts = dict(Counter(row["status"] for row in reports))
     write_json(args.output_dir / "qualification-summary.json", {

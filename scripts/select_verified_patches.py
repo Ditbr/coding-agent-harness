@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from pathlib import Path
 
 from harness.config import HarnessConfig
-from harness.eval.artifacts import write_json
+from harness.eval.artifacts import input_fingerprint, write_json
 from harness.eval.models import AgentTask, Prediction
 from harness.eval.repair import repair_regression_candidate, select_repair_seed
 from harness.eval.runner import (
@@ -19,12 +20,12 @@ from harness.eval.runner import (
     write_predictions_jsonl,
 )
 from harness.eval.selector import (
+    VerificationCache,
     check_baseline_reproducers,
     load_reproducers,
     rank_candidates,
     review_tied_candidates,
     source_candidate,
-    verify_candidate,
 )
 from harness.llm.client import OpenAICompatibleClient
 from harness.runtime.docker import DockerSandboxRuntime
@@ -41,6 +42,7 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument("--verification-cache", type=Path, help="Reuse sandbox evidence across selection stages")
     parser.add_argument(
         "--llm-reviewer", action="store_true",
         help="Use a zero-leakage LLM diff reviewer to break same-tier ties",
@@ -84,6 +86,9 @@ def main() -> None:
     sandbox.pipefail = True
     sandbox.network_disabled = True
     sandbox.max_output_chars = max(sandbox.max_output_chars, 200_000)
+    cache_scope = [1, args.timeout, asdict(sandbox), os.getenv("DOCKER_CONTEXT"), os.getenv("DOCKER_HOST")]
+    if args.verification_cache is not None:
+        args.verification_cache.mkdir(parents=True, exist_ok=True)
 
     reviewer_client = None
     if args.llm_reviewer or args.repair_regressions:
@@ -102,9 +107,15 @@ def main() -> None:
             )
 
         checks = reproducers.get(task.instance_id, {})
-        baseline_reproductions = check_baseline_reproducers(runtime, checks, args.timeout)
+        cache_path = None
+        cache = VerificationCache()
+        if args.verification_cache is not None:
+            scope = [cache_scope, task.instance_id, task.repo, task.base_commit, task.docker_image, checks]
+            cache_path = args.verification_cache / f"{input_fingerprint(scope)}.json"
+            cache = VerificationCache.load(cache_path)
+        if cache.reproductions is None:
+            cache.reproductions = check_baseline_reproducers(runtime, checks, args.timeout)
         entries = []
-        regression_baselines = {}
         verdicts = []
         seen = set()
         for number, pool in enumerate(pools, start=1):
@@ -116,13 +127,11 @@ def main() -> None:
                 verdicts.append({**evidence, "status": "duplicate"})
                 continue
             seen.add(patch)
-            verdict = verify_candidate(
-                runtime, task.repo, patch, args.timeout,
-                reproducers=checks, baseline_reproductions=baseline_reproductions,
-                regression_baselines=regression_baselines,
-            )
+            verdict = cache.verify(runtime, task.repo, patch, args.timeout, checks)
             verdicts.append({**evidence, **asdict(verdict), "tier": verdict.tier})
             entries.append((verdict, number, patch))
+        if cache_path is not None:
+            cache.save(cache_path)
 
         repair_meta: dict | None = None
         if args.repair_regressions and reviewer_client is not None:
@@ -132,8 +141,8 @@ def main() -> None:
                 outcome = repair_regression_candidate(
                     runtime, reviewer_client, task, seed_verdict, seed_num, seed_patch,
                     base_config=cfg, max_steps=args.repair_max_steps, timeout=args.timeout,
-                    reproducers=checks, baseline_reproductions=baseline_reproductions,
-                    regression_baselines=regression_baselines,
+                    reproducers=checks, baseline_reproductions=cache.reproductions,
+                    regression_baseline=cache.baseline,
                 )
                 repair_num = len(pools) + 1
                 repair_meta = {
@@ -160,7 +169,7 @@ def main() -> None:
         number, patch = rank_candidates(entries, reviewer=reviewer, review_out=review_meta)
         decision = {
             "instance_id": task.instance_id, "selected": number, "candidates": verdicts,
-            "baseline_reproductions": baseline_reproductions,
+            "baseline_reproductions": cache.reproductions,
         }
         if repair_meta is not None:
             decision["repair"] = repair_meta

@@ -2,14 +2,15 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 python=.venv/bin/python
-root=runs/week4/day5
+archive=runs/week4/day5
+root="$archive/zero-leakage"
 day3=runs/week4/day3
 dataset=data/swebench_verified_50.jsonl
 fullprefix="$day3/v03-reasoning-20261201-194301/agent"
 preflight="$day3/v04-preflight-20261202-090116/agent"
 mkdir -p "$root"
 if [[ "${1:-}" != --locked ]]; then
-    exec "$python" - "$root" "$PWD/scripts/run_week4_day5.sh" <<'PY'
+    exec "$python" - "$root" "$PWD/scripts/run_week4_day5.sh" "$@" <<'PY'
 import fcntl
 import os
 import sys
@@ -21,8 +22,24 @@ try:
 except BlockingIOError:
     raise SystemExit("Week 4 Day 5 is already running") from None
 os.set_inheritable(fd, True)
-os.execl("/bin/bash", "bash", sys.argv[2], "--locked")
+os.execl("/bin/bash", "bash", sys.argv[2], "--locked", *sys.argv[3:])
 PY
+fi
+shift
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --replay-only ) ]]; then
+    printf 'Usage: %s [--replay-only]\n' "$0" >&2
+    exit 2
+fi
+second_pool="$root/fullprefix-2"
+second_score="$root/fullprefix-2-score"
+if [[ -f "$archive/fullprefix-2/.done" ]]; then
+    second_pool="$archive/fullprefix-2"
+    if [[ -f "$archive/fullprefix-2-score/.done" ]]; then
+        second_score="$archive/fullprefix-2-score"
+    fi
+elif [[ "${1:-}" == --replay-only ]]; then
+    printf 'Archived fullprefix-2 pool is required for replay\n' >&2
+    exit 1
 fi
 
 stage() { printf '[%s] %s\n' "$(TZ=Asia/Shanghai date '+%F %T %Z')" "$*"; }
@@ -59,20 +76,17 @@ run_batch() {
     fi
 }
 
-stage "PREPARING issue-only reproducers and sampling fullprefix-2 (temperature=0.4)"
+stage "PREPARING issue-only reproducers and ensuring fullprefix-2 is available"
 (
     if [[ ! -s "$root/reproducers.json" ]]; then
-        prior=(--prior-checks tests/fixtures/selector_reproducers.json)
-        archive=runs/week3/day6/best-of-3/reproducers.json
-        if [[ -s "$archive" ]]; then prior=(--prior-checks "$archive" "${prior[@]}"); fi
-        "$python" scripts/prepare_week4_reproducers.py --dataset "$dataset" --output-dir "$root" "${prior[@]}"
+        "$python" scripts/prepare_week4_reproducers.py --dataset "$dataset" --output-dir "$root"
     fi
 ) >>"$root/qualification.log" 2>&1 &
 qualification_pid=$!
 
 (
-    if [[ ! -f "$root/fullprefix-2/.done" ]]; then
-        out="$root/fullprefix-2"
+    if [[ ! -f "$second_pool/.done" ]]; then
+        out="$second_pool"
         LLM_TEMPERATURE=0.4 run_batch "$out" "$python" scripts/run_agent_batch.py --dataset "$dataset" \
             --output-dir "$out" --workers 4 --max-steps 40 --max-cost 0.50 --thinking enabled --pipefail \
             --with-loop-recovery --with-repomap-tool --with-compaction --compaction-tokens 65000
@@ -87,11 +101,11 @@ wait "$generation_pid" || rc=$?
 (( rc == 0 )) || exit "$rc"
 verify_dataset
 
-dest="$root/fullprefix-2-score"
+dest="$second_score"
 if [[ ! -f "$dest/.done" ]]; then
     stage "SCORING the newly sampled fullprefix-2 pool offline"
     run_batch "$dest" "$python" scripts/run_swebench_eval.py --dataset "$dataset" --mode predictions \
-        --predictions "$root/fullprefix-2/predictions.jsonl" --output-dir "$dest" --workers 6 \
+        --predictions "$second_pool/predictions.jsonl" --output-dir "$dest" --workers 6 \
         --network none --timeout 600 --docker-timeout 30 >>"$root/fullprefix-2-scoring.log" 2>&1
     touch "$dest/.done"
 fi
@@ -101,7 +115,7 @@ for mode in fixed early; do
         stage "VERIFYING $mode using three archived pools"
         select=("$python" scripts/run_best_of_k.py --dataset "$dataset" --reproducers "$root/reproducers.json"
             --output-dir "$root/$mode" --verify-workers 6 --timeout 300 --llm-reviewer --resume
-            --archived-pools "$fullprefix" "$root/fullprefix-2" "$preflight")
+            --archived-pools "$fullprefix" "$second_pool" "$preflight")
         if [[ "$mode" == early ]]; then select+=(--early-exit); fi
         "${select[@]}" >>"$root/$mode-verification.log" 2>&1
     fi
@@ -115,7 +129,7 @@ for mode in fixed early; do
     fi
 done
 
-"$python" - "$root" "$fullprefix" "$preflight" <<'PY'
+"$python" - "$root" "$fullprefix" "$preflight" "$second_score" <<'PY'
 import json
 import sys
 from collections import Counter
@@ -124,7 +138,7 @@ from pathlib import Path
 from harness.config import usd_to_cny_rate
 from harness.eval.artifacts import write_json
 
-root, fullprefix, preflight = map(Path, sys.argv[1:])
+root, fullprefix, preflight, second_score = map(Path, sys.argv[1:])
 def read(path):
     return json.loads(path.read_text())
 
@@ -159,7 +173,7 @@ for mode in ("fixed", "early"):
 
 oracle = results(fullprefix.parent) | results(preflight.parent)
 report["archived_two_pool_oracle"] = len(oracle)
-second = read(root / "fullprefix-2-score/summary.json")
+second = read(second_score / "summary.json")
 report["fullprefix_2_resolved"] = second["resolved"]
 report["three_pool_oracle"] = len(oracle | {
     row["instance_id"] for row in second["instances"] if row["resolved"]

@@ -7,10 +7,13 @@ import re
 import shlex
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from contextlib import ExitStack
+from dataclasses import asdict, dataclass, field
+from hashlib import sha256
 from os.path import commonpath
 from pathlib import Path, PurePosixPath
 
+from harness.eval.artifacts import write_json
 from harness.llm.client import LLMClient
 from harness.runtime.base import CommandResult, truncate_head_tail
 from harness.runtime.docker import DockerSandboxRuntime
@@ -66,6 +69,60 @@ class CandidateVerdict:
         if self.reproduction_status == "passed":
             return 1 if self.regression_status == "clean" else 2
         return 3 if self.regression_status == "clean" else 4
+
+
+@dataclass
+class RegressionBaseline:
+    files: list[str] | None = None
+    failures: dict[tuple[str, ...], set[str] | None] = field(default_factory=dict)
+
+
+@dataclass
+class VerificationCache:
+    baseline: RegressionBaseline = field(default_factory=RegressionBaseline)
+    reproductions: dict[str, str] | None = None
+    verdicts: dict[str, CandidateVerdict] = field(default_factory=dict)
+
+    @classmethod
+    def load(cls, path: Path) -> VerificationCache:
+        if not path.is_file():
+            return cls()
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return cls(
+            baseline=RegressionBaseline(data["files"], {
+                tuple(modules): set(failures) if failures is not None else None
+                for modules, failures in data["regression_failures"]
+            }),
+            reproductions=data["reproductions"],
+            verdicts={digest: CandidateVerdict(**verdict) for digest, verdict in data["verdicts"].items()},
+        )
+
+    def save(self, path: Path) -> None:
+        write_json(path, {
+            "files": self.baseline.files,
+            "regression_failures": [
+                (modules, sorted(failures) if failures is not None else None)
+                for modules, failures in self.baseline.failures.items()
+            ],
+            "reproductions": self.reproductions,
+            "verdicts": {digest: asdict(verdict) for digest, verdict in self.verdicts.items()},
+        })
+
+    def verify(
+        self, runtime: Callable[[], DockerSandboxRuntime], repo: str, patch: str,
+        timeout: int, checks: dict[str, str],
+    ) -> CandidateVerdict:
+        digest = sha256(patch.encode("utf-8", errors="surrogatepass")).hexdigest()
+        cached = self.verdicts.get(digest)
+        if cached is not None and cached.status != "runtime_error":
+            return cached
+        verdict = verify_candidate(
+            runtime, repo, patch, timeout, reproducers=checks,
+            baseline_reproductions=self.reproductions, regression_baseline=self.baseline,
+        )
+        if verdict.status != "runtime_error":
+            self.verdicts[digest] = verdict
+        return verdict
 
 
 def load_reproducers(path: Path, instance_ids: set[str], *, allow_missing: bool = False) -> dict[str, dict[str, str]]:
@@ -206,6 +263,7 @@ def verify_candidate(
     *, reproducers: dict[str, str] | None = None,
     baseline_reproductions: dict[str, str] | None = None,
     regression_baselines: dict[tuple[str, ...], set[str] | None] | None = None,
+    regression_baseline: RegressionBaseline | None = None,
 ) -> CandidateVerdict:
     if not patch.strip():
         return CandidateVerdict("empty_patch")
@@ -218,21 +276,28 @@ def verify_candidate(
 
     verdict = CandidateVerdict("runtime_error", source_paths=sorted(changes.source_paths))
     before = None
+    if regression_baseline is None:
+        regression_baseline = RegressionBaseline(failures=regression_baselines if regression_baselines is not None else {})
     try:
-        with runtime_factory() as baseline:
-            verdict.modules = related_modules(changes.source_paths, baseline.list_files("."))
+        with ExitStack() as stack:
+            baseline = None
+            if regression_baseline.files is None:
+                baseline = stack.enter_context(runtime_factory())
+                regression_baseline.files = baseline.list_files(".")
+            verdict.modules = related_modules(changes.source_paths, regression_baseline.files)
             if verdict.modules:
                 command = _test_command(repo, verdict.modules)
                 runner = "sympy" if repo == "sympy/sympy" else (
                     "django" if command.startswith("python tests/runtests.py ") else "pytest"
                 )
                 key = tuple(verdict.modules)
-                if regression_baselines is not None and key in regression_baselines:
-                    before = regression_baselines[key]
-                else:
-                    before = _failures(baseline.run_command(command, timeout=timeout), runner=runner)
-                    if regression_baselines is not None:
-                        regression_baselines[key] = before
+                if key not in regression_baseline.failures:
+                    if baseline is None:
+                        baseline = stack.enter_context(runtime_factory())
+                    regression_baseline.failures[key] = _failures(
+                        baseline.run_command(command, timeout=timeout), runner=runner,
+                    )
+                before = regression_baseline.failures[key]
             verdict.status = "baseline_unverified" if verdict.modules else "no_existing_test_modules"
     except (OSError, RuntimeError) as exc:
         verdict.detail = str(exc)[:400]
