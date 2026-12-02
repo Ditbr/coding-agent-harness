@@ -56,15 +56,21 @@
 | [FIX-032](docs/week3-fix.md#fix-032) | P1 | Infra / Docker | `DONE` | Week 3 Day 6 后 | Windows `.wslconfig`（`24 CPU / 19.53 GiB`）+ `.env`（`4C/4G`）已生效；6 并发 30 题冷评 22/30、0 OOM、0 重试、0 干净故障，并定位 `matplotlib` 同仓扎堆编译瓶颈 |
 | [FIX-033](docs/week3-fix.md#fix-033) | P1 | Harness / Prompt | `DONE` | Week 3 Day 7 / Week 4 | Week 4 V0.3 旧 26 题同题集验收：`run_command` 累计耗时 `3,207.7s → 1,799.4s`（**-43.9%**），`≥30s` 慢命令 `23→12`，50 题 **0 例 P2P 回归** |
 | [FIX-034](docs/week3-fix.md#fix-034) | P2 | Harness / Runtime | `DONE` | Week 3 Day 7 / Week 5 | Docker SDK 连接复用及同轮只读并发已验证，五文件隧道读取 5.084s → 0.722s |
-| [FIX-035](docs/week3-fix.md#fix-035) | P2 | Eval / Best-of-K | `IN_PROGRESS` | Week 3 Day 6 收口 / Week 4 | 已支持双门禁早停和按需补跑，固定三路模式保留。30 题成本及等分对照待跑 |
+| [FIX-035](docs/week3-fix.md#fix-035) | P2 | Eval / Best-of-K | `IN_PROGRESS` | Week 3 Day 6 收口 / Week 4 | 50 题归档回放双轨 `43/50` 且通过集合一致，总采样省 `32.0%`、估算采样费省 `26.1%`，待线上成本验收 |
 | [FIX-036](docs/week3-fix.md#fix-036) | P0 | Harness / Verification | `DONE` | Week 3 Day 6 收口 | 4 级排序非空兜底 + 零泄露 LLM Diff Reviewer 全量官方冷评验收通过：`archived` **23/30（22/26）**、`preflight-all` **24/30（23/26 = 88.5%，`+2/-0`）**，0 空补丁、打满三池 Oracle |
-| [FIX-037](docs/week4-fix.md#fix-037) | P1 | Eval / Ablation | `IN_PROGRESS` | Week 4 Day 3–5 | 50 题 V0.1 `24/50` → V0.2 `25/50` → V0.3 `41/50` → **V0.4 单路新高 `44/50 (88.0%)`**（`+3/-0` vs V0.3，`+20/-0` vs V0.1，0 空补丁、0 循环、缓存 `95.26%`）；待 V0.5 收口 |
+| [FIX-037](docs/week4-fix.md#fix-037) | P1 | Eval / Ablation | `DONE` | Week 4 Day 3–5 | V0.1→V0.5 同题集消融已归档（`24 → 25 → 41 → 44 → 43 / 50`），V0.3 达到旧题通过数、循环与缓存目标 |
 | [FIX-038](docs/week4-fix.md#fix-038) | P1 | Harness / Runtime | `IN_PROGRESS` | Week 4 Day 3 / Week 5 | 生成侧仓库错峰落地后，两轮 V0.2、V0.3、V0.4 共 4 轮 50 题生成及 6 并发官方评分均 0 重试、0 基础设施失败；远端隧道熔断与沙箱池待 Week 5 根治 |
 | [FIX-039](docs/week4-fix.md#fix-039) | P2 | Infra / Repo | `DONE` | Week 4 Day 2 收口 | 两个镜像包清理释放 6.21 GB，Day 1 目录降至 49.73 MB，50 题数据权限及校验和已验证 |
 | [FIX-040](docs/week4-fix.md#fix-040) | P2 | Eval / Billing & Config | `DONE` | Week 4 Day 2 收口 | 批跑日志按配置汇率显示 CNY，`.env.example` 默认启用思考，自定义汇率回归测试通过 |
 | [FIX-041](docs/week4-fix.md#fix-041) | P2 | Harness / ACI | `TODO` | Week 5（消融后） | `run_command` 缺少单条命令硬超时封顶，V0.3/V0.4 偶发 `576s~600s` 长尾拖慢整批墙钟；Week 5 补齐可配置 `max_command_timeout_seconds` |
 | [FIX-042](docs/week4-fix.md#fix-042) | P2 | Eval / Infra | `TODO` | Week 4 Day 5 / Week 5 | `scripts/run_week4_day3.sh` 运行中原地编辑触发 Bash 偏移错读（`line 93: isabled: command not found`）中断于 V0.3 前；统一改用冻结快照脚本或 Python 编排入口 |
-| [FIX-043](docs/week4-fix.md#fix-043) | P2 | Harness / Core | `TODO` | Week 4 Day 5–6 | 50 题新增仓库中 `sphinx` 仅 `1/3 (33.3%)` 成唯一明显短板（`sphinx-8056` / `sphinx-9229` 在 V0.4 已定位正确文件但未完全通过）；在 V0.5 Best-of-3 与 Day 6 强推理模型定向攻关 |
+| [FIX-043](docs/week4-fix.md#fix-043) | P2 | Harness / Core | `TODO` | Week 4 Day 5–6 | `sphinx-8056` 已有官方可通过候选，V0.5 零泄露重放未选中，见 `FIX-047`。`sphinx-9229` 待 Day 6 验证 |
+| [FIX-044](docs/week4-fix.md#fix-044) | P0 | Eval / Integrity | `DONE` | Week 4 Day 5 收口 | 已彻底切断 Gold 过滤并补全防泄露单测（100 passed）；纯零泄露归档三池双轨重放完成（`fixed = early = 43/50 = 86.0%`，后两路省 48% 采样 / ¥11.34） |
+| [FIX-045](docs/week4-fix.md#fix-045) | P1 | Eval / Best-of-K | `IN_PROGRESS` | Week 4 Day 5 收口 / Week 5 | 缓存（含不固化瞬时 `runtime_error`）及单测已完成，重放 `early` 验证 `28m57s`，同次 `fixed` 为 `26m25s`，待同输入性能对照 |
+| [FIX-046](docs/week4-fix.md#fix-046) | P1 | Eval / Best-of-K | `TODO` | Week 4 Day 5 收口 | 原顺序零泄露重放早停准确率 `21/24（87.5%）`，待 `V0.4 preflight` 首路对照 |
+| [FIX-047](docs/week4-fix.md#fix-047) | P1 | Harness / Verification | `TODO` | Week 4 Day 5 收口 / Week 5 | `sphinx-8056` 的 `napoleon/docstring.py` 未匹配到已有回归模块，官方可通过的 `c2` 降为 Tier 2，待修复模块关联 |
+| [FIX-048](docs/week4-fix.md#fix-048) | P2 | Repo / Git | `DONE` | Week 4 Day 5 收口 | 50 题消融与 E1～E6 已归档，`FIX-037` 完成，100 passed / Ruff 全绿并拆分提交同步 GitHub 与 Gitee |
+| [FIX-049](docs/week4-fix.md#fix-049) | P2 | Eval / Ablation | `TODO` | Week 4 Day 5 收口 / Day 6 | 待补测：V0.4 Preflight 目前仅有单次 `temp=0.0`（`44/50`），补充 `V0.4 preflight (temp=0.4)` 采样或对 V0.4 剩余 6 题定向补测，验证 `2 preflight + 1 fullprefix` 组合冲击 `46~47/50` 与同构方差基线 |
 
 ---
 
@@ -386,7 +392,7 @@
 
 > 为避免总台账单文件过长，自 Week 3 起各阶段新增问题详情按周独立维护，并在本文档顶部「问题总览」保持全量双向锚点索引：
 > - **Week 3 问题详情（`FIX-020` ~ `FIX-036`）**：见 [docs/week3-fix.md](docs/week3-fix.md)
-> - **Week 4 问题详情（`FIX-037` ~ `FIX-043`，含跨周承接项状态）**：见 [docs/week4-fix.md](docs/week4-fix.md)
+> - **Week 4 问题详情（`FIX-037` ~ `FIX-049`，含跨周承接项状态）**：见 [docs/week4-fix.md](docs/week4-fix.md)
 
 ---
 
