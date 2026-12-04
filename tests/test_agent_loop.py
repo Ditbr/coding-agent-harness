@@ -194,6 +194,71 @@ class TestAgentLoopEndToEnd(unittest.TestCase):
             self.assertEqual(res.steps, 3)
             self.assertIn("+        return high", res.patch)
 
+    def test_two_length_truncations_nudge_and_recover_after_counter_reset(self) -> None:
+        interruptions = {
+            "non-length response": LLMResponse(finish_reason="stop"),
+            "length response with tool call": LLMResponse(
+                finish_reason="length",
+                tool_calls=[ToolCallRequest("read", "view_file", {"path": "math_utils.py"})],
+            ),
+        }
+        for name, interruption in interruptions.items():
+            with self.subTest(interruption=name), LocalWorkspaceRuntime(self.repo) as rt:
+                truncated = LLMResponse(finish_reason="length")
+                llm = MockLLMClient([
+                    truncated, truncated, interruption, truncated, truncated,
+                    LLMResponse(tool_calls=[ToolCallRequest("done", "finish", {"summary": "Recovered."})]),
+                ])
+                controller = AgentController(
+                    llm=llm,
+                    runtime=rt,
+                    tools=build_default_tool_registry(rt),
+                    config=HarnessConfig(max_steps=10),
+                )
+
+                res = controller.run(task_prompt="Recover from interrupted truncations")
+
+                self.assertEqual(res.status, "finished")
+                self.assertEqual(res.summary, "Recovered.")
+                self.assertEqual(len(llm.calls), 6)
+                for call in (llm.calls[index] for index in (1, 2, 4, 5)):
+                    message = call["messages"][-1]
+                    self.assertEqual(message["role"], "user")
+                    self.assertIn("hit the output token limit before emitting a tool call", message["content"])
+
+    def test_three_length_truncations_stop_and_preserve_workspace_diff(self) -> None:
+        source = self.repo / "math_utils.py"
+        source.write_text(
+            source.read_text(encoding="utf-8").replace("return low  # bug: should return high", "return high"),
+            encoding="utf-8",
+        )
+        llm = MockLLMClient([
+            LLMResponse(finish_reason="length") for _ in range(3)
+        ] + [LLMResponse(content="Unexpected fourth response.")])
+        stream = EventStream()
+        with LocalWorkspaceRuntime(self.repo) as rt:
+            existing_diff = rt.git_diff()
+            self.assertIn("+        return high", existing_diff)
+            controller = AgentController(
+                llm=llm,
+                runtime=rt,
+                tools=build_default_tool_registry(rt),
+                event_stream=stream,
+                config=HarnessConfig(max_steps=10),
+            )
+
+            res = controller.run(task_prompt="Preserve the working diff on truncation")
+
+            self.assertEqual(res.patch, existing_diff)
+            self.assertEqual(rt.git_diff(), existing_diff)
+        self.assertEqual(res.status, "loop_detected")
+        self.assertEqual(res.steps, 3)
+        self.assertEqual(len(llm.calls), 3)
+        self.assertIn("3 consecutive output truncations without tool calls", res.summary)
+        errors = [event for event in stream.events if event.event_type == EventType.ERROR]
+        self.assertEqual([event.step for event in errors], [1, 2, 3])
+        self.assertEqual(errors[-1].payload["message"], res.summary)
+
     def test_empty_stop_response_nudges_instead_of_premature_finish(self) -> None:
         scripted = [
             LLMResponse(content="", tool_calls=[], finish_reason="stop"),

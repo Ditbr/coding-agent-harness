@@ -3,8 +3,24 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
+
+
+def _unique_api_keys(keys: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(key for value in keys if (key := value.strip())))
+
+
+def parse_api_keys(raw: str) -> tuple[str, ...]:
+    return _unique_api_keys(tuple(re.split(r"[,;\n]", raw)))
+
+
+def redact_api_keys(message: str, keys: tuple[str, ...]) -> str:
+    if not keys:
+        return message
+    pattern = "|".join(re.escape(key) for key in sorted(keys, key=len, reverse=True))
+    return re.sub(pattern, "[redacted]", message)
 
 
 def usd_to_cny_rate() -> float:
@@ -24,11 +40,18 @@ class LLMConfig:
     cached_input_cost_per_1m_usd: float = 0.07
     output_cost_per_1m_usd: float = 1.10
     thinking: str = ""
+    api_keys: tuple[str, ...] = ()
+
+    def resolved_api_keys(self) -> tuple[str, ...]:
+        return _unique_api_keys((self.api_key, *self.api_keys))
 
     @classmethod
     def from_env(cls) -> LLMConfig:
         defaults = cls()
         usd_to_cny = usd_to_cny_rate()
+        api_keys = _unique_api_keys((
+            os.getenv("LLM_API_KEY", ""), *parse_api_keys(os.getenv("LLM_API_KEYS", "")),
+        ))
 
         def _rate(usd_var: str, cny_var: str, default: float) -> float:
             if usd_val := os.getenv(usd_var):
@@ -39,7 +62,8 @@ class LLMConfig:
 
         return cls(
             base_url=os.getenv("LLM_BASE_URL", defaults.base_url),
-            api_key=os.getenv("LLM_API_KEY", ""),
+            api_key=api_keys[0] if api_keys else "",
+            api_keys=api_keys,
             model=os.getenv("LLM_MODEL", defaults.model),
             temperature=float(os.getenv("LLM_TEMPERATURE", str(defaults.temperature))),
             max_tokens=int(os.getenv("LLM_MAX_TOKENS", str(defaults.max_tokens))),

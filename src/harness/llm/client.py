@@ -12,11 +12,17 @@ import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
 from collections import deque
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
-from harness.config import LLMConfig
+from harness.config import LLMConfig, redact_api_keys
 from harness.events.schema import TokenUsage, ToolCallRequest
+
+_BUDGET_EXHAUSTED_MARKERS = (
+    "budget has been exceeded", "exceededbudget", "insufficient_quota", "quota exceeded", "max budget",
+)
 
 
 @dataclass(slots=True)
@@ -41,64 +47,157 @@ class LLMClient(ABC):
         """Format a report using existing evidence."""
         return self.chat(messages)
 
+    def bind_key(self) -> AbstractContextManager[LLMClient]:
+        """Open a task scope for clients with no key selection."""
+        return nullcontext(self)
+
+
+@dataclass(slots=True)
+class _KeySlot:
+    api_key: str = field(repr=False)
+    rpm_limit: int
+    max_parallel: int | None = None
+    request_timestamps: deque[float] = field(default_factory=deque)
+    cooldown_until: float = 0.0
+    in_flight: int = 0
+    active_tasks: int = 0
+    total_assigned: int = 0
+    disabled_reason: str | None = None
+
+    def prune_requests(self, now: float) -> None:
+        window = 60.0
+        while self.request_timestamps and now - self.request_timestamps[0] >= window:
+            self.request_timestamps.popleft()
+
+    def wait_seconds(self, now: float) -> float:
+        if self.max_parallel is not None and self.in_flight >= self.max_parallel:
+            return float("inf")
+        self.prune_requests(now)
+        return max(0.0, self.cooldown_until - now, self.rpm_wait(now))
+
+    def rpm_wait(self, now: float) -> float:
+        if not self.rpm_limit:
+            return 0.0
+        window = 60.0
+        if len(self.request_timestamps) >= self.rpm_limit:
+            return self.request_timestamps[-self.rpm_limit] + window - now
+        if self.request_timestamps:
+            return max(0.0, self.request_timestamps[-1] + window / self.rpm_limit - now)
+        return 0.0
+
+
+class _PinnedLLMClient(LLMClient):
+    def __init__(self, client: OpenAICompatibleClient, key_index: int) -> None:
+        self._client = client
+        self.config = client.config
+        self._key_index = key_index
+        self._active = True
+
+    @property
+    def key_index(self) -> int:
+        return self._key_index
+
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+    ) -> LLMResponse:
+        return self._client._chat(messages, tools, self.config.thinking, self.config.max_tokens, self)
+
+    def chat_report(self, messages: list[dict[str, Any]]) -> LLMResponse:
+        return self._client._chat_report(messages, self)
+
 
 class OpenAICompatibleClient(LLMClient):
     """Zero-dependency client targeting OpenAI, DeepSeek, Qwen, or a custom LLM Gateway."""
 
     def __init__(self, config: LLMConfig, rpm_limit: int | None = None) -> None:
         self.config = config
-        env_rpm = int(os.getenv("LLM_RPM_LIMIT", "0") or "0")
-        self._rpm_limit = max(0, rpm_limit if rpm_limit is not None else env_rpm)
-        self._rate_lock = threading.Lock()
-        self._request_timestamps: deque[float] = deque()
-        self._cooldown_until: float = 0.0
+        if rpm_limit is None:
+            rpm_limit = int(os.getenv("LLM_RPM_LIMIT", "0") or "0")
+        initial_rpm = max(0, rpm_limit)
+        self._api_keys = config.resolved_api_keys()
+        self._key_states = [_KeySlot(key, initial_rpm) for key in self._api_keys or ("",)]
+        self._rate_condition = threading.Condition()
 
-    def _wait_for_rate_slot(self, *, check_cooldown: bool = True) -> None:
-        """Thread-safe sliding-window RPM pacer + shared 429 cooldown across workers."""
-        while True:
-            wait_seconds = 0.0
-            with self._rate_lock:
+    def _healthy_indices(self) -> list[int]:
+        indices = [index for index, slot in enumerate(self._key_states) if slot.disabled_reason is None]
+        if not indices:
+            details = "; ".join(
+                f"slot {index + 1}: {slot.disabled_reason}" for index, slot in enumerate(self._key_states)
+            )
+            raise RuntimeError(redact_api_keys(f"All LLM API keys are disabled ({details})", self._api_keys))
+        return indices
+
+    def _assign_task(self) -> int:
+        index = min(self._healthy_indices(), key=lambda i: (
+            self._key_states[i].active_tasks, self._key_states[i].in_flight, self._key_states[i].total_assigned,
+        ))
+        slot = self._key_states[index]
+        slot.active_tasks += 1
+        slot.total_assigned += 1
+        return index
+
+    @contextmanager
+    def bind_key(self) -> Iterator[_PinnedLLMClient]:
+        """Keep a task on one key until its context exits or that key is disabled."""
+        with self._rate_condition:
+            pinned = _PinnedLLMClient(self, self._assign_task())
+        try:
+            yield pinned
+        finally:
+            with self._rate_condition:
+                self._key_states[pinned.key_index].active_tasks -= 1
+                pinned._active = False
+                self._rate_condition.notify_all()
+
+    def _pinned_index(self, pinned: _PinnedLLMClient) -> int:
+        if not pinned._active:
+            raise RuntimeError("The LLM key binding has already exited")
+        current = self._key_states[pinned.key_index]
+        if current.disabled_reason is not None:
+            pinned._key_index = self._assign_task()
+            current.active_tasks -= 1
+        return pinned.key_index
+
+    def _wait_for_rate_slot(self, pinned: _PinnedLLMClient | None) -> _KeySlot:
+        """Select a key and reserve its RPM and concurrency capacity atomically."""
+        with self._rate_condition:
+            while True:
                 now = time.monotonic()
-                if check_cooldown and now < self._cooldown_until:
-                    wait_seconds = self._cooldown_until - now
-                elif self._rpm_limit > 0:
-                    window = 60.0
-                    while self._request_timestamps and now - self._request_timestamps[0] >= window:
-                        self._request_timestamps.popleft()
-                    if len(self._request_timestamps) >= self._rpm_limit:
-                        wait_seconds = (self._request_timestamps[0] + window) - now + 0.05
-                    else:
-                        min_gap = window / self._rpm_limit
-                        if self._request_timestamps and (now - self._request_timestamps[-1]) < min_gap:
-                            wait_seconds = (self._request_timestamps[-1] + min_gap) - now
-                        else:
-                            self._request_timestamps.append(now)
-                            return
-                else:
-                    return
-            if wait_seconds > 0:
-                time.sleep(wait_seconds)
-                check_cooldown = False
+                indices = [self._pinned_index(pinned)] if pinned is not None else self._healthy_indices()
+                candidates = ((index, self._key_states[index]) for index in indices)
+                wait_seconds, _, _, index = min(
+                    (slot.wait_seconds(now), slot.in_flight, slot.total_assigned, index)
+                    for index, slot in candidates
+                )
+                if wait_seconds == 0:
+                    slot = self._key_states[index]
+                    slot.request_timestamps.append(now)
+                    slot.in_flight += 1
+                    if pinned is None:
+                        slot.total_assigned += 1
+                    return slot
+                self._rate_condition.wait(None if wait_seconds == float("inf") else wait_seconds)
 
-    def _note_response_rate_limit(self, headers: Any) -> None:
-        """Auto-configure a safe RPM ceiling from gateway headers when LLM_RPM_LIMIT is unset."""
-        if self._rpm_limit > 0 or not headers:
+    def _note_response_rate_limit(self, slot: _KeySlot, headers: Any) -> None:
+        """Learn limits from this key's response headers."""
+        if not headers:
             return
-        for key in (
-            "x-ratelimit-api_key-limit-requests",
-            "x-litellm-key-rpm-limit",
-            "x-ratelimit-limit-requests",
-        ):
-            raw = headers.get(key)
-            if raw and str(raw).isdigit():
-                limit = int(raw)
-                if 1 <= limit <= 600:
-                    # Leave a small safety margin (e.g. 20 RPM -> 18 RPM) to avoid bursts hitting 429
-                    safe_limit = max(1, limit - max(1, limit // 10))
-                    with self._rate_lock:
-                        if self._rpm_limit == 0:
-                            self._rpm_limit = safe_limit
-                    return
+        with self._rate_condition:
+            parallel = str(headers.get("x-ratelimit-api_key-limit-max_parallel_requests", "")).strip()
+            if parallel.isascii() and parallel.isdigit() and int(parallel) > 0:
+                slot.max_parallel = int(parallel)
+            if slot.rpm_limit == 0:
+                for key in (
+                    "x-ratelimit-api_key-limit-requests",
+                    "x-litellm-key-rpm-limit",
+                    "x-ratelimit-limit-requests",
+                ):
+                    raw = str(headers.get(key, "")).strip()
+                    if raw.isascii() and raw.isdigit() and int(raw) > 0:
+                        slot.rpm_limit = max(1, int(raw) * 9 // 10)
+                        break
 
     @staticmethod
     def _parse_retry_after(exc: urllib.error.HTTPError) -> float | None:
@@ -129,13 +228,24 @@ class OpenAICompatibleClient(LLMClient):
         return self._chat(messages, tools, self.config.thinking, self.config.max_tokens)
 
     def chat_report(self, messages: list[dict[str, Any]]) -> LLMResponse:
+        return self._chat_report(messages)
+
+    def _chat_report(
+        self, messages: list[dict[str, Any]], pinned: _PinnedLLMClient | None = None,
+    ) -> LLMResponse:
         # The gateway rejects disabled thinking for GLM-5.3-Flash.
         thinking = "disabled" if self.config.thinking and self.config.model != "glm-5.3-flash" else ""
-        return self._chat(messages, None, thinking, min(self.config.max_tokens, 4096))
+        return self._chat(messages, None, thinking, min(self.config.max_tokens, 4096), pinned)
+
+    def _http_error_detail(self, exc: urllib.error.HTTPError, response_body: str) -> str:
+        reason = redact_api_keys(str(exc.reason), self._api_keys)
+        summary = " ".join(redact_api_keys(response_body, self._api_keys).split())[:400]
+        detail = f"{reason}: {summary}" if summary else reason
+        return f"LLM gateway returned HTTP {exc.code}: {detail}"
 
     def _chat(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None,
-        thinking: str, max_tokens: int,
+        thinking: str, max_tokens: int, pinned: _PinnedLLMClient | None = None,
     ) -> LLMResponse:
         url = self.config.base_url.rstrip("/") + "/chat/completions"
         if thinking == "enabled":
@@ -153,46 +263,66 @@ class OpenAICompatibleClient(LLMClient):
             payload["thinking"] = {"type": thinking}
 
         body = json.dumps(payload).encode("utf-8")
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.config.api_key}",
-        }
-
-        last_err: Exception | None = None
         max_attempts = max(self.config.max_retries, 1)
-        rate_limit_max_attempts = max(max_attempts, 6)
+        rate_limit_max_attempts = max(max_attempts, len(self._key_states), 6)
         attempt = 0
         while True:
-            attempt += 1
-            self._wait_for_rate_slot(check_cooldown=(attempt == 1))
-            start_ts = time.monotonic()
-            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-            retry_delay: float | None = None
+            slot = self._wait_for_rate_slot(pinned)
             is_rate_limit = False
             try:
+                attempt += 1
+                start_ts = time.monotonic()
+                headers = {"Content-Type": "application/json", "Authorization": f"Bearer {slot.api_key}"}
+                req = urllib.request.Request(url, data=body, headers=headers, method="POST")
                 with urllib.request.urlopen(req, timeout=self.config.timeout_seconds) as resp:
-                    self._note_response_rate_limit(getattr(resp, "headers", None))
+                    self._note_response_rate_limit(slot, getattr(resp, "headers", None))
                     data = json.loads(resp.read().decode("utf-8"))
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
                 return self._parse_response(data, latency_ms)
             except urllib.error.HTTPError as exc:
+                self._note_response_rate_limit(slot, exc.headers)
+                response_body = ""
+                try:
+                    if 400 <= exc.code < 500:
+                        response_body = (exc.read() or b"").decode("utf-8", errors="replace")
+                except Exception:  # noqa: BLE001 - A diagnostic read must preserve the HTTP failure.
+                    response_body = ""
+                finally:
+                    exc.close()
+                detail = self._http_error_detail(exc, response_body)
+                normalized_body = response_body.casefold()
+                if exc.code in {401, 403} or (
+                    exc.code in {400, 429} and any(marker in normalized_body for marker in _BUDGET_EXHAUSTED_MARKERS)
+                ):
+                    with self._rate_condition:
+                        if slot.disabled_reason is None:
+                            slot.disabled_reason = detail
+                    attempt -= 1
+                    continue
                 if exc.code not in {408, 429} and exc.code < 500:
-                    raise RuntimeError(f"LLM gateway returned HTTP {exc.code}: {exc.reason}") from exc
-                last_err = exc
+                    raise RuntimeError(detail) from None
                 if exc.code == 429:
                     is_rate_limit = True
                     retry_after = self._parse_retry_after(exc)
                     backoff = retry_after if retry_after is not None else min(5.0 * (2 ** (attempt - 1)), 45.0)
                     retry_delay = backoff + random.uniform(0.2, 1.5)
-                    with self._rate_lock:
-                        self._cooldown_until = max(self._cooldown_until, time.monotonic() + retry_delay)
-            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead) as exc:
-                last_err = exc
+                    with self._rate_condition:
+                        slot.cooldown_until = max(slot.cooldown_until, time.monotonic() + retry_delay)
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
+                detail = redact_api_keys(str(exc), self._api_keys)
+            except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+                detail = redact_api_keys(str(exc), self._api_keys)
+                raise RuntimeError(f"Invalid LLM gateway request or response: {detail}") from None
+            finally:
+                with self._rate_condition:
+                    slot.in_flight -= 1
+                    self._rate_condition.notify_all()
 
             allowed = rate_limit_max_attempts if is_rate_limit else max_attempts
             if attempt >= allowed:
-                raise RuntimeError(f"LLM request failed after {attempt} attempts: {last_err}")
-            time.sleep(retry_delay if retry_delay is not None else min(2**attempt, 8))
+                raise RuntimeError(f"LLM request failed after {attempt} attempts: {detail}") from None
+            if not is_rate_limit:
+                time.sleep(min(2**attempt, 8))
 
     def _parse_response(self, data: dict[str, Any], latency_ms: int) -> LLMResponse:
         choice = data["choices"][0]
@@ -207,6 +337,19 @@ class OpenAICompatibleClient(LLMClient):
                     args = parsed if isinstance(parsed, dict) else {"__parse_error__": "Tool arguments must be a JSON object."}
                 except json.JSONDecodeError as exc:
                     args = {"__parse_error__": f"Malformed JSON arguments: {exc.msg} at pos {exc.pos}."}
+                    stripped = raw_args.rstrip()
+                    if (
+                        stripped.lstrip().startswith("{")
+                        and not stripped.endswith("}")
+                        and exc.pos >= len(stripped)
+                    ):
+                        try:
+                            repaired = json.loads(stripped + "}")
+                        except json.JSONDecodeError:
+                            pass
+                        else:
+                            if isinstance(repaired, dict):
+                                args = repaired
             elif isinstance(raw_args, dict):
                 args = raw_args
             else:

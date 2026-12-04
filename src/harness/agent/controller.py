@@ -148,6 +148,7 @@ class AgentController:
         had_successful_edit = False
         recovered_signatures: dict[str, int] = {}
         consecutive_empty_stops = 0
+        consecutive_length_truncations = 0
         tools = self.tools
         explorer_step = 0
         explorer_call_id = "explorer-preflight"
@@ -232,20 +233,31 @@ class AgentController:
                 summary = f"Stopped: cost ${total_cost:.4f} reached ceiling ${self.config.max_cost_usd:.4f}."
                 break
 
-            if not response.tool_calls:
-                if response.finish_reason == "length":
-                    consecutive_empty_stops = 0
-                    nudge = (
-                        "Your previous response hit the output token limit before emitting a tool call. "
-                        "Keep your reasoning concise and emit your next tool call immediately."
-                        + self._budget_notice(self.config.max_steps - step, had_successful_edit)
-                    )
-                    self.context.add_user_message(nudge)
+            if not response.tool_calls and response.finish_reason == "length":
+                consecutive_empty_stops = 0
+                consecutive_length_truncations += 1
+                if consecutive_length_truncations >= 3:
+                    status = "loop_detected"
+                    summary = "Loop guardrail triggered: 3 consecutive output truncations without tool calls."
                     self.event_stream.publish(Event(
                         rid, instance_id, step, EventType.ERROR,
-                        {"message": "Truncated response (finish_reason=length) without tool calls; nudged to continue."},
+                        {"message": summary},
                     ))
-                    continue
+                    break
+                nudge = (
+                    "Your previous response hit the output token limit before emitting a tool call. "
+                    "Keep your reasoning concise and emit your next tool call immediately."
+                    + self._budget_notice(self.config.max_steps - step, had_successful_edit)
+                )
+                self.context.add_user_message(nudge)
+                self.event_stream.publish(Event(
+                    rid, instance_id, step, EventType.ERROR,
+                    {"message": "Truncated response (finish_reason=length) without tool calls; nudged to continue."},
+                ))
+                continue
+
+            consecutive_length_truncations = 0
+            if not response.tool_calls:
                 if not response.content.strip() and consecutive_empty_stops < 3 and step < self.config.max_steps:
                     consecutive_empty_stops += 1
                     nudge = (
