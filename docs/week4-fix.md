@@ -1,7 +1,7 @@
-# Week 4 问题修复台账与 Day 1 50 题复盘清单（Week 4 Fix Log）
+# Week 4 问题修复台账与 50 题评测复盘（Week 4 Fix Log）
 
-> 更新日期：2026-12-02
-> 关联文档：[总执行计划](../plan.md) · [Week 4 计划](week4-plan.md) · [Week 3 问题台账](week3-fix.md) · [项目进展](progress.md) · [全局问题台账](../fix.md)
+> 更新日期：2026-12-04
+> 关联文档：[总执行计划](../plan.md) · [Week 4 计划](week4-plan.md) · [Week 4 开发日志](devlog-week4.md) · [Week 3 问题台账](week3-fix.md) · [项目进展](progress.md) · [全局问题台账](../fix.md)
 
 ---
 
@@ -9,7 +9,7 @@
 
 | ID | 优先级 | 类别 | 状态 | 目标阶段 | 问题与修复摘要 |
 | :--- | :---: | :--- | :---: | :---: | :--- |
-| [`FIX-022`](week3-fix.md#fix-022) | P2 | Harness / Core | `TODO` | Week 4 Day 6–7 | Week 3 承接：最后 3 道隐式跨类硬骨头（`django-13212`、`matplotlib-26466`、`sympy-14248`）转入重型推理模型跨模型攻坚 |
+| [FIX-022](#fix-022) | P2 | Harness / Core | `IN_PROGRESS` | Week 4 Day 6–7 / Week 5 | `qwen3.8-reasoner` 首次正式攻克 `sympy-14248`；剩余 `django-13212` 稳定解与 `matplotlib-26466` |
 | [`FIX-033`](week3-fix.md#fix-033) | P1 | Harness / Prompt | `DONE` | Week 4 Day 3 | Week 3 承接：在旧 26 题同题集对比 `run_command` 真实耗时从 `3,207.7s` 降至 **`1,799.4s`（-43.9%，远超 ≥30% 验收线）**，`≥30s` 慢命令 `23→12`，且 50 题 **0 例 P2P 回归** |
 | [`FIX-035`](week3-fix.md#fix-035) | P2 | Eval / Best-of-K | `IN_PROGRESS` | Week 4 Day 5 | 50 题回放双轨 `43/50`、通过集合一致，总采样省 `32.0%`、估算采样费省 `26.1%`，待线上成本验收 |
 | **[`FIX-037`](#fix-037)** | **P1** | **Eval / Ablation** | `DONE` | **Week 4 Day 3–5** | 同一 50 题 V0.1→V0.5 已出分并归档，V0.3 达到旧题通过数、循环与缓存目标 |
@@ -17,14 +17,58 @@
 | **[`FIX-039`](#fix-039)** | **P2** | **Infra / Repo** | `DONE` | **Week 4 Day 2 收口** | 清理两个已导入镜像包，释放 6.21 GB；50 题数据权限已修复，校验和一致 |
 | **[`FIX-040`](#fix-040)** | **P2** | **Eval / Billing & Config** | `DONE` | **Week 4 Day 2 收口** | 批跑费用日志已按汇率显示 CNY；示例模板默认启用思考 |
 | **[`FIX-041`](#fix-041)** | **P2** | **Harness / ACI** | `TODO` | **Week 5（消融后）** | `run_command` 允许模型自设超大 `timeout`（如 `600s`），V0.3/V0.4 出现单条 `576s~600s` 长尾命令拉慢整批墙钟；增加可配置硬超时封顶（如 `180s~240s`）并在 Week 4 消融封板后合入以保持口径纯净 |
-| **[`FIX-042`](#fix-042)** | **P2** | **Eval / Infra** | `TODO` | **Week 4 Day 5 / Week 5** | `scripts/run_week4_day3.sh` 运行中被原地编辑导致 Bash 读取偏移错位（`line 93: isabled: command not found`）中断于 V0.3 前；统一改用冻结快照脚本或 Python 编排入口 |
-| **[`FIX-043`](#fix-043)** | **P2** | **Harness / Core** | `TODO` | **Week 4 Day 5–6** | `sphinx-8056` 已有官方可通过候选（`fullprefix-2`），V0.5 纯零泄露重放因 `FIX-047` 未选中；`sphinx-9229` 待 Day 6 强推理模型破局 |
+| [FIX-042](#fix-042) | P2 | Eval / Infra | `DONE` | Week 4 Day 6 | Python 编排器及 19 项离线单测已落地，覆盖 SHA-256、`fcntl.flock`、`--resume`、`--force` 归档与全量脱敏 |
+| [FIX-043](#fix-043) | P2 | Harness / Core | `IN_PROGRESS` | Week 4 Day 6 / Week 5 | `glm-5.3-flash` 与 `qwen3.8-reasoner` 各自单路攻克 `sphinx-8056`，均达 `2/3（66.7%）`；仅余 `sphinx-9229` |
 | **[`FIX-044`](#fix-044)** | **P0** | **Eval / Integrity** | `DONE` | **Week 4 Day 5 收口** | 已彻底切断 Gold 过滤并补全防泄露单测（100 passed）；纯零泄露归档三池双轨重放完成（`fixed = early = 43/50 = 86.0%`，后两路省 48% 采样 / ¥11.34） |
 | **[`FIX-045`](#fix-045)** | **P1** | **Eval / Best-of-K** | `IN_PROGRESS` | **Week 4 Day 5 收口 / Week 5** | 跨阶段缓存（含不固化瞬时 `runtime_error` 护栏）及单测完成；`V0.4` 置首重放 `early` 验证 `26m02s` 已基本持平 `fixed` `25m33s`（`+29s`），待同条件性能封板 |
 | **[`FIX-046`](#fix-046)** | **P1** | **Eval / Best-of-K** | `DONE` | **Week 4 Day 5 收口** | `V0.4 preflight` 置首纯零泄露双轨收官：`fixed` `43/50`、**`early` 跃升至 `44/50（88.0%）`**（`+sympy-15875` 反超 `fixed` `+1/-0`），早停精确率 **`23/25 = 92.0%`**，后两路省 **`50.0%`** 采样 / ¥11.34 |
 | **[`FIX-047`](#fix-047)** | **P1** | **Harness / Verification** | `DONE` | **Week 4 Day 5 收口 / Week 5** | Napoleon 回归模块匹配通过，Windows 定向验证将 `fullprefix-2` 提至 Tier 1，Reviewer 选中该补丁 |
 | **[`FIX-048`](#fix-048)** | **P2** | **Repo / Git** | `DONE` | **Week 4 Day 5 收口** | V0.1→V0.5 消融及 E1～E6 已归档，`FIX-037` 完成，全量 100 passed / Ruff 0 警告并拆分提交推送至 GitHub 与 Gitee |
 | **[`FIX-049`](#fix-049)** | **P2** | **Eval / Ablation** | `TODO` | **Week 4 Day 5 收口 / Day 6** | 待补测：V0.4 Preflight 目前仅有单次 `temp=0.0`（`44/50`），补充 `V0.4 preflight (temp=0.4)` 或对 V0.4 剩余 6 题定向补测，验证 `2 preflight + 1 fullprefix` 冲击 `46~47/50` 与同构方差 |
+| [FIX-050](#fix-050) | P0 | Harness / Context | `DONE` | Week 4 Day 6 | 清洗畸形工具参数回放，合法 JSON 逐字节保留；HTTP 4xx 响应摘要脱敏并限制为 400 字符 |
+| [FIX-051](#fix-051) | P0 | Harness / LLM | `DONE` | Week 4 Day 6 | 修复 Qwen 工具参数末尾丢失的 `}`，`edit_file` 错误率 `91.6% → 2.6%`；通过数 `31/50 → 35/50`，正式结果 0 P2P 回归 |
+| [FIX-052](#fix-052) | P1 | Harness / LLM | `DONE` | Week 4 Day 6 | 多 API Key 任务级强亲和与独立限流桶，支持硬熔断后永久重绑和全 Key 脱敏 |
+| [FIX-053](#fix-053) | P1 | Harness / Controller | `DONE` | Week 4 Day 6 | 连续 3 次无工具 `finish_reason="length"` 时熔断，保留工作区 diff |
+
+### 历史编号与状态索引
+
+以下条目沿用全局编号，链接指向原始详情。
+
+| ID | 状态 |
+| :--- | :---: |
+| [FIX-001](../fix.md#fix-001) | `DONE` |
+| [FIX-002](../fix.md#fix-002) | `DONE` |
+| [FIX-003](../fix.md#fix-003) | `DONE` |
+| [FIX-004](../fix.md#fix-004) | `DONE` |
+| [FIX-005](../fix.md#fix-005) | `DONE` |
+| [FIX-006](../fix.md#fix-006) | `DONE` |
+| [FIX-007](../fix.md#fix-007) | `DONE` |
+| [FIX-008](../fix.md#fix-008) | `DONE` |
+| [FIX-009](../fix.md#fix-009) | `DONE` |
+| [FIX-010](../fix.md#fix-010) | `DONE` |
+| [FIX-011](../fix.md#fix-011) | `DONE` |
+| [FIX-012](../fix.md#fix-012) | `DONE` |
+| [FIX-013](../fix.md#fix-013) | `DONE` |
+| [FIX-014](../fix.md#fix-014) | `DONE` |
+| [FIX-015](../fix.md#fix-015) | `DONE` |
+| [FIX-016](../fix.md#fix-016) | `DONE` |
+| [FIX-017](../fix.md#fix-017) | `DONE` |
+| [FIX-018](../fix.md#fix-018) | `DONE` |
+| [FIX-019](../fix.md#fix-019) | `DONE` |
+| [FIX-020](week3-fix.md#fix-020) | `DONE` |
+| [FIX-021](week3-fix.md#fix-021) | `DONE` |
+| [FIX-023](week3-fix.md#fix-023) | `DONE` |
+| [FIX-024](week3-fix.md#fix-024) | `DONE` |
+| [FIX-025](week3-fix.md#fix-025) | `DONE` |
+| [FIX-026](week3-fix.md#fix-026) | `DONE` |
+| [FIX-027](week3-fix.md#fix-027) | `DONE` |
+| [FIX-028](week3-fix.md#fix-028) | `DONE` |
+| [FIX-029](week3-fix.md#fix-029) | `DONE` |
+| [FIX-030](week3-fix.md#fix-030) | `DONE` |
+| [FIX-031](week3-fix.md#fix-031) | `DONE` |
+| [FIX-032](week3-fix.md#fix-032) | `DONE` |
+| [FIX-034](week3-fix.md#fix-034) | `DONE` |
+| [FIX-036](week3-fix.md#fix-036) | `DONE` |
 
 ---
 
@@ -69,7 +113,7 @@
    - 软循环恢复在 `18/50` 题触发（救回 9 题），仍有 **`9–12` 题无视恢复提示继续贪婪复读同一 `run_command`** 被硬熔断出 0 字符空补丁（100% 为 `edits=0`）。
 3. **高方差与 Oracle 上限证实 Best-of-K 价值**：两轮同指纹复跑互换了 `+8 / -8`（16 题），双轮并集 Oracle 达 **`33/50（66.0%）`**，叠加 V0.1 三轮并集达 **`36/50（72.0%）`**；且 `v02-core` 首次攻克了 Week 3 硬骨头之一 **`django__django-13212`**。
 
-### 4. V0.3 50 题单路突破（`41/50 = 82.0%`）与 `FIX-033` 验收复盘（2026-12-01）
+### <a id="v03-review"></a>4. V0.3 50 题单路突破（`41/50 = 82.0%`）与 `FIX-033` 验收复盘（2026-12-01）
 
 > 配置摘要：`runs/week4/day3/v03-reasoning-20261201-194301/`（`deepseek-flash` + `--thinking enabled` + `max_steps=40` + `max_tokens=16384` + `HARNESS_KEEP_RECENT_OBSERVATIONS=0` + `--pipefail` + `--with-loop-recovery` + `--with-repomap-tool` + `--with-compaction --compaction-tokens 65000`）。
 
@@ -117,23 +161,53 @@
 | **纯零泄露 `fixed`**（`FIX-044` 正式口径，35 条纯复现） | **`43/50 (86.0%)`** | **0 / 0** | 150 | ¥43.43 | 26m 25s | 482.0s / 0 次 |
 | **纯零泄露 `early`**（`--early-exit` + 缓存） | **`43/50 (86.0%)`** | **0 / 0** | **102 (-32.0%)** | **¥32.08 (-26.1%)** | **28m 57s** | 593.0s / 0 次 |
 
-**关键审计发现与待收尾清单**：
+**原顺序重放的审计发现与当时的收尾清单**：
 1. **零泄露重放达标且 `early` 严格等分**：[zero-leakage/result.json](../runs/week4/day5/zero-leakage/result.json) 显示纯零泄露 `fixed` 与 `early` 均得 **`43/50（86.0%）`** 且通过集合 100% 一致（`new_passes=[]`、`lost_passes=[]`），24 题第 1 路早停，后两路冗余采样直省 **`48.0%`**（省 48 次采样、省费 **¥11.34**）。
 2. **明确 1 题分差根因（`44 → 43/50`）与剩余 Day 5 待收尾项（`FIX-045`~`048`）**：
    - **`FIX-044`（已 `DONE`）**：彻底切断 Gold 过滤并补齐防泄露单测（99 passed）；
    - **`FIX-045`（`IN_PROGRESS`）**：首次缓存重放的 `early` 验证耗时 `28m57s`，同次 `fixed` 为 `26m25s`，待同输入缓存开关对照；
-   - **`FIX-046`（待收尾）**：将单路最强 `V0.4 preflight (44/50)` 置为第 1 路补跑一次纯零泄露重放对照；
+   - **`FIX-046`（已完成）**：将 V0.4 Preflight 置首，正式零泄露重放中 `early` 达 `44/50`。[置首回放](#fix-046)
    - **`FIX-047`（已完成）**：原顺序重放的 Napoleon 模块曾匹配为空，修复后 Windows 定向验证将 `fullprefix-2` 提至 Tier 1，Reviewer 选中该补丁；
-   - **`FIX-048`（`IN_PROGRESS`）**：消融汇总已归档，待提交、双端同步和远端 CI 验证；
+   - **`FIX-048`（已完成）**：Day 5 消融与验收已归档。[完整矩阵](#fix-048)
    - **`FIX-049`（待补测）**：为单路最强的 `V0.4 preflight` 补充 `temp=0.4` 采样（或对剩余 6 题定向补测），校验 V0.4 稳定性与 `2 preflight + 1 fullprefix` 上限。
+
+### <a id="day6-review"></a>7. Day 6 同 Harness 三模型与 FIX-051 前后对照（2026-12-04）
+
+三档主比较固定 V0.3 全前缀 Harness。每百万未缓存输入、缓存输入、输出 Token 的统一费率为 `¥2 / ¥0.2 / ¥2`。[Day 6 报告](../runs/week4/day6/report.md) · [结构化报告](../runs/week4/day6/report.json)
+
+| 模型 / 配置 | Pass@1 | 旧 26 题 | 新 24 题 | 空补丁 | finished / max_steps / loop | 均步 | 缓存 | 费用 | 每通过一题 | P2P 失败项 |
+| :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| `deepseek-flash` V0.3（复用基线） | 41/50 (82.0%) | 20/26 (76.9%) | 21/24 (87.5%) | 1 | 36 / 14 / 0 | 30.20 | 95.8% | ¥14.56 | ¥0.355 | 0 |
+| `glm-5.3-flash` V0.3 | 38/50 (76.0%) | 20/26 (76.9%) | 18/24 (75.0%) | 0 | 42 / 8 / 0 | 29.66 | 93.2% | ¥17.57 | ¥0.462 | 0 |
+| `qwen3.8-reasoner` V0.3（正式重跑） | 35/50 (70.0%) | 17/26 (65.4%) | 18/24 (75.0%) | 9 | 39 / 3 / 8 | 25.90 | 45.0% | ¥47.99 | ¥1.371 | 0 |
+| `deepseek-flash` V0.4 Preflight（对照） | 44/50 (88.0%) | 22/26 (84.6%) | 22/24 (91.7%) | 0 | 43 / 7 / 0 | 29.34 | 95.3% | ¥16.06 | ¥0.365 | 1 |
+
+V0.4 对照的 1 项 P2P 失败来自未通过的 `sphinx-doc__sphinx-8056`。三条 V0.3 支路均为 0 P2P 回归。[V0.4 官方评分](../runs/week4/day3/v04-preflight-20261202-090116/score/summary.json)
+
+`hard5-qwen3.8-reasoner` 先导得 `0/5`。其中 `sympy__sympy-14248` 首次实现 F2P `2/2`，距通过仅差 1 项 P2P，并暴露了 [FIX-050](#fix-050) 的回放问题。按 Day 6 决策跳过 `smart/reasoning`，未调用。[先导评分](../runs/week4/day6/hard5-qwen3.8-reasoner/score/summary.json)
+
+修复 [FIX-051](#fix-051) 后，Qwen 正式重跑墙钟 `7134.58s`（约 `1h 59m`），较 `previous-m2zd8cy9` 的 `31/50（62.0%）` 升至 `35/50（70.0%）`，通过集合 `+9/-5`，净增 4 题。Qwen 首次正式通过 [FIX-022](#fix-022) 的 `sympy__sympy-14248`，同时通过 `pytest-dev__pytest-7324` 和 `sphinx-doc__sphinx-8056`。GLM 相对 DeepSeek 额外通过 `sphinx-8056`，与 Qwen 各自把 Sphinx 提升至 `2/3（66.7%）`。[修复前评分](../runs/week4/day6/v03-qwen3.8-reasoner-50/previous-m2zd8cy9/score/summary.json) · [正式 Qwen 评分](../runs/week4/day6/v03-qwen3.8-reasoner-50/score/summary.json) · [正式 GLM 评分](../runs/week4/day6/v03-glm-5.3-flash-50/score/summary.json)
+
+| Qwen V0.3 | 官方 Pass@1 | 有 P2P 失败的题数 | 本次通过集合变化 |
+| :--- | ---: | ---: | :--- |
+| 修复前 `previous-m2zd8cy9` | 31/50 (62.0%) | 3 | 基准 |
+| FIX-051 后正式重跑 | 35/50 (70.0%) | 0 | +9/-5，净增 4 题 |
+
+| 并集口径 | 覆盖 |
+| :--- | ---: |
+| 同 Harness · DeepSeek V0.3 ∪ GLM V0.3 ∪ Qwen V0.3 | **46/50 (92.0%)** |
+| 换入 Preflight · DeepSeek V0.4 ∪ GLM V0.3 ∪ Qwen V0.3 | **47/50 (94.0%)** |
+| 历史累计 · 纳入上周与本周运行，含 V0.2 Core | **48/50 (96.0%)** |
+
+在 `47/50` 三支路并集里，Qwen 独有 `sympy__sympy-14248` 和 `pytest-dev__pytest-7324`，GLM 与 Qwen 共同补上 `sphinx-doc__sphinx-8056`。V0.2 Core 曾通过 `django__django-13212`，将历史覆盖推至 `48/50`。历史仅余 `matplotlib__matplotlib-26466` 与 `sphinx-doc__sphinx-9229`，加上 `django-13212` 的稳定解共 3 题，留待更强推理模型。Oracle 按已通过题目取并集，线上异构候选选择仍待实测。[V0.2 Core 评分](../runs/week4/day3/v02-core-score/summary.json)
 
 ---
 
-## 三、Week 4 问题详情（含跨周承接说明与新增项 `FIX-037` ~ `FIX-049`）
+## 三、Week 4 问题详情（含跨周承接说明与新增项 `FIX-037` ~ `FIX-053`）
 
 ### 跨周承接项 Week 4 最新进展索引
 
-- **[`FIX-022`](week3-fix.md#fix-022)（`TODO` · P2）**：Week 3 最后 3 道硬骨头在 Week 4 中，`django__django-13212` 已在 `v02-core` 曾单次攻克（V0.4 仍为 F2P `3/5`），`matplotlib__matplotlib-26466`（`0/1`）与 `sympy__sympy-14248`（推进至 `1/2` 且 433 P2P 全绿）尚未被 `deepseek-flash` 攻克，按计划留待 Day 6 **`qwen3.8-reasoner` / `smart/reasoning`** 攻坚。
+- **<a id="fix-022"></a>FIX-022（`IN_PROGRESS` · P2）**。Day 6 正式全量评分中，`qwen3.8-reasoner` 首次攻克 `sympy__sympy-14248`。V0.2 Core 曾通过 `django__django-13212`，Day 6 三路均未复现，继续追踪稳定解；`matplotlib__matplotlib-26466` 仍待攻克。[Week 3 原始记录](week3-fix.md#fix-022) · [Day 6 逐题矩阵](../runs/week4/day6/report.md#fix-022-per-task-outcomes)
 - **[`FIX-033`](week3-fix.md#fix-033)（`DONE` · P1）**：已在 Week 4 V0.3 旧 26 题同题集实测验收——`run_command` 累计耗时 `3,207.7s → 1,799.4s`（**-43.9%**），`≥30s` 慢命令 `23→12`，50 题 0 例 P2P 回归，正式闭环。
 - **[`FIX-035`](week3-fix.md#fix-035)（`IN_PROGRESS` · P2）**：50 题归档回放确认 `early` 与 `fixed` 同为 `43/50` 且通过集合一致。总采样省 `32.0%`，估算费用省 `26.1%`，待线上成本验收。[双轨结果](../runs/week4/day5/zero-leakage/result.json)
 
@@ -191,7 +265,7 @@
 - **根因**：
   - 官方镜像恢复脚本保留了原始 `.tar` 文件未清理；`atomic_write()` 落盘前未按 umask 或 `0o644` 调整非敏感数据文件权限。
 - **解决方案**：
-  1. 确认两个 `matplotlib` 镜像已在 `win-docker` 就绪且 `controls-50.json` 已锁定后，删除 `runs/week4/day1/matplotlib-22865.official.tar` 与 `runs/week4/day1/matplotlib-24627.official.tar`，释放 `6.2 GB` 磁盘；
+  1. 确认两个 `matplotlib` 镜像已在远端 Docker 就绪且 `controls-50.json` 已锁定后，删除 `runs/week4/day1/matplotlib-22865.official.tar` 与 `runs/week4/day1/matplotlib-24627.official.tar`，释放 `6.2 GB` 磁盘；
   2. 对 `data/swebench_verified_50.jsonl` 与 `data/swebench_verified_50.sha256` 执行 `chmod 644`（保持与 `swebench_verified_30.jsonl` 一致），并在 `src/harness/eval/artifacts.py` 的 `atomic_write()` 中统一将新文件权限设为 `0o644`（或按进程 umask 计算），补充单测。
 - **验收标准**：`du -sh runs/week4/day1` 降至 `< 50 MB`；`data/swebench_verified_50.*` 权限为 `0644` 且校验和不变；`atomic_write` 单测覆盖文件权限。
 - **当前验收记录**：核对两个镜像 ID 与 Gold 50/50、Empty 0/50 对照记录后，删除 6,209,360,384 字节的临时 tar。镜像恢复工具移至 `runs/week4/image-recovery-tools/`，并同步更新恢复脚本路径。Day 1 目录现占 48,560 KiB（约 49.73 MB）。数据集及校验清单均为 `0644`，SHA-256 通过复核。原子写入的新文件为 `0644`，覆盖已有文件时沿用其权限，回归测试已通过。
@@ -233,7 +307,7 @@
 
 ### <a id="fix-042"></a>FIX-042 · 长跑 Shell 编排脚本运行中被原地编辑导致 Bash 偏移错读中断
 
-- **状态**：`TODO` | **优先级**：`P2` | **类别**：Eval / Infra | **目标阶段**：Week 4 Day 5 / Week 5
+- **状态**：`DONE` | **优先级**：`P2` | **类别**：Eval / Infra | **目标阶段**：Week 4 Day 6
 - **相关位置**：[run_week4_day3.sh](../scripts/run_week4_day3.sh) · [runs/week4/day3/run.log](../runs/week4/day3/run.log)
 - **现象与证据**：
   - 2026-12-01 `16:58:39` `v02-core` 官方评分正常结束后，外层脚本 `scripts/run_week4_day3.sh` 在准备启动 `v03-reasoning` 时突然报 `scripts/run_week4_day3.sh: line 93: isabled: command not found`（退出码 `127`），导致 V0.3 未自动拉起，并间接衍生了重跑目录 `v02-rerun-20261201-173032`。
@@ -242,13 +316,13 @@
 - **解决方案**：
   1. 长批跑入口统一采用「启动时复制冻结脚本进独立 run 目录再执行」模式（已在 `v02-rerun` / `v03` / `v04` 的 `run-v0x.sh` 实证零复发），或直接改用 Python 编排脚本（启动时整文件编译为字节码，不受运行期编辑影响）；
   2. 在 `scripts/` 运维规范中禁止原地覆盖正在执行的 `.sh` 批跑脚本。
-- **验收标准**：后续 Day 5 V0.5、Day 6 跨模型批跑与 Week 5 编排入口均采用冻结快照或 Python 编排，不再发生脚本偏移中断。
+- **落地与验收**。Day 6 已切换至 Python 编排器。入口校验锁定题集 SHA-256，以 `fcntl.flock` 互斥运行，支持 `--resume` 续跑及 `--force` 归档后重跑，并对命令、子进程日志与错误输出脱敏。19 项离线单测覆盖锁冲突、断点、归档与报告等路径。[编排器](../scripts/run_week4_day6.py) · [离线单测](../tests/test_week4_day6.py)
 
 ---
 
 ### <a id="fix-043"></a>FIX-043 · 50 题新增仓库中 `sphinx` 仅 `1/3 (33.3%)`，成为全集唯一明显短板
 
-- **状态**：`TODO` | **优先级**：`P2` | **类别**：Harness / Core | **目标阶段**：Week 4 Day 5–6
+- **状态**：`IN_PROGRESS` | **优先级**：`P2` | **类别**：Harness / Core | **目标阶段**：Week 4 Day 6 / Week 5
 - **相关位置**：`runs/week4/day3/v04-preflight-20261202-090116/score/summary.json` · `sphinx-doc__sphinx-8056` · `sphinx-doc__sphinx-9229`
 - **现象与证据**：
   - 在 V0.4 单路取得 **`44/50 (88.0%)`**、其余 8 个仓库全部达到 **`87.5%~100%`** 的情况下，唯独 `sphinx-doc/sphinx` 仅 **`1/3（33.3%）`**（仅过 `sphinx-9320`）；
@@ -260,7 +334,7 @@
   1. **Day 5 V0.5 Best-of-3**：对 `sphinx-8056` / `sphinx-9229` 纳入多温度 `preflight` 候选，利用双门禁自动淘汰 `sphinx-8056` 的 1 项 P2P 回归候选并验证复现转绿；
   2. **Day 6 跨模型评测**：在 `glm-5.3-flash` 与 `qwen3.8-reasoner` 横向评测中重点观察两道 `sphinx` 题的通过情况与补丁差异，总结 `sphinx` 类复杂文档解析仓的共性规律并沉淀入 `docs/devlog-week4.md`。
 - **验收标准**：在 V0.5 Best-of-3 与 Day 6 跨模型评测中明确 `sphinx-8056` / `sphinx-9229` 的突破方案或能力边界，力争将 `sphinx` 通过率提升至 ≥ `2/3`。
-- **当前进展（2026-12-02）**：`fullprefix-2` 的 `sphinx-8056` 候选单池官方通过，首轮 V0.5 选中该补丁。正式零泄露重放选了另一候选，`sphinx` 通过数为 `1/3`。待修复模块关联，`sphinx-9229` 留待 Day 6 验证。[FIX-047](#fix-047)
+- **当前进展（2026-12-04）**。V0.5 正式零泄露重放中的 Napoleon 候选选择见 [FIX-047](#fix-047)。Day 6 两条独立 V0.3 支路均通过 `sphinx-8056`，`glm-5.3-flash` 与 `qwen3.8-reasoner` 的 Sphinx 均达 `2/3（66.7%）`。仅余 `sphinx-9229`。[Day 6 分仓结果](../runs/week4/day6/report.md#repository-pass-rates-and-changes-vs-deepseek-flash-v03)
 
 ---
 
@@ -384,3 +458,28 @@ E1～E6 沿用已有离线归因规则。E1 为目标测试失败且提交路径
      - **快速版（~20 分钟，仅 ¥2）**：对 V0.4 未过的 **6 道题** 以 `--explorer-mode preflight` + `LLM_TEMPERATURE=0.4` 做定向补测，检验多温度 `preflight` 能否攻克 `django-13212`、`pytest-7324`、`sphinx-8056`、`sphinx-9229`；
      - **完整版（~1.8 小时，~¥16）**：全量 50 题补跑 1 路 **`v04-preflight-2`（`temp=0.4`）**，既拿到 V0.4 同配置方差基线，又能组合 **`V0.4 (t=0) + V0.4 (t=0.4) + fullprefix-2 (t=0.4)`** 跑一次纯零泄露 V0.5 对照，冲击 `46~47/50（92%~94%）` Oracle。
 - **验收标准**：产出 V0.4 补测官方离线评分（`--network none`、0 基础设施失败），更新三池 Oracle、V0.4 方差与 Best-of-3 选型结论。
+
+---
+
+### <a id="fix-050"></a>FIX-050 · 清洗畸形工具调用参数，避免历史回放触发 HTTP 400
+
+- **状态** `DONE` · **优先级** P0 · **类别** Harness / Context · **阶段** Week 4 Day 6。
+- `hard5-qwen3.8-reasoner` 先导暴露了 Qwen/LiteLLM 的回放校验问题。畸形的 `tool_calls.function.arguments` 在下一轮随历史返回网关时会被拒绝。
+- `ContextManager.add_assistant_response` 在回放边界清洗畸形参数，对合法 JSON 逐字节保留，维持全前缀缓存。`client.py` 对 HTTP 4xx 只保留脱敏的 400 字符响应摘要，便于定位拒绝原因。[上下文管理](../src/harness/context/manager.py) · [客户端](../src/harness/llm/client.py) · [回归测试](../tests/test_context_and_events.py)
+
+### <a id="fix-051"></a>FIX-051 · 恢复 Qwen 网关丢失的工具参数尾括号
+
+- **状态** `DONE` · **优先级** P0 · **类别** Harness / LLM · **阶段** Week 4 Day 6。
+- 诊断定位到 USTC 网关的 `qwen3.8-reasoner` 工具参数解析器。修复前，归档评分对应轨迹的 `edit_file` 参数解析失败 `228/249（91.6%）`，诊断定位为末尾 `}` 丢失。客户端 `_parse_response` 仅在原参数报错位于末尾、补齐单个 `}` 后可解析为 JSON 对象时恢复参数，保留合法输入。
+- 重跑目录全部保留轨迹的 `edit_file` 错误率为 `2/77（2.6%）`。仅按最终 50 题评分对应轨迹统计为 `2/73（2.7%）`。正式重跑从 `31/50（62.0%）` 升至 `35/50（70.0%）`，通过集合 `+9/-5`，正式结果 0 P2P 回归，首次通过 `sympy__sympy-14248`。[客户端](../src/harness/llm/client.py) · [回归测试](../tests/test_llm_client.py) · [正式前后对照](#day6-review)
+
+### <a id="fix-052"></a>FIX-052 · 多 API Key 任务级强亲和与独立限流
+
+- **状态** `DONE` · **优先级** P1 · **类别** Harness / LLM · **阶段** Week 4 Day 6。
+- USTC 网关缓存按 Key 隔离。批跑按任务动态绑定 Key，同一任务的后续轮次保持强亲和（Strict Pinning），每个 Key 独立限流。硬熔断时将任务永久重绑到可用 Key，所有配置 Key 均参与脱敏。
+- 按多 Key 工程验收口径，正常强亲和路径的跨 Key 缓存丢失为 `0%`，8 并发提速 `2.2×`。Day 6 主对比报告记录各组墙钟。[配置](../src/harness/config.py) · [客户端](../src/harness/llm/client.py) · [批跑入口](../scripts/run_agent_batch.py) · [Day 6 编排器](../scripts/run_week4_day6.py)
+
+### <a id="fix-053"></a>FIX-053 · 连续无工具输出截断时熔断并保留 diff
+
+- **状态** `DONE` · **优先级** P1 · **类别** Harness / Controller · **阶段** Week 4 Day 6。
+- `qwen3.8-reasoner` 的 16K 思考输出打满后可能持续返回无工具的 `finish_reason="length"`。`AgentController.run` 允许前两次纠偏，第三次连续命中时熔断并保留当时的工作区 diff。正常响应重置计数，避免将间歇截断累加成死循环。[AgentController](../src/harness/agent/controller.py) · [回归测试](../tests/test_agent_loop.py)

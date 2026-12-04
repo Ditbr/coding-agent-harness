@@ -72,6 +72,8 @@ uv venv && source .venv/bin/activate
 uv pip install -e ".[all]"
 ```
 
+批跑可在本地 `.env` 中用 `LLM_API_KEYS` 配置多个 Key，支持逗号、分号或换行分隔。`LLM_API_KEY` 仍可用于单 Key 配置，两者并存时合并去重。批跑按任务绑定 Key，分别限流以复用网关缓存，硬熔断后将任务永久重绑到可用 Key。日志会脱敏所有配置的 Key。[多 Key 实现与验收](docs/week4-fix.md#fix-052)
+
 ## Week 1 SWE-bench 冒烟
 
 固定数据来自 SWE-bench Verified 的指定修订。30 题按仓库和难度分层，5 题冒烟集跨 5 个仓库，且都属于 30 题集合。运行 `python scripts/sample_swebench.py` 可以校验固定文件。 [SWE-bench Verified](https://huggingface.co/datasets/SWE-bench/SWE-bench_Verified/tree/78f471bf655a3137b2e8a75af1501690ec009ec3)
@@ -141,11 +143,17 @@ Week 2 冻结 30 题的 Gold 对照为 **26/30（86.7%）**，首轮 20 步 V0.1
 
 Week 3 保留冻结 30 题的主指标，并使用新版网络噪声审计统一计算 26 题去噪子集。完成零泄露工作树门禁、根因级 Harness 优化、Day 3 全前缀高缓存实验（`HARNESS_KEEP_RECENT_OBSERVATIONS=0`，单路 **22/30 = 73.3% / 去噪 21/26 = 80.8% / 缓存 97.68% / 总成本 ¥8.02**）、按需 `get_repo_map`、只读 Explorer Subagent 与 Day 6 **Best-of-3 双门禁 4 级 Verifier + 零泄露 LLM Diff Reviewer** 后，同模型（`deepseek-flash`）30 题全量官方 Pass@1 达到 **`24/30（80.0%）`**，26 题去噪子集达 **`23/26（88.5%）`**（较全前缀单路 `+2/-0` 零退化、0 空补丁、0 基础设施失败、100% 打满三池干净 Oracle 上限）。 [项目进展](docs/progress.md#week-3-day-4--day-6--模块重构explorer双门禁-verifier-与执行面提速截至-2026-11-30) · [Week 3 修复台账](docs/week3-fix.md) · [执行计划](plan.md) · [问题台账](fix.md)
 
+## Week 4 · 50 题零噪声消融与跨模型评测
+
+50 道锁定 SWE-bench Verified 题通过离线对照，Gold **50/50**、Empty **0/50**，外网失败与超时均为 0。`deepseek-flash` 单路由 V0.1 的 **24/50** 经 V0.2 **25/50**、V0.3 **41/50** 升至 V0.4 Preflight 的 **44/50（88.0%）**。V0.5 零泄露归档回放将 Preflight 置首后，早停也达 **44/50**，后两路估算少采样 50%。[完整消融与 E1～E6](docs/week4-fix.md#fix-048)
+
+固定 V0.3 全前缀 Harness，`deepseek-flash`、`glm-5.3-flash`、`qwen3.8-reasoner` 分别通过 **41/50、38/50、35/50**。Qwen 首次通过 `sympy-14248`，同 Harness 并集 **46/50（92.0%）**，换入 DeepSeek V0.4 Preflight 后异构 Oracle 达 **47/50（94.0%）**，历史累计 **48/50（96.0%）**。[Week 4 开发日志](docs/devlog-week4.md) · [Day 6 报告](runs/week4/day6/report.md)
+
 ## 演进路线（8 周计划）
 
 - [x] **V0.0 基础框架**：EventStream + Local/Docker SandboxRuntime + 正交 ACI 工具 + ContextManager + AgentController + Eval 脚手架与全套单测
 - [x] **V0.1 Baseline**：接入 SWE-bench Verified 30 题子集与 Docker 评测闭环，产出 Baseline 分数
-- [ ] **V0.2 精准定位**：V0.1 Bad Case 归因（E1~E6）+ Tree-sitter & Personalized PageRank Repo Map 升级
-- [ ] **V0.3 长上下文与容错**：阈值自动 Compaction + Git Checkpoint/Rollback + 网关 Prompt Caching 降本验证
-- [ ] **V0.4 验证闭环与解耦**：Reproduce → Fix → Verify 门禁 + 只读 Explorer Subagent + 50 题完整消融表
+- [x] **V0.2 精准定位**：V0.1 Bad Case 归因（E1~E6）+ Tree-sitter & Personalized PageRank Repo Map 升级
+- [x] **V0.3 长上下文与容错**：阈值自动 Compaction + Git Checkpoint/Rollback + 网关 Prompt Caching 降本验证
+- [x] **V0.4 验证闭环与解耦**：Reproduce → Fix → Verify 门禁 + 只读 Explorer Subagent + 50 题完整消融表
 - [ ] **工程化**：异步并发沙箱队列 + GitHub Webhook / CI 自愈提 Draft PR + 轨迹回放看板
