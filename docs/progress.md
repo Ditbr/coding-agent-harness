@@ -1,8 +1,8 @@
 # Coding Agent Harness 项目进展报告
 
-> 更新日期：2026-12-02
+> 更新日期：2026-12-04
 >
-> 相关文档：[学习手册](coding-agent-study-guide.md) · [Week 1 计划](week1-plan.md) · [Week 1 开发日志](devlog-week1.md) · [Week 4 计划](week4-plan.md) · [Week 4 问题台账](week4-fix.md) · [技术笔记](../learn.md) · [验证与踩坑](../result.md)
+> 相关文档：[学习手册](coding-agent-study-guide.md) · [Week 1 计划](week1-plan.md) · [Week 1 开发日志](devlog-week1.md) · [Week 4 计划](week4-plan.md) · [Week 4 开发日志](devlog-week4.md) · [Week 4 问题台账](week4-fix.md) · [技术笔记](../learn.md) · [验证与踩坑](../result.md)
 
 ---
 
@@ -19,7 +19,8 @@
 | **Week 3 Day 6** | ✅ 已完成 | 双门禁 4 级分层 Verifier + 零泄露 LLM Diff Reviewer 全量官方冷评达 **`24/30（80.0%）` / 去噪 `23/26（88.5%）`**（`+2/-0`，0 空补丁，打满三池 Oracle，`archived` 亦达 `23/30`）；WSL2 扩容 `24C / 19.53 GiB` + 6 并发错峰排程（`319.6s`）+ Docker SDK 长连接并发。 |
 | **Week 3 Day 7** | ✅ 已完成 | 全功能 CLI（`solve` 全选项 + `--best-of K` + PageRank `repomap`）、Docker 启动指数退避自愈、GitHub Actions CI 与 [devlog-week2-3.md](devlog-week2-3.md)；全仓 **94 项单测全绿**。 |
 | **Week 4 Day 1–4** | ✅ 已完成 | 锁定 50 题零外网噪声 Verified 集（Gold `50/50`、Empty `0/50`）；单路严格单调演进：**V0.1 `24/50 (48.0%)`** → **V0.2 `25/50 (50.0%)`** → **V0.3 `41/50 (82.0%)`**（闭环 `FIX-033` `-43.9%`）→ **V0.4 Preflight Explorer 单路新高 `44/50 (88.0%)`**（新 24 题 `91.7%`，`+3/-0` vs V0.3、`+20/-0` vs V0.1，0 空补丁、0 循环、缓存 `95.26%`、¥16.06）。 |
-| **Week 4 Day 5** | ✅ 已收官 | V0.5 纯零泄露双轨归档完成（`FIX-044`/`046`/`047`/`048` 闭环）：原顺序双轨 `43/50`；**`V0.4 preflight` 置首后 `early` 达 `44/50（88.0%）`**（`+sympy-15875` 反超 `fixed` `43/50`），早停精确率 **`92.0%`**，总采样 `150 → 100`（后两路省 **`50.0%`** / ¥11.34），验证耗时 `26m02s` 持平 `fixed`；下一步推进 Day 6 跨模型评测。[消融矩阵](week4-fix.md#fix-048) |
+| **Week 4 Day 5** | ✅ 已收官 | V0.5 纯零泄露双轨归档完成（`FIX-044`/`046`/`047`/`048` 闭环）：原顺序双轨 `43/50`；**`V0.4 preflight` 置首后 `early` 达 `44/50（88.0%）`**（`+sympy-15875` 反超 `fixed` `43/50`），早停精确率 **`92.0%`**，总采样 `150 → 100`（后两路省 **`50.0%`** / ¥11.34），验证耗时 `26m02s` 持平 `fixed`。[消融矩阵](week4-fix.md#fix-048) |
+| **Week 4 Day 6–7** | ✅ 已收官 | 同 Harness 三档 V0.3 单路通过数为 **41 / 38 / 35（各 50 题）**，异构 Oracle **47/50（94.0%）**，历史累计 **48/50（96.0%）**。完成 `FIX-050`～`053`，全仓 **142 passed, 36 subtests passed**。[Day 6 复盘](week4-fix.md#day6-review) |
 
 ---
 
@@ -238,7 +239,7 @@ v2 的官方通过数少了一题。Matplotlib 从通过变为未通过，pytest
 
 ---
 
-## 五、Week 4 · 50 题零噪声基准与 V0.1 → V0.4 阶段突破（截至 2026-12-02）
+## 五、Week 4 · 50 题零噪声基准、消融与异构模型收官（截至 2026-12-04）
 
 1. **50 题零外网噪声 Verified 集锁定**：[data/swebench_verified_50.jsonl](../data/swebench_verified_50.jsonl)（SHA-256 `881e44a5...`）保留 Week 3 全部 26 道干净题 + 跨 8 仓库新增 24 题，离线 `--network none` 校验达成 **Gold `50/50（100%）`、Empty `0/50（0%）`、0 超时、0 外网噪声**。
 2. **50 题 V0.1 → V0.4 单路演进对照（同模型 `deepseek-flash`，统一 CNY 费率 `2.0 / 0.2 / 2.0`）**：
@@ -254,5 +255,45 @@ v2 的官方通过数少了一题。Matplotlib 从通过变为未通过，pytest
 - **核心实证结论**（完整归因与剩余 6 题收口见 [docs/week4-fix.md](week4-fix.md)）：
   - **V0.2 缓存与成本收益**：全前缀 0 遮蔽使缓存命中率从 `60.5%` 跃升至 **`96.4%–96.8%`**，总成本降 **30%–34%**；但关思考下仍有 `75.1%` 盲调步数与 `9–12` 例零编辑 `loop_detected`，两轮精确停在 `25/50 (50.0%)`；
   - **V0.3 断层跃升与 `FIX-033` 闭环**：开启 `--thinking enabled` + 按需 `get_repo_map`（2/2 PASS）+ 65K 语义压缩后，较 V0.1 **`+17/-0`** 达 `41/50 (82.0%)`，`loop_detected` 清零、49 份非空补丁 0 P2P 回归，旧 26 题同题集 `run_command` 累计耗时降至 **`1,799.4s`（-43.9%）**；
-  - **V0.4 Preflight Explorer 单路再创新高 `44/50 (88.0%)`**：50/50 全部产出合法只读定位报告（仅耗 ¥1.31 / ¥0.026 题），主 Agent `search_code` 腰斩 `-51.2%`、`finished` 升至 `43/50`、空补丁与死循环双双归零；较 V0.3 **`+3/-0`**（翻盘 `django-13401`、`sklearn-25102`、`sympy-15875`，较 V0.1 **`+20/-0`**），4 仓库 100% 满贯（`sklearn` 8/8、`astropy` 3/3、`xarray` 3/3、`requests` 1/1），另 4 仓均达 `87.5%`，总费用仅增 ¥1.50（边际 ¥0.50/题）；
-  - **下一步冲刺**：`V0.1..V0.4` 全并集 Oracle 已达 **`45/50 (90.0%)`**，接下来进入 Day 5 推进 **V0.5 Best-of-3**（复用 V0.4 + V0.3 + 补 1 路差异化采样 + 零泄露双门禁与 `--early-exit` 闭环 `FIX-035`）。
+  - **V0.4 Preflight Explorer 单路再创新高 `44/50 (88.0%)`**：50/50 全部产出合法只读定位报告（仅耗 ¥1.31 / ¥0.026 题），主 Agent `search_code` 腰斩 `-51.2%`、`finished` 升至 `43/50`、空补丁与死循环双双归零；较 V0.3 **`+3/-0`**（翻盘 `django-13401`、`sklearn-25102`、`sympy-15875`，较 V0.1 **`+20/-0`**），4 仓库 100% 满贯（`sklearn` 8/8、`astropy` 3/3、`xarray` 3/3、`requests` 1/1），另 4 仓均达 `87.5%`，总费用仅增 ¥1.50（边际 ¥0.50/题）。
+
+### Day 5 · V0.5 零泄露双轨验收
+
+`FIX-044` 切断复现制备的 Gold 过滤，以公开 issue 和干净基线制备 35 条复现，50 题全部纳入官方评分。原顺序 `fixed` 与 `early` 同为 `43/50（86.0%）`，通过集合一致。`FIX-046` 将 V0.4 Preflight 置首后，`fixed` 仍为 `43/50`，`early` 达 **`44/50（88.0%）`**，额外通过 `sympy-15875`。早停精确率 `23/25（92.0%）`，总采样 `150 → 100`，后两路省 `50.0%`，估算采样费省 `¥11.34`。早停验证耗时 `26m02s`，全量为 `25m33s`。[原顺序回放](../runs/week4/day5/zero-leakage/result.json) · [Preflight 首路回放](../runs/week4/day5/zero-leakage-preflight-first/result.json)
+
+[完整消融与 E1～E6](week4-fix.md#fix-048)
+
+### Day 6 · 同 Harness 三档模型与异构 Oracle
+
+三档主比较固定 V0.3 全前缀 Harness。每百万未缓存输入、缓存输入、输出 Token 的统一费率为 `¥2 / ¥0.2 / ¥2`。[Day 6 报告](../runs/week4/day6/report.md) · [结构化报告](../runs/week4/day6/report.json)
+
+| 模型 / 配置 | Pass@1 | 旧 26 题 | 新 24 题 | 空补丁 | finished / max_steps / loop | 均步 | 缓存 | 费用 | 每通过一题 | P2P 失败项 |
+| :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| `deepseek-flash` V0.3（复用基线） | 41/50 (82.0%) | 20/26 (76.9%) | 21/24 (87.5%) | 1 | 36 / 14 / 0 | 30.20 | 95.8% | ¥14.56 | ¥0.355 | 0 |
+| `glm-5.3-flash` V0.3 | 38/50 (76.0%) | 20/26 (76.9%) | 18/24 (75.0%) | 0 | 42 / 8 / 0 | 29.66 | 93.2% | ¥17.57 | ¥0.462 | 0 |
+| `qwen3.8-reasoner` V0.3（正式重跑） | 35/50 (70.0%) | 17/26 (65.4%) | 18/24 (75.0%) | 9 | 39 / 3 / 8 | 25.90 | 45.0% | ¥47.99 | ¥1.371 | 0 |
+| `deepseek-flash` V0.4 Preflight（对照） | 44/50 (88.0%) | 22/26 (84.6%) | 22/24 (91.7%) | 0 | 43 / 7 / 0 | 29.34 | 95.3% | ¥16.06 | ¥0.365 | 1 |
+
+V0.4 对照的 1 项 P2P 失败来自未通过的 `sphinx-doc__sphinx-8056`。三条 V0.3 支路均为 0 P2P 回归。[V0.4 官方评分](../runs/week4/day3/v04-preflight-20261202-090116/score/summary.json)
+
+`hard5-qwen3.8-reasoner` 先导得 `0/5`。其中 `sympy__sympy-14248` 首次实现 F2P `2/2`，距通过仅差 1 项 P2P，并暴露了 [FIX-050](week4-fix.md#fix-050) 的回放问题。按 Day 6 决策跳过 `smart/reasoning`，未调用。[先导评分](../runs/week4/day6/hard5-qwen3.8-reasoner/score/summary.json)
+
+修复 [FIX-051](week4-fix.md#fix-051) 后，Qwen 正式重跑墙钟 `7134.58s`（约 `1h 59m`），较 `previous-m2zd8cy9` 的 `31/50（62.0%）` 升至 `35/50（70.0%）`，通过集合 `+9/-5`，净增 4 题。Qwen 首次正式通过 [FIX-022](week4-fix.md#fix-022) 的 `sympy__sympy-14248`，同时通过 `pytest-dev__pytest-7324` 和 `sphinx-doc__sphinx-8056`。GLM 相对 DeepSeek 额外通过 `sphinx-8056`，与 Qwen 各自把 Sphinx 提升至 `2/3（66.7%）`。[修复前评分](../runs/week4/day6/v03-qwen3.8-reasoner-50/previous-m2zd8cy9/score/summary.json) · [正式 Qwen 评分](../runs/week4/day6/v03-qwen3.8-reasoner-50/score/summary.json) · [正式 GLM 评分](../runs/week4/day6/v03-glm-5.3-flash-50/score/summary.json)
+
+| 并集口径 | 覆盖 |
+| :--- | ---: |
+| 同 Harness · DeepSeek V0.3 ∪ GLM V0.3 ∪ Qwen V0.3 | **46/50 (92.0%)** |
+| 换入 Preflight · DeepSeek V0.4 ∪ GLM V0.3 ∪ Qwen V0.3 | **47/50 (94.0%)** |
+| 历史累计 · 纳入上周与本周运行，含 V0.2 Core | **48/50 (96.0%)** |
+
+在 `47/50` 三支路并集里，Qwen 独有 `sympy__sympy-14248` 和 `pytest-dev__pytest-7324`，GLM 与 Qwen 共同补上 `sphinx-doc__sphinx-8056`。V0.2 Core 曾通过 `django__django-13212`，将历史覆盖推至 `48/50`。历史仅余 `matplotlib__matplotlib-26466` 与 `sphinx-doc__sphinx-9229`，加上 `django-13212` 的稳定解共 3 题，留待更强推理模型。Oracle 按已通过题目取并集，线上异构候选选择仍待实测。[V0.2 Core 评分](../runs/week4/day3/v02-core-score/summary.json)
+
+### Day 7 · 工程加固与下周衔接
+
+- [FIX-042](week4-fix.md#fix-042) 完成 Python 批跑编排和 19 项离线单测，支持 SHA-256 校验、`fcntl.flock` 互斥、`--resume`、`--force` 归档和全量脱敏。
+- [FIX-050](week4-fix.md#fix-050) 清洗畸形回放参数，合法 JSON 逐字节保留，并限制脱敏的 HTTP 4xx 摘要为 400 字符，防止 Qwen/LiteLLM 回放触发 HTTP 400。
+- [FIX-051](week4-fix.md#fix-051) 定位并恢复 USTC 网关吞掉的 `edit_file` 参数尾括号。修复前归档评分轨迹的错误率为 `228/249（91.6%）`，重跑目录全部保留轨迹为 `2/77（2.6%）`，正式评分从 `31/50` 升至 `35/50`。
+- [FIX-052](week4-fix.md#fix-052) 落地多 Key 任务级强亲和、独立限流桶、硬熔断后永久重绑和全 Key 脱敏。工程验收记录中，正常强亲和路径的跨 Key 缓存丢失为 `0%`，8 并发提速 `2.2×`。
+- [FIX-053](week4-fix.md#fix-053) 连续 3 次无工具 `finish_reason="length"` 截断后熔断并保留工作区 diff，终止 Qwen 的 16K 思考过载循环。
+
+全仓测试从 Week 3 封板的 **95 passed** 增至 **142 passed, 36 subtests passed**。Week 5 承接异步沙箱池、资源预算与清理、隧道健康恢复、轨迹回放和消融看板，同时追踪真实线上早停成本（`FIX-035`）、验证性能（`FIX-045`）、执行面限时（`FIX-041`）及剩余硬题与补测（`FIX-022`、`FIX-043`、`FIX-049`）。[Week 5 计划](week5-plan.md)

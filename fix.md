@@ -1,7 +1,7 @@
 # Coding Agent Harness 待解决问题清单（Fix Log）
 
 > 本文档作为项目**长期维护的问题追踪与修复台账**，统一记录开发、评测、远端算力与 Harness 迭代过程中发现的所有待解决问题。
-> 关联文档：[README.md](README.md) · [learn.md](learn.md) · [result.md](result.md) · [docs/devlog-week1.md](docs/devlog-week1.md) · [docs/week3-fix.md](docs/week3-fix.md) · [docs/week4-fix.md](docs/week4-fix.md)
+> 关联文档：[README.md](README.md) · [learn.md](learn.md) · [result.md](result.md) · [docs/devlog-week1.md](docs/devlog-week1.md) · [docs/week3-fix.md](docs/week3-fix.md) · [docs/week4-fix.md](docs/week4-fix.md) · [Week 4 开发日志](docs/devlog-week4.md)
 
 ---
 
@@ -43,7 +43,7 @@
 | [FIX-019](#fix-019) | P1 | Harness / Context | `DONE` | Week 3 Day 5 | 18K 压缩 30 题实测 10/30（证实规则压缩失忆）；改用非破坏性全前缀窗口使缓存达 97.68% 且 Pass@1 达 22/30 |
 | [FIX-020](docs/week3-fix.md#fix-020) | P1 | Eval / Reporting | `DONE` | Week 3 Day 3 收口 | 已知噪声题超时单独列出，干净题评测中断仍阻塞验收 |
 | [FIX-021](docs/week3-fix.md#fix-021) | P1 | Harness / Context | `DONE` | Week 3 Day 4 | 默认保留完整前缀，45K 时可选语义压缩并保留最近六轮 |
-| [FIX-022](docs/week3-fix.md#fix-022) | P2 | Harness / Core | `TODO` | Week 4 | Day 6 已攻克 `pytest-10356` 与 `pytest-7324`（达 24/30 · 去噪 23/26 = 88.5%）；最后 3 道隐式跨类硬骨头（`django-13212`/`matplotlib-26466`/`sympy-14248`）转入 Week 4 强推理跨模型攻坚 |
+| [FIX-022](docs/week4-fix.md#fix-022) | P2 | Harness / Core | `IN_PROGRESS` | Week 4 Day 6–7 / Week 5 | `qwen3.8-reasoner` 首次正式攻克 `sympy-14248`；剩余 `django-13212` 稳定解与 `matplotlib-26466` |
 | [FIX-023](docs/week3-fix.md#fix-023) | P0 | Harness / Context | `DONE` | Week 3 Day 4 收口 | 语义压缩新增 6 轮冷却、旧段 25% 缩减门禁与 65K 安全阀；`sklearn-25102` 压缩 19→2 次、缓存 34.1%→84.8% 并与 `django-13794` 双双恢复 PASS |
 | [FIX-024](docs/week3-fix.md#fix-024) | P1 | Harness / Controller | `DONE` | Week 3 Day 4 收口 | 空文本零工具 `stop` 响应自动纠偏；`pytest-7324` 消除第 5 步空补丁早退（32 步正常产出补丁，缓存 94.7%） |
 | [FIX-025](docs/week3-fix.md#fix-025) | P2 | Harness / RepoMap | `DONE` | Week 3 Day 4 收口 | 强化 `get_repo_map` 基类/多子类场景引导，复验中 `sklearn-25102` 主动调用并通过（触发率 1/4） |
@@ -58,19 +58,23 @@
 | [FIX-034](docs/week3-fix.md#fix-034) | P2 | Harness / Runtime | `DONE` | Week 3 Day 7 / Week 5 | Docker SDK 连接复用及同轮只读并发已验证，五文件隧道读取 5.084s → 0.722s |
 | [FIX-035](docs/week3-fix.md#fix-035) | P2 | Eval / Best-of-K | `IN_PROGRESS` | Week 3 Day 6 收口 / Week 4 | 50 题归档回放双轨 `43/50` 且通过集合一致，总采样省 `32.0%`、估算采样费省 `26.1%`，待线上成本验收 |
 | [FIX-036](docs/week3-fix.md#fix-036) | P0 | Harness / Verification | `DONE` | Week 3 Day 6 收口 | 4 级排序非空兜底 + 零泄露 LLM Diff Reviewer 全量官方冷评验收通过：`archived` **23/30（22/26）**、`preflight-all` **24/30（23/26 = 88.5%，`+2/-0`）**，0 空补丁、打满三池 Oracle |
-| [FIX-037](docs/week4-fix.md#fix-037) | P1 | Eval / Ablation | `DONE` | Week 4 Day 3–5 | V0.1→V0.5 同题集消融已归档（`24 → 25 → 41 → 44 → 43 / 50`），V0.3 达到旧题通过数、循环与缓存目标 |
+| [FIX-037](docs/week4-fix.md#fix-037) | P1 | Eval / Ablation | `DONE` | Week 4 Day 3–5 | V0.1→V0.5 同题集消融已归档（`24 → 25 → 41 → 44 → 44 / 50`，V0.5 取 Preflight 首路早停轨），V0.3 达到旧题通过数、循环与缓存目标 |
 | [FIX-038](docs/week4-fix.md#fix-038) | P1 | Harness / Runtime | `IN_PROGRESS` | Week 4 Day 3 / Week 5 | 生成侧仓库错峰落地后，两轮 V0.2、V0.3、V0.4 共 4 轮 50 题生成及 6 并发官方评分均 0 重试、0 基础设施失败；远端隧道熔断与沙箱池待 Week 5 根治 |
 | [FIX-039](docs/week4-fix.md#fix-039) | P2 | Infra / Repo | `DONE` | Week 4 Day 2 收口 | 两个镜像包清理释放 6.21 GB，Day 1 目录降至 49.73 MB，50 题数据权限及校验和已验证 |
 | [FIX-040](docs/week4-fix.md#fix-040) | P2 | Eval / Billing & Config | `DONE` | Week 4 Day 2 收口 | 批跑日志按配置汇率显示 CNY，`.env.example` 默认启用思考，自定义汇率回归测试通过 |
 | [FIX-041](docs/week4-fix.md#fix-041) | P2 | Harness / ACI | `TODO` | Week 5（消融后） | `run_command` 缺少单条命令硬超时封顶，V0.3/V0.4 偶发 `576s~600s` 长尾拖慢整批墙钟；Week 5 补齐可配置 `max_command_timeout_seconds` |
-| [FIX-042](docs/week4-fix.md#fix-042) | P2 | Eval / Infra | `TODO` | Week 4 Day 5 / Week 5 | `scripts/run_week4_day3.sh` 运行中原地编辑触发 Bash 偏移错读（`line 93: isabled: command not found`）中断于 V0.3 前；统一改用冻结快照脚本或 Python 编排入口 |
-| [FIX-043](docs/week4-fix.md#fix-043) | P2 | Harness / Core | `TODO` | Week 4 Day 5–6 | `sphinx-8056` 已有官方可通过候选，V0.5 零泄露重放未选中，见 `FIX-047`。`sphinx-9229` 待 Day 6 验证 |
+| [FIX-042](docs/week4-fix.md#fix-042) | P2 | Eval / Infra | `DONE` | Week 4 Day 6 | Python 编排器及 19 项离线单测已落地，覆盖 SHA-256、`fcntl.flock`、`--resume`、`--force` 归档与全量脱敏 |
+| [FIX-043](docs/week4-fix.md#fix-043) | P2 | Harness / Core | `IN_PROGRESS` | Week 4 Day 6 / Week 5 | `glm-5.3-flash` 与 `qwen3.8-reasoner` 各自单路攻克 `sphinx-8056`，均达 `2/3（66.7%）`；仅余 `sphinx-9229` |
 | [FIX-044](docs/week4-fix.md#fix-044) | P0 | Eval / Integrity | `DONE` | Week 4 Day 5 收口 | 已彻底切断 Gold 过滤并补全防泄露单测（100 passed）；纯零泄露归档三池双轨重放完成（`fixed = early = 43/50 = 86.0%`，后两路省 48% 采样 / ¥11.34） |
 | [FIX-045](docs/week4-fix.md#fix-045) | P1 | Eval / Best-of-K | `IN_PROGRESS` | Week 4 Day 5 收口 / Week 5 | 缓存（含不固化瞬时 `runtime_error`）及单测完成；`V0.4` 置首 `early` 验证 `26m02s` 基本持平 `fixed` `25m33s`（`+29s`），待同输入性能封板 |
 | [FIX-046](docs/week4-fix.md#fix-046) | P1 | Eval / Best-of-K | `DONE` | Week 4 Day 5 收口 | `V0.4 preflight` 置首纯零泄露双轨完成：`fixed` `43/50`、**`early` 跃升至 `44/50（88.0%）`**（`+sympy-15875`），早停精确率 `92.0%`，后两路省 `50.0%` 采样 / ¥11.34 |
 | [FIX-047](docs/week4-fix.md#fix-047) | P1 | Harness / Verification | `DONE` | Week 4 Day 5 收口 / Week 5 | Napoleon 回归模块匹配通过，Windows 定向验证将 `fullprefix-2` 提至 Tier 1，Reviewer 选中该补丁 |
 | [FIX-048](docs/week4-fix.md#fix-048) | P2 | Repo / Git | `DONE` | Week 4 Day 5 收口 | 50 题消融与 E1～E6 已归档，`FIX-037` 完成，100 passed / Ruff 全绿并拆分提交同步 GitHub 与 Gitee |
 | [FIX-049](docs/week4-fix.md#fix-049) | P2 | Eval / Ablation | `TODO` | Week 4 Day 5 收口 / Day 6 | 待补测：V0.4 Preflight 目前仅有单次 `temp=0.0`（`44/50`），补充 `V0.4 preflight (temp=0.4)` 采样或对 V0.4 剩余 6 题定向补测，验证 `2 preflight + 1 fullprefix` 组合冲击 `46~47/50` 与同构方差基线 |
+| [FIX-050](docs/week4-fix.md#fix-050) | P0 | Harness / Context | `DONE` | Week 4 Day 6 | 清洗畸形工具参数回放，合法 JSON 逐字节保留；HTTP 4xx 响应摘要脱敏并限制为 400 字符 |
+| [FIX-051](docs/week4-fix.md#fix-051) | P0 | Harness / LLM | `DONE` | Week 4 Day 6 | 修复 Qwen 工具参数末尾丢失的 `}`，`edit_file` 错误率 `91.6% → 2.6%`；通过数 `31/50 → 35/50`，正式结果 0 P2P 回归 |
+| [FIX-052](docs/week4-fix.md#fix-052) | P1 | Harness / LLM | `DONE` | Week 4 Day 6 | 多 API Key 任务级强亲和与独立限流桶，支持硬熔断后永久重绑和全 Key 脱敏 |
+| [FIX-053](docs/week4-fix.md#fix-053) | P1 | Harness / Controller | `DONE` | Week 4 Day 6 | 连续 3 次无工具 `finish_reason="length"` 时熔断，保留工作区 diff |
 
 ---
 
@@ -114,7 +118,7 @@
 - **相关位置**：`src/harness/runtime/docker.py`（L72–L139）
 - **现象与证据**：
   - `scripts/run_swebench_eval.py` 已针对 `DOCKER_HOST` 包含 `127.0.0.1/localhost` 自动注入 `NO_PROXY` / `no_proxy`；
-  - 但 `DockerSandboxRuntime` 直接通过 `subprocess.run(["docker", ...])` 调用 CLI，未自动注入 `NO_PROXY`。当宿主终端开启 HTTP/SOCKS 代理并指向 `win-docker`（`tcp://127.0.0.1:23750`）时，容易被代理劫持导致容器启动或 `exec` 失败。
+  - 但 `DockerSandboxRuntime` 直接通过 `subprocess.run(["docker", ...])` 调用 CLI，未自动注入 `NO_PROXY`。当宿主终端开启 HTTP/SOCKS 代理并指向远端 Docker 的本地隧道（`tcp://127.0.0.1:23750`）时，容易被代理劫持导致容器启动或 `exec` 失败。
 - **建议修复**：
   - 在 `DockerSandboxRuntime` 封装统一的 `_docker_env()`，确保传给 `docker` 子进程的环境变量中包含 `NO_PROXY=127.0.0.1,localhost,...` 与 `no_proxy=...`（保留原有值不覆盖），并补充单元测试。
 - **验收标准**：宿主设置 `HTTP_PROXY` / `ALL_PROXY` 环境变量时，通过本地回环隧道运行 `run_agent_batch.py` 不受代理干扰。
@@ -250,7 +254,7 @@
 - **现象与证据**：
   - 此前 `controls-audit.json` 仅将 3 道 `requests` 题标记为外网噪声（`psf__requests-1724`、`1766`、`2317`）。
   - 修复 `PIP_NO_BUILD_ISOLATION` 后重跑 30 题 Gold（`runs/week2/gold-30-offline-pip/summary.json`）取得 **26/30（86.7%）**、0 评测超时、0 评测错误。未通过的 4 题都来自 Requests。
-  - `psf__requests-2931` 的目标用例 `test_binary_put` 通过，两个 P2P 超时用例在私有地址 `10.255.255.1` 上收到了 `ReadTimeout`。这是测试路由行为差异。 [逐题 Gold](runs/week2/gold-30-offline-pip/instances/psf__requests-2931.json)
+  - `psf__requests-2931` 的目标用例 `test_binary_put` 通过，两个 P2P 超时用例访问私有地址时收到了 `ReadTimeout`。这是测试路由行为差异。 [逐题 Gold](runs/week2/gold-30-offline-pip/instances/psf__requests-2931.json)
 - **建议修复**：
   1. 复核 `psf__requests-2931` 的测试日志，区分公网服务故障和私有地址路由造成的测试失败。
   2. 基于 `gold-30-offline-pip` 和最新 Empty 对照重跑 `scripts/audit_swebench_controls.py`，产出新版 `controls-audit.json` 作为后续 36 步基线与消融组的统一 `--noise-audit` 输入。
@@ -392,7 +396,7 @@
 
 > 为避免总台账单文件过长，自 Week 3 起各阶段新增问题详情按周独立维护，并在本文档顶部「问题总览」保持全量双向锚点索引：
 > - **Week 3 问题详情（`FIX-020` ~ `FIX-036`）**：见 [docs/week3-fix.md](docs/week3-fix.md)
-> - **Week 4 问题详情（`FIX-037` ~ `FIX-049`，含跨周承接项状态）**：见 [docs/week4-fix.md](docs/week4-fix.md)
+> - **Week 4 问题详情（`FIX-037` ~ `FIX-053`，含跨周承接项状态）**：见 [docs/week4-fix.md](docs/week4-fix.md)
 
 ---
 

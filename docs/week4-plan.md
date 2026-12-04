@@ -1,17 +1,21 @@
 # Week 4（第四阶段）执行计划：50 题零外网噪声 Verified 基准、完整消融曲线与跨模型横向评测
 
-> 本阶段目标（最高完整度版）：**构建 50 题 100% Gold / 0% Empty 严格零外网噪声 Verified 基准集 → 跑齐 V0.1→V0.5 完整 50 题配置对照矩阵 → 完成 3 档异构模型横向评测与重型推理攻坚（闭环 `FIX-022`、`FIX-033`、`FIX-035`）**。
+> 更新日期 2026-12-04
 >
-> 关联文档：[总执行计划](../plan.md) · [Week 4 问题台账](week4-fix.md) · [Week 3 计划](week3-plan.md) · [Week 2–3 复盘](devlog-week2-3.md) · [项目进展](progress.md) · [全局问题台账](../fix.md)
+> 本阶段目标（最高完整度版）：**构建 50 题 100% Gold / 0% Empty 严格零外网噪声 Verified 基准集 → 跑齐 V0.1→V0.5 完整 50 题配置对照矩阵 → 完成 3 档异构模型横向评测与重型推理攻坚（完成 `FIX-033` 验收，推进 `FIX-022`、`FIX-035`）**。
+>
+> 关联文档：[总执行计划](../plan.md) · [Week 4 问题台账](week4-fix.md) · [Week 4 开发日志](devlog-week4.md) · [Week 3 计划](week3-plan.md) · [Week 2–3 复盘](devlog-week2-3.md) · [项目进展](progress.md) · [全局问题台账](../fix.md)
 
 ---
 
 ## 一、本阶段验收标准（Definition of Done）
 
-- [x] **50 题零外网噪声基准集锁定**：产出 `data/swebench_verified_50.jsonl` 与 SHA-256 锁定清单，在远端 `win-docker`（`24T / 19.53 GiB` + 6 并发错峰）完成离线前置验证——**Gold `50/50（100.0%）`、Empty `0/50（0.0%）`、0 外网噪声、0 超时**。
+- [x] **50 题零外网噪声基准集锁定**：产出 `data/swebench_verified_50.jsonl` 与 SHA-256 锁定清单，在远端 Docker（`24T / 19.53 GiB` + 6 并发错峰）完成离线前置验证——**Gold `50/50（100.0%）`、Empty `0/50（0.0%）`、0 外网噪声、0 超时**。
 - [x] **50 题 V0.1 → V0.5 完整消融矩阵**。已汇总同一题集的 Pass@1、E1～E6、步数、Token、缓存及统一费率下的采样成本。[消融矩阵](week4-fix.md#fix-048)
-- [ ] **跨周效率与早停验收（闭环 `FIX-033`、`FIX-035`）**：在 50 题基准上量化验证 Prompt 验证范围收紧（`run_command` 耗时降幅 ≥ 30% 且零回归不退化）与 Best-of-3 `--early-exit`（采样量/成本下降 30%~50% 且官方 Pass@1 持平）。
-- [ ] **跨模型横向评测与硬骨头攻坚（闭环 `FIX-022`）**：同 Harness（V0.3 全前缀）横向评测 **`deepseek-flash`** vs **`glm-5.3-flash`** vs **`qwen3.8-reasoner`**（及可选 `smart/reasoning` 定向攻坚 `django-13212`、`matplotlib-26466`、`sympy-14248`），产出「模型能力 × Harness 增益」二维对照表与 `docs/devlog-week4.md`。
+- [x] **验证范围收紧验收**。旧 26 题同题集 `run_command` 累计耗时下降 `43.9%`，V0.3 50 题 0 P2P 回归，`FIX-033` 已完成。[验收记录](week4-fix.md#v03-review)
+- [x] **Best-of-3 零泄露归档回放**。Preflight 首路 `early` 达 `44/50（88.0%）`，后两路省 `50.0%` 采样。[早停回放](../runs/week4/day5/zero-leakage-preflight-first/result.json)
+- [x] **跨模型横向评测与定向攻坚**。三档 V0.3 全前缀 50 题矩阵已归档，Qwen 正式首破 `sympy-14248`，异构 Oracle 达 `47/50（94.0%）`。[Day 6 报告](../runs/week4/day6/report.md)
+- [ ] **Week 5 承接**。实测真实线上早停成本（`FIX-035`），继续攻坚 `FIX-022`、`FIX-043` 剩余题目。[Week 5 计划](week5-plan.md)
 
 ---
 
@@ -25,7 +29,7 @@
 - [x] **升级采样脚本（`scripts/sample_swebench.py --week4`）**：
   - 保留 Week 3 已验证的 **26 道干净题**（自动剔除 `psf__requests-1724 / 1766 / 2317 / 2931` 4 道外网依赖题）；
   - 按仓库分层新增 **24 道候选 Verified 题目**（覆盖 `django`、`matplotlib`、`pytest`、`scikit-learn`、`sympy` 及 `astropy`/`sphinx`/`xarray` 等主流仓库），优先选取无外网依赖用例。
-- [x] **远端 `win-docker` 镜像拉取与双对照硬门槛校验**：
+- [x] **远端 Docker 镜像拉取与双对照硬门槛校验**：
   - 使用 `scripts/pull_images.py` 拉齐新增 24 个 `linux/amd64` 镜像至 Windows 独立数据盘；
   - 使用 `scripts/run_swebench_eval.py --workers 6 --network none` 对全部 50 题跑 **Gold** 与 **Empty** 校验；若有任一题未达 Gold PASS 或 Empty FAIL，按固定随机种子顺序替补并重验，直至 **Gold 50/50（100%）且 Empty 0/50（0%）**；
   - 锁定 `data/swebench_verified_50.jsonl` 校验和并归档 `runs/week4/day1/controls-50.json`。
@@ -49,28 +53,23 @@
 
 ### Day 5：50 题 Best-of-3 双门禁 + LLM Diff Reviewer 与早停验收（V0.5）
 
-2026-12-02 已启动。复用 V0.3 与 V0.4 各 50 份预测，以 `temperature=0.4` 补采第二路 full-prefix，同时准备独立复现。 [批跑入口](../scripts/run_week4_day5.sh) · [后台日志](../runs/week4/day5/run.log)
+2026-12-02 已完成归档回放。复用 V0.3 与 V0.4 各 50 份预测，以 `temperature=0.4` 补采第二路 full-prefix，同时准备独立复现。 [批跑入口](../scripts/run_week4_day5.sh) · [后台日志](../runs/week4/day5/run.log)
 
 - [x] **零泄露复现制备**。以公开 issue 及干净基线为依据导出 35 条复现，50 题全部纳入官方评分。归档三池双轨重放完成，`FIX-044` 已验收。[修复与结果](week4-fix.md#fix-044)
-- [ ] **V0.5 Best-of-3 全量 vs `--early-exit` 双轨验收（闭环 `FIX-035`）**：
+- [x] **V0.5 Best-of-3 全量和 `--early-exit` 归档双轨验收**。
   - 使用 `scripts/run_best_of_k.py --llm-reviewer` 完成 50 题 3 路采样（2 路 `fullprefix` + 1 路 `preflight`）、双门禁 4 级分层筛选与 6 并发错峰官方评分；
   - 用同一批归档候选回放 `--early-exit`，仅双门禁都通过的题可提前停止。报告估算可省采样量、候选生成成本以及两轨官评分数与逐题通过差异；真实线上早停费用另计。
-  - 已完成两套纯零泄露归档回放对照：① 原顺序双轨均为 `43/50`（后两路省 `48.0%` 采样）；② **`V0.4 preflight` 置首（闭环 `FIX-046`）** 中 `fixed` 为 `43/50`、**`early` 跃升至 `44/50（88.0%）`**（`+sympy-15875` 反超 `fixed` `+1/-0`，早停精确率 **`92.0%`**，后两路省 **`50.0%`** 采样 / ¥11.34，验证耗时 `26m02s` 持平 `fixed`）。`FIX-035` 仅余真实线上早停成本验收。[原顺序结果](../runs/week4/day5/zero-leakage/result.json) · [Preflight 首路结果](../runs/week4/day5/zero-leakage-preflight-first/result.json)
+  - 已完成两套纯零泄露归档回放对照：① 原顺序双轨均为 `43/50`（后两路省 `48.0%` 采样）；② **`V0.4 preflight` 置首（闭环 `FIX-046`）** 中 `fixed` 为 `43/50`、**`early` 跃升至 `44/50（88.0%）`**（`+sympy-15875` 反超 `fixed` `+1/-0`，早停精确率 **`92.0%`**，后两路省 **`50.0%`** 采样 / ¥11.34，验证耗时 `26m02s`，`fixed` 为 `25m33s`）。`FIX-035` 仅余真实线上早停成本验收。[原顺序结果](../runs/week4/day5/zero-leakage/result.json) · [Preflight 首路结果](../runs/week4/day5/zero-leakage-preflight-first/result.json)
 - [x] **生成 50 题完整 V0.1→V0.5 消融报告**。已归档版本总表和 E1～E6 分布。[消融矩阵](week4-fix.md#fix-048)
 
 ---
 
 ### Day 6–7：3 档异构模型横向评测、硬骨头攻坚与 Week 4 复盘
 
-- [ ] **重型推理模型攻坚最后 3 道 Week 3 硬骨头（闭环 `FIX-022`）**：
-  - 在严格零泄露口径下，使用 **`qwen3.8-reasoner`** 与 **`smart/reasoning`** 定向评测 `django__django-13212`、`matplotlib__matplotlib-26466`、`sympy__sympy-14248`，检验重型推理模型对隐式跨类需求的突破能力。
-- [ ] **3 档模型同 Harness 横向评测**：
-  - 固定 V0.3 全前缀 Harness，在 50 题（或 30 题干净子集）横向对比：
-    1. `deepseek-flash`（高速思考主力，`121.8 tok/s`）
-    2. `glm-5.3-flash`（异构高速思考，`117.1 tok/s`，已有 30 题基准 `20/30`）
-    3. `qwen3.8-reasoner`（异构重型推理，`31.1 tok/s`）
-  - 绘制「模型档位 × 通过率 / 缓存命中率 / 步数 / 墙钟 / 人民币成本」二维矩阵，评估异构 Best-of-3 混编收益。
-- [ ] **Week 4 阶段收口**：撰写 `docs/devlog-week4.md`、更新 `plan.md` / `docs/progress.md` / `fix.md` / `README.md`，全量测试与 CI 绿灯后推送 GitHub 与 Gitee。
+- [x] **重型推理模型攻坚**。`hard5-qwen3.8-reasoner` 先导 `0/5`，`sympy-14248` 首次 F2P `2/2`，仅差 1 项 P2P。修完 `FIX-051` 后正式重跑 `35/50`，首破 `sympy-14248`，同时通过 `pytest-7324` 和 `sphinx-8056`。`smart/reasoning` 按决策跳过。`FIX-022` 继续追踪 `django-13212` 稳定解和 `matplotlib-26466`。[先导评分](../runs/week4/day6/hard5-qwen3.8-reasoner/score/summary.json) · [正式 Qwen 评分](../runs/week4/day6/v03-qwen3.8-reasoner-50/score/summary.json)
+- [x] **三档同 Harness 50 题矩阵**。固定 V0.3 全前缀，`deepseek-flash` 复用基线 `41/50（82.0%）`，`glm-5.3-flash` `38/50（76.0%）`，`qwen3.8-reasoner` `35/50（70.0%）`。三条 V0.3 支路均为 0 P2P 回归。V0.3 并集 `46/50（92.0%）`，换入 DeepSeek V0.4 Preflight 后为 `47/50（94.0%）`，累计历史覆盖 `48/50（96.0%）`。[Day 6 报告](../runs/week4/day6/report.md) · [结构化报告](../runs/week4/day6/report.json) · [矩阵与前后对照](week4-fix.md#day6-review)
+- [x] **批跑编排与工程加固**。`FIX-042` 已落地 Python 编排器及 19 项离线单测，`FIX-050`～`053` 已完成。全仓 **142 passed, 36 subtests passed**。[修复台账](week4-fix.md#fix-050)
+- [x] **Day 7 文档收口**。开发日志、Week 4 计划、台账、全局进展与 README 已同步。提交及推送留待独立审阅后处理。[Week 4 开发日志](devlog-week4.md)
 
 ---
 
