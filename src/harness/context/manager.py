@@ -66,6 +66,28 @@ class ContextManager:
             sanitized.setdefault("role", "assistant")
             if "content" not in sanitized:
                 sanitized["content"] = response.content or ""
+            if "tool_calls" in sanitized:
+                replay_calls = []
+                for index, raw_call in enumerate(sanitized["tool_calls"]):
+                    function = dict(raw_call.get("function", {}))
+                    arguments = function.get("arguments")
+                    if isinstance(arguments, str):
+                        try:
+                            if not isinstance(json.loads(arguments), dict):
+                                arguments = None
+                        except (ValueError, RecursionError):
+                            arguments = None
+                    if not isinstance(arguments, (str, dict)):
+                        # The parser emits one entry per raw call in the same order.
+                        if index < len(response.tool_calls):
+                            arguments = response.tool_calls[index].arguments
+                        if not isinstance(arguments, dict):
+                            arguments = {"__parse_error__": "Malformed JSON arguments"}
+                    if isinstance(arguments, dict):
+                        arguments = json.dumps(arguments, ensure_ascii=False)
+                    function["arguments"] = arguments
+                    replay_calls.append({**raw_call, "function": function})
+                sanitized["tool_calls"] = replay_calls
             self._messages.append(sanitized)
             return
         msg: dict[str, Any] = {"role": "assistant", "content": response.content}

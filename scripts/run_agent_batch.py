@@ -13,13 +13,13 @@ from pathlib import Path
 from uuid import uuid4
 
 from harness.agent.controller import AgentController
-from harness.config import HarnessConfig, usd_to_cny_rate
+from harness.config import HarnessConfig, redact_api_keys, usd_to_cny_rate
 from harness.eval.artifacts import atomic_write, input_fingerprint, write_json
 from harness.eval.models import AgentTask, Prediction
 from harness.eval.runner import interleave_by_repo, load_agent_tasks_jsonl, read_jsonl
 from harness.events.schema import Event, EventType
 from harness.events.stream import EventStream, JsonlTrajectoryLogger
-from harness.llm.client import OpenAICompatibleClient
+from harness.llm.client import LLMClient, OpenAICompatibleClient
 from harness.repomap.mapper import RepoMapper
 from harness.runtime.docker import DockerSandboxRuntime
 from harness.tools.aci import build_default_tool_registry
@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def run_instance(
-    instance: AgentTask, llm: OpenAICompatibleClient, cfg: HarnessConfig, output: Path,
+    instance: AgentTask, llm: LLMClient, cfg: HarnessConfig, output: Path,
     with_repomap: bool = False, with_verification: bool = False, with_repomap_tool: bool = False,
     with_explorer: bool = False, explorer_mode: str | None = None,
 ) -> tuple[Prediction, dict]:
@@ -65,7 +65,7 @@ def run_instance(
         outcome = asdict(result)
         patch = outcome.pop("patch")
     except Exception as exc:  # noqa: BLE001 - isolate a failed instance from the rest of the batch
-        error = f"{type(exc).__name__}: {exc}"
+        error = redact_api_keys(f"{type(exc).__name__}: {exc}", cfg.llm.resolved_api_keys())
         events = stream.events
         if not events:
             stream.publish(Event(run_id, instance.instance_id, 0, EventType.TASK_STARTED))
@@ -114,8 +114,8 @@ def main() -> int:
     if args.with_repomap and args.with_repomap_tool:
         parser.error("Choose either --with-repomap or --with-repomap-tool")
     cfg = HarnessConfig.from_env()
-    if cfg.llm.api_key in {"", "your-api-key-here"}:
-        parser.error("Set LLM_API_KEY before running the agent")
+    if not any(key not in {"", "your-api-key-here"} for key in cfg.llm.resolved_api_keys()):
+        parser.error("Set LLM_API_KEY or LLM_API_KEYS before running the agent")
     if args.max_steps is not None:
         cfg.max_steps = args.max_steps
     if args.max_cost is not None:
@@ -148,6 +148,7 @@ def main() -> int:
     records.mkdir(exist_ok=True)
     config = asdict(cfg)
     config["llm"].pop("api_key")
+    config["llm"].pop("api_keys", None)
     config.pop("trajectories_dir")
     inputs = [
         "scoped-test-prompt-v1",
@@ -204,10 +205,11 @@ def main() -> int:
     llm = OpenAICompatibleClient(cfg.llm)
 
     def run_and_checkpoint(item: AgentTask) -> tuple[Prediction, dict]:
-        prediction, outcome = run_instance(
-            item, llm, cfg, output, args.with_repomap, args.with_verification, args.with_repomap_tool,
-            args.with_explorer, explorer_mode,
-        )
+        with llm.bind_key() as task_llm:
+            prediction, outcome = run_instance(
+                item, task_llm, cfg, output, args.with_repomap, args.with_verification, args.with_repomap_tool,
+                args.with_explorer, explorer_mode,
+            )
         write_json(records / f"{item.instance_id}.json", {"prediction": prediction.to_dict(), "result": outcome})
         return prediction, outcome
 
