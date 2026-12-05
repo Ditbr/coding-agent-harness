@@ -1,6 +1,6 @@
 # Coding Agent Harness 总执行计划（Master Plan · 最高完整度版）
 
-> 最后更新：2026-12-04
+> 最后更新：2026-12-05
 >
 > 战略定位：**以最高工程完整度、最高评测严谨度与最高通过率为核心目标**（实测网关单价仅 ¥2/1M 未缓存输入与输出、¥0.2/1M 缓存输入，API 成本不再构成瓶颈，不做妥协式缩水）。
 >
@@ -18,7 +18,7 @@
 | **Week 2** | 底座加固 + 30 题 V0.1 Baseline + 首轮 V0.2~V0.4 消融 | 见 [progress.md](docs/progress.md) | ✅ 已完成 | 30 题 Gold **26/30（86.7%，0 超时）**；36 步 Baseline **17/30（56.7%）**；完成首轮四组消融与逐题 E1~E6 归因，精准定位静态 RepoMap / 过严门禁 / 正则压缩的负收益根因。 |
 | **Week 3** | **零泄露固化 + 根因级提分 + 严密拆因 + 按需 RepoMap / Explorer / Best-of-K + 工程底座补全** | [week3-plan.md](docs/week3-plan.md) · [week3-fix.md](docs/week3-fix.md) · [devlog-week2-3.md](docs/devlog-week2-3.md) | ✅ **已完成（达 24/30 · 去噪 88.5%）** | **全部完成（Day 1~7）**：新版 26 题噪声审计、`FIX-017`/`018` 零泄露门禁、CNY 计费、全前缀高缓存单路（**22/30 = 73.3% / 去噪 21/26 = 80.8% / 缓存 97.68% / ¥8.02**）、按需 `get_repo_map`（`22/30`）、语义压缩护栏（`FIX-023`~`025`）、只读 Explorer（`preflight`/`tool` + `FIX-030`）、双门禁 4 级 Verifier + 零泄露 LLM Diff Reviewer（`archived` **23/30 = 76.7% / 去噪 22/26 = 84.6%**，`preflight-all` **`24/30 = 80.0% / 去噪 23/26 = 88.5%`**，`+2/-0` 100% 打满三池干净 Oracle，0 空补丁、0 基础设施失败）；完成 Windows WSL2 20GB/24 线程扩容 + 6 并发错峰排程（30 题冷评 **`319.6s`**）、Docker SDK 长连接并发（7×）、全功能 CLI（`coding-harness solve/repomap`）、Docker 启动自愈、GitHub Actions CI 与 [devlog-week2-3.md](docs/devlog-week2-3.md)；全仓 **94 项单测全绿**。 |
 | **Week 4** | **50 题无外网噪声全量基准 + V0.1→V0.5 消融 + 跨模型横向评测** | [执行计划](docs/week4-plan.md) · [修复台账](docs/week4-fix.md) · [开发日志](docs/devlog-week4.md) | ✅ 已完成（单路 44/50 = 88.0% · 异构 Oracle 47/50 = 94.0%） | Gold `50/50`、Empty `0/50`。单路 `24 → 25 → 41 → 44 / 50`，V0.5 零泄露 Preflight 首路早停 `44/50`。Day 6 三档 V0.3 `41 / 38 / 35`，同 Harness 并集 `46/50`，历史覆盖 `48/50`。Day 7 封板 `FIX-050`～`053`，全仓 `142 passed, 36 subtests passed`。[Day 6 报告](runs/week4/day6/report.md) |
-| **Week 5** | **生产级异步并发沙箱池 + 交互式轨迹回放与消融对比看板** | [week5-plan.md](docs/week5-plan.md) | ⬜ 待开始 | 异步沙箱资源池（并发配额、仓库错峰、僵尸容器精准 GC、优雅停机与隧道健康自愈）；零构建依赖交互式看板（多版本消融总览 + 逐题 Diff 对比 + ReAct/Explorer 时间线回放，支持本地服务与静态导出）。 |
+| **Week 5** | **生产级异步并发沙箱池 + 交互式轨迹回放与消融对比看板** | [Week 5 计划](docs/week5-plan.md) · [开发日志](docs/devlog-week5.md) | ✅ 已收官 | 异步沙箱资源池（并发配额、仓库错峰、僵尸容器精准 GC、优雅停机与隧道健康自愈）；零构建依赖交互式看板（多版本消融总览 + 逐题 Diff 对比 + ReAct/Explorer 时间线回放，支持本地服务与静态导出）。 |
 | **Week 6** | **GitHub Webhook / Actions CI 自愈自动提 Draft PR 端到端闭环** | `docs/week6-plan.md`（待拆） | ⬜ 待开始 | 对接真实 GitHub 仓库：接收失败 CI 日志 → 隔离 Docker 自动复现 → Agent 修复与回归验证 → 自动创建 Draft PR（附根因、验证日志与最小 Diff）。 |
 | **Week 7** | **红队安全压测套件 + 大仓库性能压测 + 严格静态检查** | `docs/week7-plan.md`（待拆） | ⬜ 待开始 | 自动化压测 OOM / Fork 炸弹 / 路径与软链接逃逸 / 断网隔离 / 死循环超时强杀 / 10K+ 文件仓库性能；补齐类型检查与高测试覆盖率。 |
 | **Week 8** | **旗舰版技术白皮书、演示录屏与面试 8 大深挖题实证沉淀** | `docs/week8-plan.md`（待拆） | ⬜ 待开始 | 旗舰 README（架构图 + 50 题消融曲线 + 跨模型矩阵 + CI 自愈录屏）；撰写《系统架构与基准评测白皮书》；用全部实测数据填实学习手册 8 道面试深挖题。 |
@@ -139,14 +139,9 @@
 
 ### Week 5 · 生产级异步并发沙箱池 + 交互式轨迹回放与消融看板
 
-- **Day 1–3（异步并发沙箱池 `src/harness/runtime/pool.py`）**：
-  - 基于 `asyncio` / 信号量实现并发沙箱调度池，支持最大并发容器上限、内存/CPU 配额预算、容器生命周期追踪、异常退出自动清理与定期僵尸容器 GC（防止远端宿主机泄漏容器）；
-  - 集成远端 SSH 隧道健康监控与自动断线重连探针，批跑脚本切换至沙箱池调度。
-- **Day 4–7（交互式轨迹回放与消融对比看板 `src/harness/dashboard/`）**：
-  - 编写静态 HTML + 轻量前端（零重型构建依赖，可直接浏览器打开或本地 `coding-harness dashboard` 启动）：
-    1. **总览页**：多版本消融对比柱状图/折线图（Pass@1、缓存命中率、单题耗时与人民币成本、E1~E6 归因堆叠图、分仓库热力图）；
-    2. **逐题对比页**：点击任意 `instance_id` 并排对比 Baseline vs V0.4/V0.5 的最终 Patch Diff 与 F2P/P2P 判定；
-    3. **时间线回放页**：逐步展开每轮的 `reasoning_content` 思考过程、工具调用参数、截断前/后观察输出、Token 与缓存命中曲线、子 Agent（Explorer）嵌套轨迹。
+- **Day 1–3 已完成**。原生 `SandboxPool` 与同步桥接提供容器、内存、CPU 配额和仓库错峰。生成批跑接入同步池，支持托管容器 GC、共享隧道熔断与优雅停机续跑。远端 6 个任务并发峰值 3、单仓峰值 1，释放错误 0，首次中断收尾后受管容器残留 0。
+- **Day 4–7 已完成**。只读服务与静态导出共用 `DashboardStore`，零构建前端提供消融总览、逐题并排 Diff 和 ReAct/Explorer 回放。105 个真实 Run 完成索引，四类样本和五组静态导出通过验收，高清截图留待 Week 8。
+- **全仓回归**。Ruff 全绿，**253 passed, 36 subtests passed**，零新增必选依赖。Week 6 将复用原生 `asyncio` `SandboxPool` 处理 GitHub Webhook CI 自愈任务。[Week 5 开发日志](docs/devlog-week5.md)
 
 ---
 
