@@ -29,6 +29,11 @@ def main() -> int:
     parser.add_argument("--reproducers", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=4, help="Concurrent model-backed runs")
+    parser.add_argument("--memory-budget", help="Total sandbox memory passed to each batch")
+    parser.add_argument("--cpu-budget", help="Total sandbox CPU cores passed to each batch")
+    parser.add_argument("--max-per-repo", type=int, help="Concurrent sandboxes per repository in each batch")
+    parser.add_argument("--gc-orphans", action="store_true", help="Reap orphaned sandboxes around each batch")
+    parser.add_argument("--tunnel-recover", action="store_true", help="Enable Docker tunnel recovery in each batch")
     parser.add_argument("--verify-workers", type=int, default=6, help="Concurrent verifier runs")
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--resume", action="store_true")
@@ -48,6 +53,18 @@ def main() -> int:
         parser.error("Workers and timeout must be positive")
     if args.preflight_first and not args.archived_pools:
         parser.error("--preflight-first requires --archived-pools")
+
+    batch_options = []
+    for flag, value in (
+        ("--memory-budget", args.memory_budget), ("--cpu-budget", args.cpu_budget),
+        ("--max-per-repo", args.max_per_repo),
+    ):
+        if value is not None:
+            batch_options.extend((flag, str(value)))
+    if args.gc_orphans:
+        batch_options.append("--gc-orphans")
+    if args.tunnel_recover:
+        batch_options.append("--tunnel-recover")
 
     root = args.output_dir
     selection = root / "selection"
@@ -110,7 +127,7 @@ def main() -> int:
             sys.executable, str(SCRIPTS / "run_agent_batch.py"),
             "--dataset", str(dataset), "--output-dir", str(output),
             "--workers", str(args.workers), "--max-steps", "40", "--thinking", "enabled",
-            "--pipefail", "--with-loop-recovery", *options,
+            "--pipefail", "--with-loop-recovery", *options, *batch_options,
         ]
         if args.resume and (output / "inputs.json").is_file():
             command.append("--resume")
