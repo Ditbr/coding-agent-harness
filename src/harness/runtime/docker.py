@@ -52,6 +52,10 @@ class DockerSandboxRuntime(SandboxRuntime):
         startup_retries: int = 3,
         startup_backoff_seconds: float = 5.0,
         probe_before_start: bool = False,
+        pool_id: str | None = None,
+        instance_id: str | None = None,
+        repo: str | None = None,
+        extra_labels: dict[str, str] | None = None,
     ) -> None:
         self.config = config or SandboxConfig(backend="docker")
         self.image = image or self.config.docker_image
@@ -62,11 +66,24 @@ class DockerSandboxRuntime(SandboxRuntime):
         self.startup_retries = max(0, startup_retries)
         self.startup_backoff_seconds = max(0.0, startup_backoff_seconds)
         self.probe_before_start = probe_before_start
+        self._labels = dict(extra_labels or {})
+        if self._labels.get("coding-harness.managed", "true") != "true":
+            raise ValueError("coding-harness.managed must be 'true'")
+        self._labels["coding-harness.managed"] = "true"
+        self._labels["coding-harness.created_at"] = str(int(time.time()))
+        for name, value in (("pool", pool_id), ("instance", instance_id), ("repo", repo)):
+            if value:
+                self._labels[f"coding-harness.{name}"] = value
         self.container_name = f"coding-harness-{uuid.uuid4().hex[:10]}"
         self._container_id: str | None = None
         self._exec_client = None
         self._patch_base = "HEAD"
         self._checkpoints: dict[str, str] = {}
+
+    @property
+    def labels(self) -> dict[str, str]:
+        """Return the managed metadata and caller-supplied Docker labels."""
+        return self._labels.copy()
 
     def build_run_args(self) -> list[str]:
         """Construct hardened `docker run` arguments (exposed for testability)."""
@@ -91,6 +108,9 @@ class DockerSandboxRuntime(SandboxRuntime):
             args.extend(["--network", "none"])
         if self.host_mount:
             args.extend(["-v", f"{self.host_mount}:{self.workdir}"])
+        self._labels["coding-harness.created_at"] = str(int(time.time()))
+        for key, value in self._labels.items():
+            args.extend(["--label", f"{key}={value}"])
         args.extend([self.image, "infinity"])
         return args
 

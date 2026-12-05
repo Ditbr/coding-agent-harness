@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import json
+import subprocess
 import sys
 from collections import Counter
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from harness.agent.controller import AgentController, AgentRunResult
@@ -15,6 +17,7 @@ from harness.events.stream import EventStream, JsonlTrajectoryLogger
 from harness.llm.client import OpenAICompatibleClient
 from harness.repomap.mapper import RepoMapper
 from harness.runtime.docker import DockerSandboxRuntime
+from harness.runtime.health import TunnelHealthMonitor, ZombieReaper
 from harness.runtime.local import LocalWorkspaceRuntime
 from harness.tools.aci import build_default_tool_registry
 
@@ -53,6 +56,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_solve.add_argument("--compaction-tokens", type=int, default=None)
     p_solve.add_argument("--best-of", type=int, default=1, help="Run K independent attempts and select the best patch")
     p_solve.add_argument("--output-patch", type=Path, default=None, help="Optional file path to write final git diff")
+
+    p_pool = sub.add_parser("pool", help="Inspect and clean up managed Docker sandboxes")
+    pool_sub = p_pool.add_subparsers(dest="pool_command", required=True)
+    p_status = pool_sub.add_parser("status", help="Check Docker connectivity and list managed sandboxes")
+    p_status.add_argument("--json", action="store_true", help="Output JSON")
+    p_gc = pool_sub.add_parser("gc", help="Remove stopped or expired managed sandboxes")
+    p_gc.add_argument("--dry-run", action="store_true", help="List candidates without removing them")
+    p_gc.add_argument("--max-age", type=int, default=1800, help="Maximum age in seconds (default: 1800)")
+    p_gc.add_argument("--json", action="store_true", help="Output JSON")
     return parser
 
 
@@ -201,6 +213,60 @@ def _run_solve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
     return 0
 
 
+def _run_pool_status(args: argparse.Namespace) -> int:
+    monitor = TunnelHealthMonitor(failure_threshold=1, recover_cmd=[])
+    reachable = monitor.probe_once()
+    health = monitor.snapshot()
+    error = health["last_error"]
+    containers = []
+    if reachable:
+        try:
+            containers = [
+                container for container in ZombieReaper().list_managed_containers()
+                if container.labels.get("coding-harness.managed") == "true"
+            ]
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
+            error = (getattr(exc, "stderr", None) or str(exc)).strip()
+    counts = Counter(container.state.lower() for container in containers)
+    summary = {state: counts[state] for state in ("running", "exited", "dead")}
+    summary["total"] = len(containers)
+    if args.json:
+        print(json.dumps({
+            "docker_reachable": reachable,
+            "state": health["state"],
+            "server_version": health["server_version"],
+            "error": error,
+            **summary,
+            "containers": [asdict(container) for container in containers],
+        }))
+    else:
+        print(f"Docker: {health['state']}" + (f" ({health['server_version']})" if reachable else ""))
+        print("Managed containers: " + " ".join(f"{state}={count}" for state, count in summary.items()))
+        for container in containers:
+            print(f"  {container.id}  {container.name}  {container.state}  {container.status}")
+        if error:
+            print(f"Error: {error}", file=sys.stderr)
+    return int(not reachable or error is not None)
+
+
+def _run_pool_gc(args: argparse.Namespace) -> int:
+    report = ZombieReaper().reap(max_age_seconds=args.max_age, dry_run=args.dry_run)
+    if args.json:
+        print(json.dumps(report.to_dict()))
+    else:
+        title = "Pool GC dry run" if report.dry_run else "Pool GC"
+        print(
+            f"{title}: scanned={report.scanned} matched={len(report.matched)} "
+            f"removed={len(report.removed)} skipped_active={len(report.skipped_active)} "
+            f"errors={len(report.errors)}"
+        )
+        for name in report.matched if report.dry_run else report.removed:
+            print(f"  {name}")
+        for error in report.errors:
+            print(f"Error: {error}", file=sys.stderr)
+    return int(bool(report.errors))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -208,6 +274,12 @@ def main(argv: list[str] | None = None) -> int:
         return _run_repomap(args)
     if args.command == "solve":
         return _run_solve(args, parser)
+    if args.command == "pool":
+        if args.pool_command == "status":
+            return _run_pool_status(args)
+        if args.max_age < 0:
+            parser.error("--max-age must be nonnegative")
+        return _run_pool_gc(args)
     return 1
 
 
