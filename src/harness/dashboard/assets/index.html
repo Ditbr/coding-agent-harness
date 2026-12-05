@@ -1,0 +1,1095 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Harness Dashboard</title>
+<style>
+  :root {
+    color-scheme: light;
+    --ink: #172535; --muted: #526477; --line: #d8e2ea; --paper: #fff;
+    --canvas: #f3f6f9; --accent: #145d70; --teal: #00806c; --red: #a52f48;
+    font: 14px/1.5 system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--ink); background: var(--canvas); }
+  header { background: #142938; color: white; }
+  .shell { max-width: 1440px; margin: auto; padding-inline: clamp(14px, 3vw, 42px); }
+  .masthead { display: flex; align-items: center; justify-content: space-between; gap: 18px; flex-wrap: wrap; padding-block: 16px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-size: 17px; font-weight: 700; }
+  .brand svg { stroke: #73d7c2; }
+  #source { color: #b7cbd5; font-size: 12px; }
+  nav { display: flex; gap: 8px; flex-wrap: wrap; }
+  nav button { background: transparent; border-color: transparent; color: #c6d7df; }
+  nav button:hover, nav button[aria-current="page"] { background: #244757; color: white; }
+  main { padding-block: 24px 60px; }
+  h1, h2, h3, p { margin: 0; }
+  h1 { font-size: clamp(24px, 4vw, 34px); line-height: 1.2; letter-spacing: -.025em; }
+  h2 { font-size: 16px; }
+  h3 { font-size: 14px; }
+  .lede { color: var(--muted); margin: 5px 0 17px; }
+  .toolbar, .summary-line, .legend { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 14px; }
+  .toolbar { margin: 12px 0; }
+  .toolbar label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; font-weight: 600; }
+  .paired-selects label { flex: 1 1 320px; min-width: 0; }
+  .paired-selects select { flex: 1; width: 0; }
+  button, select, input[type="search"] {
+    max-width: 100%; min-width: 0; min-height: 34px; padding: 5px 10px; border-radius: 6px;
+    border: 1px solid var(--line); background: var(--paper); color: inherit; font: inherit;
+  }
+  button { cursor: pointer; font-weight: 600; }
+  button:hover { border-color: var(--accent); }
+  button[aria-pressed="true"] { background: #dceff1; border-color: #8bbdc2; color: #124b59; }
+  button:disabled { cursor: default; opacity: .6; }
+  :focus-visible { outline: 2px solid #0079a7; outline-offset: 2px; }
+  .panel { margin-top: 12px; background: var(--paper); border: 1px solid var(--line); border-radius: 10px; }
+  .padded { padding: 14px; }
+  .panel > h2 { margin-bottom: 8px; }
+  .run-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 285px), 1fr)); gap: 5px 14px; max-height: 190px; overflow: auto; }
+  .run-grid label { display: flex; align-items: start; gap: 7px; overflow-wrap: anywhere; padding: 3px; }
+  .run-grid input { margin-top: 4px; }
+  details > summary { cursor: pointer; font-weight: 650; }
+  .scroll { overflow: auto; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); }
+  th { color: #375267; background: #edf3f7; white-space: nowrap; }
+  th button { border: 0; background: transparent; padding: 0; text-align: left; min-height: 24px; }
+  tr:last-child td { border-bottom: 0; }
+  tr[data-selected="true"] { background: #e4f2f4; }
+  .run-name { font-weight: 650; display: block; }
+  .muted, .empty { color: var(--muted); }
+  .empty { padding: 12px; }
+  .error { color: var(--red); }
+  .chart-grid, .two-up { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .chart { position: relative; min-width: 0; }
+  .chart svg { display: block; max-width: 100%; height: auto; font: 12px system-ui, sans-serif; overflow: visible; }
+  .chart .wide svg { max-width: none; }
+  .chart text { fill: #42566b; }
+  .axis { stroke: #9badba; }
+  .gridline { stroke: #e0e8ee; }
+  .chart [tabindex] { cursor: help; }
+  .chart [role="button"] { cursor: pointer; }
+  .chart [tabindex]:focus-visible { stroke: #073d52; stroke-width: 2; outline: none; }
+  .legend { font-size: 12px; color: var(--muted); margin-top: 8px; }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .swatch { width: 10px; height: 10px; border-radius: 2px; }
+  #tooltip { position: fixed; z-index: 2; pointer-events: none; max-width: min(380px, 90vw); padding: 6px 10px; border-radius: 6px; color: white; background: #142938; font-size: 12px; overflow-wrap: anywhere; }
+  .pill { display: inline-block; padding: 2px 7px; border-radius: 5px; background: #e9eef2; color: #364e62; font-size: 12px; font-weight: 650; }
+  .pill.pass { background: #daf0e8; color: #145840; }
+  .pill.fail { background: #f8e6eb; color: #85263a; }
+  .instance-choice { border: 0; color: var(--accent); text-align: left; min-height: 28px; padding: 1px 0; background: transparent; }
+  .instance-choice:hover { text-decoration: underline; }
+  #matrix { max-height: 33rem; }
+  #matrix th { position: sticky; top: 0; }
+  #comparison-detail > .summary-line { margin-bottom: 10px; }
+  .detail-side { min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+  .detail-side h3 { overflow-wrap: anywhere; margin-bottom: 7px; }
+  .fact { display: inline-flex; gap: 5px; color: var(--muted); }
+  .fact strong { color: var(--ink); }
+  pre, .diff { font: 12px/1.55 ui-monospace, monospace; background: #f4f7fa; border-radius: 5px; margin: 6px 0; padding: 8px; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 36rem; overflow: auto; }
+  .diff { max-height: 29rem; padding: 0; }
+  .diff-line { display: grid; grid-template-columns: 4ch 4ch auto; min-width: max-content; white-space: pre; }
+  .diff-line span { padding-inline: 4px; }
+  .diff-line span:nth-child(-n+2) { color: #586c79; text-align: right; user-select: none; }
+  .added { background: #ddf4e9; color: #145840; }
+  .removed { background: #fbe5eb; color: #85263a; }
+  .hunk { background: #e3edf7; color: #234e75; }
+  .selection { margin-top: 10px; }
+  .selection table { margin: 6px 0; }
+  #replay-cards { display: grid; gap: 10px; margin-top: 12px; }
+  .step-card { background: white; border: 1px solid var(--line); border-inline-start: 3px solid #9db9c3; border-radius: 8px; padding: 12px; scroll-margin: 14px; min-width: 0; }
+  .step-card.active { border-color: var(--accent); background: #f5fcfc; }
+  .step-card > .summary-line { margin-bottom: 8px; }
+  .event { border-left: 2px solid #bed1dc; padding-left: 9px; margin-block: 7px; }
+  .thinking { border-color: #a79bd0; }
+  .action { border-color: #75aebd; }
+  .observation { border-color: #79b9a2; }
+  .compaction { border-color: #d2a75c; }
+  .explorer { padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px; margin-top: 8px; }
+  .explorer .event { margin-left: 6px; }
+  mark { background: #ffe292; color: inherit; }
+  @media (max-width: 780px) { .chart-grid, .two-up { grid-template-columns: minmax(0, 1fr); } }
+  @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="shell masthead">
+    <div class="brand">
+      <svg width="25" height="25" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M2 18h20M4 14l5-5 4 3 6-8M15 4h4v4" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      Harness Dashboard
+    </div>
+    <nav aria-label="Dashboard views">
+      <button type="button" data-view="overview" aria-current="page">Overview</button>
+      <button type="button" data-view="compare">Compare</button>
+      <button type="button" data-view="replay">Replay</button>
+    </nav>
+    <span id="source"></span>
+  </div>
+</header>
+<main class="shell">
+  <p id="startup" role="status">Loading run registry…</p>
+  <section id="overview" hidden>
+    <h1>Ablation Overview</h1>
+    <div class="toolbar">
+      <label>Group <select id="group"><option value="all">All groups</option><option>week4</option><option>week3</option><option>week2</option></select></label>
+      <label><input id="hide-controls" type="checkbox" checked> Hide control runs</label>
+    </div>
+    <details class="panel padded" id="run-picker">
+      <summary id="run-count">Experiment runs</summary>
+      <div class="toolbar"><button id="select-all">Select visible</button><button id="clear-all">Clear visible</button></div>
+      <div class="run-grid" id="run-options"></div>
+    </details>
+    <div class="panel scroll" id="overview-table"></div>
+    <div class="chart-grid">
+      <article class="panel padded chart"><h2>Pass@1 × CNY Pareto frontier</h2><div id="pareto-chart"></div></article>
+      <article class="panel padded chart"><h2>E1–E6 failure attribution</h2><div id="taxonomy-chart"></div></article>
+    </div>
+    <article class="panel padded chart"><h2>Pass rate by repository and run</h2><div id="heatmap-chart"></div></article>
+  </section>
+  <section id="compare" hidden>
+    <h1>Instance Diff &amp; Verdict Matrix</h1>
+    <p class="lede">Compare Run B against Run A. Select an instance to load both diffs.</p>
+    <div class="toolbar paired-selects">
+      <label>Run A <select id="run-a"></select></label>
+      <label>Run B <select id="run-b"></select></label>
+    </div>
+    <div class="toolbar" id="verdict-filters" aria-label="Verdict filters">
+      <button data-filter="all" aria-pressed="true">All</button>
+      <button data-filter="gain" aria-pressed="false">+Net Gain</button>
+      <button data-filter="regression" aria-pressed="false">-Regression</button>
+      <button data-filter="fail" aria-pressed="false">Both Fail</button>
+      <button data-filter="pass" aria-pressed="false">Both Pass</button>
+    </div>
+    <div class="toolbar">
+      <label>Repository <select id="compare-repo"></select></label>
+      <label>Search <input id="compare-search" type="search" placeholder="Instance or repository"></label>
+      <span class="muted" id="compare-count" role="status"></span>
+    </div>
+    <div class="panel scroll" id="matrix"></div>
+    <div class="panel padded" id="comparison-detail" aria-live="polite" hidden></div>
+  </section>
+  <section id="replay" hidden>
+    <h1>Trajectory Replay</h1>
+    <p class="lede">Select a step in the chart or use the left and right arrow keys to navigate.</p>
+    <div class="toolbar paired-selects">
+      <label>Run <select id="replay-run"></select></label>
+      <label>Instance <select id="replay-instance"></select></label>
+    </div>
+    <div class="panel padded" id="replay-summary" role="status"></div>
+    <div id="replay-content" hidden>
+      <article class="panel padded chart"><h2>Step tokens, cache hit rate and command latency</h2><div id="replay-chart"></div></article>
+      <div class="toolbar">
+        <label>Tool <select id="replay-tool"></select></label>
+        <label>Search <input type="search" id="replay-search" placeholder="Reasoning, tool, or output"></label>
+        <button id="toggle-thinking" aria-pressed="false">Expand thinking</button>
+        <span class="muted" id="step-count" role="status"></span>
+      </div>
+      <div id="replay-cards"></div>
+    </div>
+  </section>
+</main>
+<div id="tooltip" aria-hidden="true" hidden></div>
+<!-- DASHBOARD_STATIC_DATA -->
+<script>
+"use strict";
+
+const $ = id => document.getElementById(id);
+const em = "—";
+const bootstrapNode = $("dashboard-static-data");
+if (bootstrapNode) window.__DASHBOARD_STATIC__ = JSON.parse(bootstrapNode.textContent);
+const staticData = window.__DASHBOARD_STATIC__;
+const requestCache = new Map();
+const state = {
+  view: "overview", runs: [], selected: new Set(), sort: "pass_at_1", descending: true,
+  matrix: [], verdict: "all", detailId: "", compareVersion: 0, detailVersion: 0,
+  replayVersion: 0, replayDetailVersion: 0, steps: [], replayCards: new Map(), activeStep: null,
+  thinking: false
+};
+
+function dom(tag, value, className) {
+  const node = document.createElement(tag);
+  if (value !== undefined) node.textContent = String(value);
+  if (className) node.className = className;
+  return node;
+}
+
+function svg(tag, attributes, value) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, val] of Object.entries(attributes)) node.setAttribute(key, val);
+  if (value !== undefined) node.textContent = String(value);
+  return node;
+}
+
+function message(container, value, className = "empty") {
+  container.replaceChildren(dom("p", value, className));
+}
+
+const number = (value, digits = 0) => Number.isFinite(value) ? value.toFixed(digits) : em;
+const percent = value => Number.isFinite(value) ? number(value * 100, 1) + "%" : em;
+const money = value => Number.isFinite(value) ? "¥" + number(value, 2) : em;
+const pretty = value => typeof value === "string" ? value : JSON.stringify(value ?? "", null, 2);
+const lower = value => value.toLocaleLowerCase();
+const own = (object, key) => object && Object.prototype.hasOwnProperty.call(object, key) ? object[key] : undefined;
+const runLabel = id => state.runs.find(run => run.run_id === id)?.label || id;
+const rowFor = (row, run) => own(row.per_run, run) || {status: "MISSING"};
+
+async function fetchJson(url) {
+  if (!requestCache.has(url)) {
+    requestCache.set(url, fetch(url).then(response => {
+      if (!response.ok) throw new Error("Request failed (HTTP " + response.status + ").");
+      return response.json();
+    }).catch(error => {
+      requestCache.delete(url);
+      throw error;
+    }));
+  }
+  return requestCache.get(url);
+}
+
+async function compareData(ids) {
+  const unique = [...new Set(ids)];
+  if (staticData) {
+    return staticData.compare.rows.filter(row => unique.some(id => rowFor(row, id).status !== "MISSING"));
+  }
+  return (await fetchJson("/api/compare?" + new URLSearchParams({runs: unique.join(",")}))).rows;
+}
+
+async function detailData(run, instance) {
+  if (staticData) {
+    const path = own(own(staticData.manifest.instances, run), instance);
+    if (!path) throw new Error("Detail is unavailable in this export.");
+    if (location.protocol === "file:") throw new Error("Serve this directory over HTTP to open exported detail.");
+    return fetchJson("./" + path);
+  }
+  return fetchJson("/api/instance?" + new URLSearchParams({run, instance}));
+}
+
+function fillSelect(select, entries, wanted = select.value) {
+  select.replaceChildren(...entries.map(([value, label]) => {
+    const option = dom("option", label);
+    option.value = value;
+    return option;
+  }));
+  if (entries.some(([value]) => value === wanted)) select.value = wanted;
+  select.disabled = entries.length === 0;
+}
+
+function showView(view) {
+  state.view = view;
+  for (const button of document.querySelectorAll("nav button")) {
+    const active = button.dataset.view === view;
+    $(button.dataset.view).hidden = !active;
+    if (active) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  }
+  $("tooltip").hidden = true;
+  if (view === "compare" && !state.compareVersion) refreshCompare();
+  if (view === "replay" && !state.replayVersion) refreshReplayInstances();
+}
+
+function tableOf(headers) {
+  const table = dom("table");
+  const head = table.createTHead().insertRow();
+  for (const label of headers) {
+    const th = dom("th");
+    th.scope = "col";
+    th.append(label);
+    head.append(th);
+  }
+  return [table, table.createTBody()];
+}
+
+function appendRow(body, values) {
+  const row = body.insertRow();
+  for (const value of values) row.insertCell().append(value instanceof Node ? value : String(value ?? em));
+  return row;
+}
+
+function fact(label, value) {
+  const node = dom("span", undefined, "fact");
+  node.append(label, dom("strong", value));
+  return node;
+}
+
+function badge(value) {
+  const styles = {PASS: "pass", FAIL: "fail", ERROR: "fail", EMPTY: "fail", ok: "pass", error: "fail"};
+  return dom("span", value, "pill " + (own(styles, value) || ""));
+}
+
+function interactive(mark, label, action) {
+  mark.setAttribute("tabindex", "0");
+  mark.setAttribute("role", action ? "button" : "img");
+  mark.setAttribute("aria-label", label);
+  function tooltipAt(x, y) {
+    const tooltip = $("tooltip");
+    tooltip.textContent = label;
+    tooltip.hidden = false;
+    tooltip.style.left = Math.max(4, Math.min(x + 10, innerWidth - tooltip.offsetWidth - 8)) + "px";
+    tooltip.style.top = Math.max(4, Math.min(y + 10, innerHeight - tooltip.offsetHeight - 8)) + "px";
+  }
+  mark.addEventListener("pointerenter", event => tooltipAt(event.clientX, event.clientY));
+  mark.addEventListener("pointermove", event => tooltipAt(event.clientX, event.clientY));
+  mark.addEventListener("focus", () => {
+    const box = mark.getBoundingClientRect();
+    tooltipAt(box.left, box.bottom);
+  });
+  for (const event of ["pointerleave", "blur"]) {
+    mark.addEventListener(event, () => { $("tooltip").hidden = true; });
+  }
+  if (action) {
+    mark.addEventListener("click", action);
+    mark.addEventListener("keydown", event => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      action();
+    });
+  }
+}
+
+function canvas(container, width, height, label, wide = false) {
+  const chart = svg("svg", {viewBox: "0 0 " + width + " " + height, width, height, "aria-label": label});
+  const frame = dom("div", undefined, wide ? "scroll wide" : "");
+  frame.append(chart);
+  container.replaceChildren(frame);
+  return chart;
+}
+
+function legend(container, items) {
+  const bar = dom("div", undefined, "legend");
+  for (const [label, color] of items) {
+    const item = dom("span");
+    const swatch = dom("i", undefined, "swatch");
+    swatch.style.backgroundColor = color;
+    item.append(swatch, label);
+    bar.append(item);
+  }
+  container.append(bar);
+}
+
+const metrics = [
+  ["run_id", "Run", run => run.run_id],
+  ["pass_at_1", "Pass@1", run => percent(run.pass_at_1)],
+  ["non_empty", "Non-empty", run => run.non_empty + " / " + run.total],
+  ["avg_steps", "Avg. steps", run => number(run.avg_steps, 1)],
+  ["cache_hit_rate", "Cache%", run => percent(run.cache_hit_rate)],
+  ["cost_cny", "Cost (CNY)", run => money(run.cost_cny)],
+  ["cost_per_resolved_cny", "CNY / pass", run => money(run.cost_per_resolved_cny)]
+];
+
+function visibleRuns() {
+  const group = $("group").value;
+  return state.runs.filter(run => (group === "all" || run.group === group)
+    && (!$("hide-controls").checked || run.kind !== "control"));
+}
+
+function renderOverview() {
+  const visible = visibleRuns();
+  const runs = visible.filter(run => state.selected.has(run.run_id));
+  $("run-count").textContent = "Experiment runs · " + runs.length + " of " + visible.length + " selected";
+  const options = $("run-options");
+  options.replaceChildren();
+  if (!visible.length) message(options, "No runs match these filters.");
+  for (const run of visible) {
+    const check = dom("input");
+    check.type = "checkbox";
+    check.checked = state.selected.has(run.run_id);
+    check.addEventListener("change", () => {
+      if (check.checked) state.selected.add(run.run_id);
+      else state.selected.delete(run.run_id);
+      renderOverview();
+      const current = [...options.querySelectorAll("input")][visible.indexOf(run)];
+      current?.focus();
+    });
+    const label = dom("label");
+    label.append(check, dom("span", run.run_id));
+    options.append(label);
+  }
+  runs.sort((a, b) => {
+    const left = a[state.sort], right = b[state.sort];
+    if (left == null) return right == null ? 0 : 1;
+    if (right == null) return -1;
+    const order = typeof left === "string" ? left.localeCompare(right) : left - right;
+    return (state.descending ? -order : order) || a.run_id.localeCompare(b.run_id);
+  });
+  renderOverviewTable(runs);
+  renderPareto(runs);
+  renderTaxonomy(runs);
+  renderHeatmap(runs);
+}
+
+function renderOverviewTable(runs) {
+  const container = $("overview-table");
+  if (!runs.length) {
+    message(container, "Select one or more runs to see metrics.");
+    return;
+  }
+  const headers = metrics.map(([key, label]) => {
+    const button = dom("button", label + (key === state.sort ? (state.descending ? " ↓" : " ↑") : ""));
+    button.addEventListener("click", () => {
+      state.descending = key === state.sort ? !state.descending : key !== "run_id";
+      state.sort = key;
+      renderOverview();
+      container.querySelector("[aria-sort] button")?.focus();
+    });
+    return button;
+  });
+  const [table, body] = tableOf(headers);
+  table.tHead.rows[0].cells[metrics.findIndex(([key]) => key === state.sort)]
+    .setAttribute("aria-sort", state.descending ? "descending" : "ascending");
+  for (const run of runs) {
+    const name = dom("div");
+    name.append(dom("span", run.run_id, "run-name"),
+      dom("small", [run.kind, run.model, ...run.config_tags].filter(Boolean).join(" · "), "muted"));
+    appendRow(body, [name, ...metrics.slice(1).map(([, , format]) => format(run))]);
+  }
+  container.replaceChildren(table);
+}
+
+function renderPareto(runs) {
+  const container = $("pareto-chart");
+  const scored = runs.filter(run => Number.isFinite(run.pass_at_1) && Number.isFinite(run.cost_cny));
+  if (!scored.length) {
+    message(container, "No scored runs with cost data in this selection.");
+    return;
+  }
+  const chart = canvas(container, 600, 240, "Pass rate and cost scatter plot");
+  const maxCost = Math.max(1, ...scored.map(run => run.cost_cny));
+  const x = value => 58 + 508 * value / maxCost;
+  const y = value => 191 - 165 * value;
+  for (let i = 0; i <= 4; i++) {
+    const fraction = i / 4;
+    chart.append(svg("line", {x1: 58, x2: 566, y1: y(fraction), y2: y(fraction), class: "gridline"}),
+      svg("text", {x: 51, y: y(fraction) + 4, "text-anchor": "end"}, Math.round(fraction * 100) + "%"),
+      svg("text", {x: x(fraction * maxCost), y: 208, "text-anchor": "middle"}, number(fraction * maxCost, 1)));
+  }
+  chart.append(svg("text", {x: 312, y: 231, "text-anchor": "middle"}, "Cost (CNY)"));
+  const frontier = scored.filter(run => !scored.some(other => other.cost_cny <= run.cost_cny
+    && other.pass_at_1 >= run.pass_at_1 && (other.cost_cny < run.cost_cny || other.pass_at_1 > run.pass_at_1)))
+    .sort((a, b) => a.cost_cny - b.cost_cny);
+  chart.append(svg("polyline", {
+    points: frontier.map(run => x(run.cost_cny) + "," + y(run.pass_at_1)).join(" "),
+    fill: "none", stroke: "#00806c", "stroke-width": 2
+  }));
+  for (const run of scored) {
+    const efficient = frontier.includes(run);
+    const dot = svg("circle", {cx: x(run.cost_cny), cy: y(run.pass_at_1), r: 5,
+      fill: efficient ? "#00806c" : "#557997", stroke: "#fff"});
+    interactive(dot, run.run_id + " · " + percent(run.pass_at_1) + " · " + money(run.cost_cny)
+      + (efficient ? " · Pareto frontier" : ""));
+    chart.append(dot);
+  }
+  legend(container, [["Pareto frontier", "#00806c"], ["Other runs", "#557997"]]);
+}
+
+const categories = ["E1", "E2", "E3", "E4", "E5", "E6"];
+const categoryColors = ["#145d70", "#19836f", "#367eaa", "#826bb2", "#b4592e", "#ad4961"];
+
+function renderTaxonomy(runs) {
+  const container = $("taxonomy-chart");
+  const attributed = runs.filter(run => categories.some(key => run.error_taxonomy[key] > 0));
+  if (!attributed.length) {
+    message(container, "No E1–E6 attribution data for the selected runs.");
+    return;
+  }
+  const sum = run => categories.reduce((total, key) => total + (run.error_taxonomy[key] || 0), 0);
+  const width = Math.max(540, attributed.length * 38 + 68);
+  const chart = canvas(container, width, 222, "Failure attribution by run", true);
+  const max = Math.max(...attributed.map(sum));
+  const stride = (width - 62) / attributed.length;
+  for (const count of new Set([0, Math.round(max / 2), max])) {
+    const y = 178 - 152 * count / max;
+    chart.append(svg("line", {x1: 46, x2: width - 15, y1: y, y2: y, class: "gridline"}),
+      svg("text", {x: 40, y: y + 4, "text-anchor": "end"}, count));
+  }
+  attributed.forEach((run, index) => {
+    const center = 46 + stride * (index + .5);
+    let bottom = 178;
+    categories.forEach((key, i) => {
+      const value = run.error_taxonomy[key] || 0;
+      if (!value) return;
+      const height = 152 * value / max;
+      const bar = svg("rect", {x: center - 12, y: bottom - height, width: 24, height, fill: categoryColors[i]});
+      interactive(bar, run.run_id + " · " + key + " · " + value + " instances");
+      chart.append(bar);
+      bottom -= height;
+    });
+    const label = svg("text", {x: center, y: 195, "text-anchor": "middle"}, index + 1);
+    interactive(label, run.run_id + " · " + sum(run) + " attributed failures");
+    chart.append(label);
+  });
+  chart.append(svg("text", {x: width / 2, y: 218, "text-anchor": "middle"}, "Run order (see metrics table)"));
+  legend(container, categories.map((key, i) => [key, categoryColors[i]]));
+}
+
+function renderHeatmap(runs) {
+  const container = $("heatmap-chart");
+  const repos = [...new Set(runs.flatMap(run => Object.keys(run.by_repo)))].sort();
+  if (!repos.length) {
+    message(container, "No repository breakdown for the selected runs.");
+    return;
+  }
+  const labelWidth = Math.max(140, Math.min(270, 18 + Math.max(...repos.map(repo => repo.length)) * 7));
+  const cellWidth = 104, cellHeight = 27, top = 33;
+  const chart = canvas(container, labelWidth + runs.length * cellWidth + 4, top + repos.length * cellHeight,
+    "Repository by run pass-rate heatmap", true);
+  runs.forEach((run, col) => {
+    const label = svg("text", {x: labelWidth + col * cellWidth + 49, y: 20, "text-anchor": "middle"},
+      run.label.length > 14 ? run.label.slice(0, 12) + "…" : run.label);
+    interactive(label, run.run_id);
+    chart.append(label);
+  });
+  repos.forEach((repo, row) => {
+    const y = top + row * cellHeight;
+    chart.append(svg("text", {x: 0, y: y + 16}, repo.length > 35 ? repo.slice(0, 32) + "…" : repo));
+    runs.forEach((run, col) => {
+      const counts = own(run.by_repo, repo);
+      const rate = run.has_score && counts?.total ? counts.resolved / counts.total : null;
+      const x = labelWidth + col * cellWidth;
+      const fill = rate === null ? "#e9eef2" : "hsl(168 50% " + (94 - rate * 42) + "%)";
+      const group = svg("g", {});
+      const rect = svg("rect", {x, y, width: cellWidth - 5, height: cellHeight - 4, rx: 3, fill});
+      group.append(rect, svg("text", {x: x + (cellWidth - 5) / 2, y: y + 16, "text-anchor": "middle"}, percent(rate)));
+      interactive(group, repo + " · " + run.run_id + " · " + (rate === null ? "no scored data" :
+        counts.resolved + "/" + counts.total + " passed (" + percent(rate) + ")"), () => compareFromHeatmap(run, repo));
+      chart.append(group);
+    });
+  });
+}
+
+function compareFromHeatmap(run, repo) {
+  const sameGroup = state.runs.find(other => other.run_id !== run.run_id && other.group === run.group
+    && other.kind !== "control");
+  const fallback = state.runs.find(other => other.run_id !== run.run_id && other.kind !== "control");
+  $("run-a").value = (sameGroup || fallback || run).run_id;
+  $("run-b").value = run.run_id;
+  $("compare-search").value = "";
+  setVerdict("all");
+  refreshCompare(repo);
+  showView("compare");
+}
+
+const failed = verdict => ["FAIL", "ERROR", "EMPTY"].includes(verdict);
+const verdictMatches = {
+  all: () => true,
+  gain: (a, b) => failed(a) && b === "PASS",
+  regression: (a, b) => a === "PASS" && failed(b),
+  fail: (a, b) => failed(a) && failed(b),
+  pass: (a, b) => a === "PASS" && b === "PASS"
+};
+
+function setVerdict(filter) {
+  state.verdict = filter;
+  for (const button of $("verdict-filters").querySelectorAll("button")) {
+    button.setAttribute("aria-pressed", String(button.dataset.filter === filter));
+  }
+}
+
+async function refreshCompare(repo = $("compare-repo").value) {
+  const version = ++state.compareVersion;
+  ++state.detailVersion;
+  state.detailId = "";
+  $("comparison-detail").hidden = true;
+  $("compare-count").textContent = "";
+  state.matrix = [];
+  const a = $("run-a").value, b = $("run-b").value;
+  if (!a || !b) {
+    message($("matrix"), "No runs to compare.");
+    return;
+  }
+  message($("matrix"), "Loading comparison…");
+  try {
+    const matrix = await compareData([a, b]);
+    if (version !== state.compareVersion) return;
+    state.matrix = matrix;
+    const repos = [...new Set(matrix.map(row => row.repo))].sort();
+    fillSelect($("compare-repo"), [["", "All repositories"], ...repos.map(name => [name, name])], repo);
+    renderMatrix();
+  } catch (error) {
+    if (version === state.compareVersion) message($("matrix"), error.message, "empty error");
+  }
+}
+
+const tests = (summary, prefix) => number(summary[prefix + "_passed"]) + "/" + number(summary[prefix + "_total"]);
+const delta = (first, second) => Number.isFinite(first) && Number.isFinite(second) ? second - first : null;
+
+function renderMatrix() {
+  const a = $("run-a").value, b = $("run-b").value;
+  const repo = $("compare-repo").value, query = lower($("compare-search").value.trim());
+  const rows = state.matrix.filter(row => (!repo || repo === row.repo)
+    && (!query || lower(row.instance_id + " " + row.repo).includes(query))
+    && verdictMatches[state.verdict](rowFor(row, a).status, rowFor(row, b).status));
+  $("compare-count").textContent = rows.length + " of " + state.matrix.length + " instances";
+  if (!rows.length) {
+    message($("matrix"), "No instances match these filters.");
+    return;
+  }
+  const [table, body] = tableOf(["Instance", "Repository", "Run A", "Run B", "F2P A → B", "P2P A → B", "Δ steps", "Δ CNY"]);
+  for (const row of rows) {
+    const left = rowFor(row, a), right = rowFor(row, b);
+    const button = dom("button", row.instance_id, "instance-choice");
+    button.setAttribute("aria-controls", "comparison-detail");
+    button.setAttribute("aria-expanded", String(row.instance_id === state.detailId));
+    button.addEventListener("click", () => {
+      if (row.instance_id === state.detailId) {
+        ++state.detailVersion;
+        state.detailId = "";
+        $("comparison-detail").hidden = true;
+        selectMatrixRow();
+      } else {
+        openComparison(row, a, b);
+      }
+    });
+    const tr = appendRow(body, [button, row.repo, badge(left.status), badge(right.status),
+      tests(left, "f2p") + " → " + tests(right, "f2p"), tests(left, "p2p") + " → " + tests(right, "p2p"),
+      signed(delta(left.steps, right.steps)), signed(delta(left.cost_cny, right.cost_cny), 2)]);
+    tr.dataset.instance = row.instance_id;
+  }
+  $("matrix").replaceChildren(table);
+  selectMatrixRow();
+}
+
+function selectMatrixRow() {
+  for (const row of $("matrix").querySelectorAll("tbody tr")) {
+    const selected = row.dataset.instance === state.detailId;
+    row.dataset.selected = String(selected);
+    row.querySelector("button").setAttribute("aria-expanded", String(selected));
+  }
+}
+
+function signed(value, digits = 0) {
+  return Number.isFinite(value) ? (value > 0 ? "+" : "") + number(value, digits) : em;
+}
+
+function summaryFacts(summary) {
+  return [badge(summary.status), fact("F2P", tests(summary, "f2p")), fact("P2P", tests(summary, "p2p")),
+    fact("Steps", number(summary.steps)), fact("CNY", money(summary.cost_cny))];
+}
+
+function renderDiff(diff) {
+  if (!diff) return dom("p", "No generated diff.", "empty");
+  const code = dom("div", undefined, "diff scroll");
+  code.setAttribute("aria-label", "Unified diff with old and new line numbers");
+  let oldLine = null, newLine = null;
+  for (const line of diff.replace(/\n$/, "").split("\n")) {
+    const range = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+    let oldNumber = "", newNumber = "", style = "";
+    if (range) {
+      oldLine = Number(range[1]);
+      newLine = Number(range[2]);
+      style = "hunk";
+    } else if (line.startsWith("diff --git ")) {
+      oldLine = newLine = null;
+    } else if (line.startsWith("+")) {
+      style = "added";
+      if (newLine !== null) newNumber = newLine++;
+    } else if (line.startsWith("-")) {
+      style = "removed";
+      if (oldLine !== null) oldNumber = oldLine++;
+    } else if (line.startsWith(" ") && oldLine !== null) {
+      oldNumber = oldLine++;
+      newNumber = newLine++;
+    }
+    const row = dom("div", undefined, "diff-line " + style);
+    row.append(dom("span", oldNumber), dom("span", newNumber), dom("span", line));
+    code.append(row);
+  }
+  return code;
+}
+
+function selectionPanel(selection) {
+  const panel = dom("details", undefined, "selection");
+  panel.append(dom("summary", "Best-of-" + selection.candidates.length + " · selected "
+    + (selection.selected ?? em) + (selection.early_exit ? " · early exit" : "")));
+  const [table, body] = tableOf(["Candidate", "Tier", "Regressions", "Reproduction", "Status"]);
+  for (const item of selection.candidates) {
+    appendRow(body, [item.candidate, item.tier, [item.regression_count ?? em, item.regression_status].filter(Boolean).join(" · "),
+      item.reproduction_status, item.status]);
+  }
+  const scroll = dom("div", undefined, "scroll");
+  scroll.append(table);
+  panel.append(scroll, dom("h3", "LLM Reviewer reason"),
+    dom("pre", selection.review?.reason || "No reviewer reason recorded."));
+  if (selection.review?.used_fallback) panel.append(badge("Reviewer fallback"));
+  return panel;
+}
+
+async function openComparison(row, a, b) {
+  const version = ++state.detailVersion;
+  const container = $("comparison-detail");
+  const heading = dom("h2", row.instance_id);
+  state.detailId = row.instance_id;
+  selectMatrixRow();
+  container.hidden = false;
+  const panels = dom("div", undefined, "two-up");
+  const left = rowFor(row, a), right = rowFor(row, b);
+  const differences = dom("div", undefined, "summary-line");
+  differences.append(fact("Δ steps (B − A)", signed(delta(left.steps, right.steps))),
+    fact("Δ CNY (B − A)", signed(delta(left.cost_cny, right.cost_cny), 2)));
+  container.replaceChildren(heading, differences, panels);
+  container.scrollIntoView({behavior: scrollBehavior(), block: "nearest"});
+  await Promise.all([a, b].map(async (run, index) => {
+    const side = dom("article", undefined, "detail-side");
+    const summary = rowFor(row, run);
+    const facts = dom("div", undefined, "summary-line");
+    facts.append(...summaryFacts(summary));
+    side.append(dom("h3", (index === 0 ? "Run A · " : "Run B · ") + run), facts);
+    panels.append(side);
+    if (summary.status === "MISSING") {
+      side.append(dom("p", "Instance is missing from this run.", "empty"));
+      return;
+    }
+    const replay = dom("button", "Open in Replay");
+    replay.addEventListener("click", () => {
+      $("replay-run").value = run;
+      refreshReplayInstances(row.instance_id);
+      showView("replay");
+    });
+    const status = dom("p", "Loading instance detail…", "empty");
+    side.append(status, replay);
+    try {
+      const detail = await detailData(run, row.instance_id);
+      if (version !== state.detailVersion) return;
+      status.replaceWith(renderDiff(detail.model_patch));
+      if (detail.selection) side.insertBefore(selectionPanel(detail.selection), replay);
+    } catch (error) {
+      if (version === state.detailVersion) status.textContent = error.message;
+    }
+  }));
+}
+
+function scrollBehavior() {
+  return matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
+}
+
+async function refreshReplayInstances(wanted = "") {
+  const version = ++state.replayVersion;
+  ++state.replayDetailVersion;
+  const run = $("replay-run").value;
+  fillSelect($("replay-instance"), []);
+  $("replay-content").hidden = true;
+  message($("replay-summary"), run ? "Loading instances…" : "No runs available for replay.");
+  if (!run) return;
+  try {
+    const rows = await compareData([run]);
+    if (version !== state.replayVersion) return;
+    const available = own(staticData?.manifest.instances, run);
+    const options = rows.map(row => [row.instance_id, row.instance_id + " · " + rowFor(row, run).status
+      + (staticData && !own(available, row.instance_id) ? " · detail unavailable" : "")]);
+    fillSelect($("replay-instance"), options, wanted || Object.keys(available || {})[0]);
+    refreshReplayDetail();
+  } catch (error) {
+    if (version === state.replayVersion) message($("replay-summary"), error.message, "empty error");
+  }
+}
+
+async function refreshReplayDetail() {
+  const version = ++state.replayDetailVersion;
+  const instance = $("replay-instance").value, run = $("replay-run").value;
+  $("replay-content").hidden = true;
+  const summary = $("replay-summary");
+  message(summary, instance ? "Loading trajectory…" : "No instances in this run.");
+  if (!instance) return;
+  try {
+    const detail = await detailData(run, instance);
+    if (version !== state.replayDetailVersion) return;
+    const facts = dom("div", undefined, "summary-line");
+    facts.append(dom("strong", instance), ...summaryFacts(detail.summary),
+      fact("Duration", Number.isFinite(detail.summary.seconds) ? number(detail.summary.seconds, 1) + " s" : em));
+    summary.replaceChildren(facts);
+    if (detail.trajectory?.parse_warnings.length) {
+      const warnings = dom("details");
+      warnings.append(dom("summary", detail.trajectory.parse_warnings.length + " parse warnings"),
+        dom("pre", detail.trajectory.parse_warnings.join("\n")));
+      summary.append(warnings);
+    }
+    const trajectory = detail.trajectory;
+    if (!trajectory || (!trajectory.steps.length && !trajectory.explorer_runs.length)) {
+      summary.append(dom("p", "No recorded trajectory for this instance.", "empty"));
+      return;
+    }
+    setReplaySteps(trajectory);
+  } catch (error) {
+    if (version === state.replayDetailVersion) message(summary, error.message, "empty error");
+  }
+}
+
+function setReplaySteps(trajectory) {
+  const byStep = new Map();
+  for (const step of trajectory.steps) byStep.set(step.step, {step, explorers: []});
+  for (const explorer of trajectory.explorer_runs) {
+    if (!byStep.has(explorer.step)) byStep.set(explorer.step, {step: {step: explorer.step}, explorers: []});
+    byStep.get(explorer.step).explorers.push(explorer);
+  }
+  state.steps = [...byStep.values()].sort((a, b) => a.step.step - b.step.step);
+  state.activeStep = null;
+  $("replay-search").value = "";
+  const tools = new Set();
+  for (const record of state.steps) {
+    const steps = [record.step, ...record.explorers.flatMap(explorer => explorer.steps)];
+    record.tools = new Set(steps.flatMap(step => [...(step.actions || []), ...(step.observations || [])]
+      .map(event => event.tool || event.name).filter(Boolean)));
+    for (const tool of record.tools) tools.add(tool);
+  }
+  fillSelect($("replay-tool"), [["", "All tools"], ...[...tools].sort().map(tool => [tool, tool])], "");
+  $("replay-content").hidden = false;
+  renderReplayChart();
+  renderReplayCards();
+}
+
+const totalTokens = step => step.usage && (Number.isFinite(step.usage.prompt_tokens)
+  || Number.isFinite(step.usage.completion_tokens))
+  ? (step.usage.prompt_tokens || 0) + (step.usage.completion_tokens || 0) : null;
+
+function renderReplayChart() {
+  const container = $("replay-chart");
+  const steps = state.steps.map(record => record.step);
+  const width = Math.max(650, Math.min(1050, container.clientWidth), steps.length * 22 + 136);
+  const height = 214;
+  const chart = canvas(container, width, height, "Tokens, cache rate and command latency by step", true);
+  const pitch = (width - 144) / steps.length;
+  const x = index => 125 + pitch * (index + .5);
+  const tracks = [
+    ["Tokens", totalTokens, null, "#17677c", number],
+    ["Cache hit", step => step.step_cache_hit_rate, 1, "#007a62", percent],
+    ["Command ms", step => step.command_latency_ms, null, "#a85a2b", number]
+  ];
+  tracks.forEach(([label, get, fixedMax, color, format], track) => {
+    const top = 17 + track * 60, bottom = top + 42;
+    const max = fixedMax || Math.max(1, ...steps.map(step => get(step) || 0));
+    chart.append(svg("text", {x: 0, y: top + 10}, label),
+      svg("text", {x: 113, y: top + 10, "text-anchor": "end"}, format(max)),
+      svg("line", {x1: 124, x2: width - 14, y1: bottom, y2: bottom, class: "axis"}));
+    let previous = null;
+    steps.forEach((step, index) => {
+      const value = get(step);
+      if (!Number.isFinite(value)) {
+        previous = null;
+        return;
+      }
+      const pos = x(index);
+      const y = bottom - 39 * value / max;
+      if (track === 0) {
+        chart.append(svg("rect", {x: pos - 4, y, width: 8, height: Math.max(1, bottom - y), rx: 1, fill: color}));
+      } else {
+        if (previous) chart.append(svg("line", {x1: previous[0], x2: pos, y1: previous[1], y2: y, stroke: color}));
+        chart.append(svg("circle", {cx: pos, cy: y, r: 3, fill: color}));
+      }
+      previous = [pos, y];
+    });
+  });
+  steps.forEach((step, index) => {
+    const center = x(index);
+    if (index % Math.max(1, Math.ceil(29 / pitch)) === 0) {
+      chart.append(svg("text", {x: center, y: 205, "text-anchor": "middle"}, step.step));
+    }
+    const target = svg("rect", {x: center - pitch / 2 + 1, y: 8, width: Math.max(1, pitch - 2), height: 184, fill: "transparent"});
+    const label = "Step " + step.step + " · Tokens " + number(totalTokens(step))
+      + " · Cache " + percent(step.step_cache_hit_rate) + " · Command " + number(step.command_latency_ms) + " ms";
+    interactive(target, label, () => goToStep(step.step, true));
+    chart.append(target);
+  });
+}
+
+function highlighted(node, value, query) {
+  const text = String(value ?? "");
+  if (!query) {
+    node.textContent = text;
+    return node;
+  }
+  const escaped = query.replace(/[.*+?^\${}()|[\]\\]/g, "\\$&");
+  const expression = new RegExp(escaped, "gi");
+  let start = 0;
+  for (const match of text.matchAll(expression)) {
+    node.append(document.createTextNode(text.slice(start, match.index)), dom("mark", match[0]));
+    start = match.index + match[0].length;
+  }
+  node.append(document.createTextNode(text.slice(start)));
+  return node;
+}
+
+function showThinking(open) {
+  state.thinking = open;
+  const button = $("toggle-thinking");
+  button.setAttribute("aria-pressed", String(open));
+  button.textContent = open ? "Collapse thinking" : "Expand thinking";
+  $("replay-cards").querySelectorAll("details.thinking").forEach(details => {
+    details.open = open;
+    // Opening all Thinking blocks should also reveal those inside Explorer cards.
+    if (open) {
+      const parent = details.closest("details.explorer");
+      if (parent) parent.open = true;
+    }
+  });
+}
+
+function payloadBlock(label, value, query, className) {
+  const block = dom("div", undefined, "event " + className);
+  block.append(highlighted(dom("strong"), label, query), highlighted(dom("pre"), pretty(value), query));
+  return block;
+}
+
+function observationCard(event, query) {
+  const card = dom("div", undefined, "event observation");
+  const heading = dom("div", undefined, "summary-line");
+  heading.append(highlighted(dom("strong"), "Observation · " + (event.tool || event.name || "tool"), query));
+  if (event.status) heading.append(badge(event.status));
+  const exitCode = event.exit_code ?? event.metadata?.exit_code;
+  if (exitCode != null) heading.append(badge("exit " + exitCode));
+  if (event.truncated || event.metadata?.truncated) heading.append(badge("truncated"));
+  const text = pretty(event.content ?? event.output ?? "");
+  card.append(heading);
+  if (text.length > 700 || text.split("\n").length > 14) {
+    const details = dom("details");
+    details.open = Boolean(query && lower(text).includes(lower(query)));
+    details.append(dom("summary", "Output · " + text.length + " characters"), highlighted(dom("pre"), text, query));
+    card.append(details);
+  } else {
+    card.append(highlighted(dom("pre"), text, query));
+  }
+  return card;
+}
+
+function stepEvents(step, query) {
+  const container = dom("div");
+  if (step.reasoning) {
+    const thinking = dom("details", undefined, "event thinking");
+    thinking.open = state.thinking || Boolean(query && lower(step.reasoning).includes(lower(query)));
+    thinking.append(dom("summary", "Thinking"), highlighted(dom("pre"), step.reasoning, query));
+    container.append(thinking);
+  }
+  if (step.content) container.append(payloadBlock("Model response", step.content, query, ""));
+  for (const action of step.actions || []) {
+    container.append(payloadBlock("Action · " + (action.tool || action.name || action.event_type || "tool"),
+      action.args ?? action.arguments ?? action, query, "action"));
+  }
+  for (const observation of step.observations || []) container.append(observationCard(observation, query));
+  if (step.compaction) container.append(payloadBlock("Compaction", step.compaction, query, "compaction"));
+  for (const error of step.errors || []) container.append(payloadBlock("Error", error, query, "error"));
+  return container;
+}
+
+function explorerCard(explorer, query) {
+  const box = dom("details", undefined, "explorer");
+  box.open = state.thinking || Boolean(query && lower(pretty(explorer)).includes(lower(query)));
+  box.append(dom("summary", "Explorer" + (explorer.mode ? " · " + explorer.mode : "")
+    + " · " + explorer.steps.length + " steps · " + explorer.files_read.length + " files read"));
+  if (explorer.files_read.length) {
+    const list = dom("ul");
+    explorer.files_read.forEach(path => list.append(highlighted(dom("li"), path, query)));
+    box.append(dom("h3", "Files read"), list);
+  }
+  if (explorer.report) box.append(payloadBlock("Report", explorer.report, query, ""));
+  for (const step of explorer.steps) box.append(dom("h3", "Explorer step " + step.step), stepEvents(step, query));
+  return box;
+}
+
+function renderReplayCards() {
+  const container = $("replay-cards"), tool = $("replay-tool").value;
+  const query = $("replay-search").value.trim();
+  state.replayCards.clear();
+  container.replaceChildren();
+  for (const record of state.steps) {
+    const {step, explorers} = record;
+    if (tool && !record.tools.has(tool)) continue;
+    if (query && !lower(pretty({step, explorers})).includes(lower(query))) continue;
+    const card = dom("article", undefined, "step-card");
+    card.tabIndex = -1;
+    const stats = dom("div", undefined, "summary-line");
+    stats.append(dom("h3", "Step " + step.step), fact("Tokens", number(totalTokens(step))),
+      fact("Cache", percent(step.step_cache_hit_rate)),
+      fact("Command", step.command_latency_ms == null ? em : number(step.command_latency_ms) + " ms"));
+    if (step.compaction) stats.append(badge("Compaction"));
+    card.append(stats, stepEvents(step, query));
+    for (const explorer of explorers) card.append(explorerCard(explorer, query));
+    if (step.step === state.activeStep) card.classList.add("active");
+    state.replayCards.set(step.step, card);
+    container.append(card);
+  }
+  $("step-count").textContent = state.replayCards.size + " of " + state.steps.length + " steps";
+  if (!state.replayCards.size) message(container, "No steps match these filters.");
+}
+
+function goToStep(step, reveal = false) {
+  if (!state.replayCards.has(step) && reveal) {
+    $("replay-tool").value = "";
+    $("replay-search").value = "";
+    renderReplayCards();
+  }
+  const card = state.replayCards.get(step);
+  if (!card) return;
+  $("tooltip").hidden = true;
+  state.replayCards.get(state.activeStep)?.classList.remove("active");
+  state.activeStep = step;
+  card.classList.add("active");
+  card.focus({preventScroll: true});
+  card.scrollIntoView({behavior: scrollBehavior(), block: "nearest"});
+}
+
+for (const button of document.querySelectorAll("nav button")) {
+  button.addEventListener("click", () => showView(button.dataset.view));
+}
+for (const input of [$("group"), $("hide-controls")]) input.addEventListener("change", renderOverview);
+$("select-all").addEventListener("click", () => {
+  visibleRuns().forEach(run => state.selected.add(run.run_id));
+  renderOverview();
+});
+$("clear-all").addEventListener("click", () => {
+  visibleRuns().forEach(run => state.selected.delete(run.run_id));
+  renderOverview();
+});
+for (const select of [$("run-a"), $("run-b")]) select.addEventListener("change", () => refreshCompare());
+for (const button of $("verdict-filters").querySelectorAll("button")) {
+  button.addEventListener("click", () => {
+    setVerdict(button.dataset.filter);
+    renderMatrix();
+  });
+}
+$("compare-repo").addEventListener("change", renderMatrix);
+$("compare-search").addEventListener("input", renderMatrix);
+$("replay-run").addEventListener("change", () => refreshReplayInstances());
+$("replay-instance").addEventListener("change", refreshReplayDetail);
+$("replay-tool").addEventListener("change", renderReplayCards);
+$("replay-search").addEventListener("input", renderReplayCards);
+$("toggle-thinking").addEventListener("click", () => showThinking(!state.thinking));
+document.addEventListener("keydown", event => {
+  if (state.view !== "replay" || $("replay-content").hidden || event.altKey || event.ctrlKey
+    || event.metaKey || !["ArrowLeft", "ArrowRight"].includes(event.key)
+    || event.target.closest("input, select, textarea, [contenteditable]")) return;
+  const ordered = [...state.replayCards.keys()];
+  if (!ordered.length) return;
+  event.preventDefault();
+  const index = ordered.indexOf(state.activeStep);
+  const next = index < 0 ? (event.key === "ArrowLeft" ? ordered.length - 1 : 0)
+    : Math.min(ordered.length - 1, Math.max(0, index + (event.key === "ArrowLeft" ? -1 : 1)));
+  goToStep(ordered[next]);
+});
+
+async function start() {
+  $("source").textContent = staticData ? "Static export" : "Local run registry";
+  try {
+    state.runs = (staticData?.overview || await fetchJson("/api/runs")).runs;
+    state.selected = new Set(state.runs.map(run => run.run_id));
+    const preferred = state.runs.filter(run => run.kind !== "control");
+    if (!preferred.length) $("hide-controls").checked = false;
+    const entries = state.runs.map(run => [run.run_id, run.run_id]);
+    const first = (preferred[0] || state.runs[0])?.run_id;
+    const second = (preferred[1] || preferred[0] || state.runs[1] || state.runs[0])?.run_id;
+    fillSelect($("run-a"), entries, first);
+    fillSelect($("run-b"), entries, second);
+    fillSelect($("replay-run"), entries, first);
+    renderOverview();
+    $("startup").hidden = true;
+    showView(state.view);
+  } catch (error) {
+    $("startup").textContent = error.message;
+    $("startup").classList.add("error");
+  }
+}
+start();
+</script>
+</body>
+</html>
