@@ -2,9 +2,12 @@
 
 from unittest.mock import MagicMock, Mock
 
+import pytest
+
 from harness.eval.selector import (
     CandidateVerdict,
     _failures,
+    _parse_review_choice,
     check_baseline_reproducers,
     rank_candidates,
     related_modules,
@@ -211,6 +214,8 @@ def test_source_candidate_removes_ancillary_hunks_and_keeps_source_patch():
 def test_llm_reviewer_breaks_same_tier_tie_for_more_complete_patch():
     verdict = CandidateVerdict(
         "reproduction_missing", source_paths=["src/_pytest/mark/expression.py"],
+        baseline_failures=["test_example::test_preexisting"],
+        candidate_failures=["test_example::test_preexisting"],
         regression_status="clean", reproduction_status="unavailable",
     )
     short_partial = "diff --git a/src/_pytest/mark/expression.py b/src/_pytest/mark/expression.py\n+only True\n"
@@ -231,9 +236,32 @@ def test_llm_reviewer_breaks_same_tier_tie_for_more_complete_patch():
     assert review_meta["selected"] == 3
     assert review_meta["used_fallback"] is False
     assert review_meta["candidates"] == [1, 3]
-    prompt = llm.chat.call_args.kwargs["messages"][1]["content"]
+    system, user = llm.chat.call_args.kwargs["messages"]
+    assert "bare JSON object" in system["content"]
+    assert "Do not include Markdown code fences or any surrounding text" in system["content"]
+    prompt = user["content"]
     assert "Handle True, False, None" in prompt
     assert "Candidate 1" in prompt and "Candidate 3" in prompt
+    assert prompt.count("- Existing-test failures: 1 -> 1") == 2
+    assert "test_example::test_preexisting" not in prompt
+
+
+@pytest.mark.parametrize("content", [
+    '{"selected": 2, "reason": "Keeps {} intact."}',
+    '```json\n{"selected": 2, "reason": "Keeps {} intact."}\n```',
+    (
+        'Review notes {invalid} {"note": "checked"}\n'
+        '```json\n{"selected": "2", "reason": "Keeps {} intact."}\n```\nEnd of review.'
+    ),
+])
+def test_parse_review_choice_accepts_json_in_surrounding_text(content):
+    assert _parse_review_choice(content, {1, 2}) == (2, "Keeps {} intact.")
+
+
+@pytest.mark.parametrize("selected", ["true", "2.0", '"2.0"', '" 2"', '"3"'])
+def test_parse_review_choice_rejects_invalid_candidate_numbers(selected):
+    number, _ = _parse_review_choice(f'{{"selected": {selected}}}', {1, 2})
+    assert number is None
 
 
 def test_llm_reviewer_skipped_when_tier_already_decides():
@@ -249,6 +277,52 @@ def test_llm_reviewer_skipped_when_tier_already_decides():
     reviewer.assert_not_called()
 
 
+def test_same_tier_prefers_fewer_regressions_over_more_passing_reproducers():
+    more_regressions = CandidateVerdict(
+        "regression", source_paths=["code.py"], regression_status="regression",
+        regressions=["first", "second"], reproductions={"check": "passed"},
+    )
+    fewer_regressions = CandidateVerdict(
+        "regression", source_paths=["code.py"], regression_status="regression", regressions=["first"],
+    )
+    reviewer = Mock()
+    entries = [(more_regressions, 1, "short"), (fewer_regressions, 2, "longer change")]
+    assert rank_candidates(entries, reviewer=reviewer) == (2, "longer change")
+    reviewer.assert_not_called()
+
+
+def test_same_tier_prefers_more_passing_reproducers_even_when_gate_failed():
+    fewer_passed = CandidateVerdict(
+        "reproduction_failed", source_paths=["code.py"], regression_status="clean",
+        reproduction_status="failed", reproductions={"main": "failed", "sibling": "unverified"},
+    )
+    more_passed = CandidateVerdict(
+        "reproduction_failed", source_paths=["code.py"], regression_status="clean",
+        reproduction_status="failed", reproductions={"main": "failed", "sibling": "passed"},
+    )
+    reviewer = Mock()
+    entries = [(fewer_passed, 1, "short"), (more_passed, 2, "longer change")]
+    assert rank_candidates(entries, reviewer=reviewer) == (2, "longer change")
+    reviewer.assert_not_called()
+
+
+def test_same_tier_prefers_more_resolved_baseline_failures_without_reviewer():
+    baseline_failures = ["test_example::test_first", "test_example::test_second"]
+    fewer_resolved = CandidateVerdict(
+        "reproduction_missing", source_paths=["code.py"], regression_status="clean",
+        baseline_failures=baseline_failures, candidate_failures=baseline_failures[1:],
+    )
+    more_resolved = CandidateVerdict(
+        "reproduction_missing", source_paths=["code.py"], regression_status="clean",
+        baseline_failures=baseline_failures, candidate_failures=[],
+    )
+    assert fewer_resolved.tier == more_resolved.tier == 3
+    reviewer = Mock()
+    entries = [(fewer_resolved, 1, "first change"), (more_resolved, 2, "second change")]
+    assert rank_candidates(entries, reviewer=reviewer) == (2, "second change")
+    reviewer.assert_not_called()
+
+
 def test_llm_reviewer_falls_back_cleanly_on_invalid_output_or_error():
     verdict = CandidateVerdict(
         "reproduction_missing", source_paths=["code.py"], regression_status="clean",
@@ -256,21 +330,22 @@ def test_llm_reviewer_falls_back_cleanly_on_invalid_output_or_error():
     llm = Mock()
     llm.chat.return_value = LLMResponse(content='{"selected": 99, "reason": "bad id"}')
     review_meta = {}
+    entries = [(verdict, 2, "short"), (verdict, 1, "longer patch")]
     chosen, patch = rank_candidates(
-        [(verdict, 1, "short"), (verdict, 2, "longer patch")],
+        entries,
         reviewer=lambda tied: review_tied_candidates(
             llm, repo="example/repo", problem_statement="bug", candidates=tied,
         ),
         review_out=review_meta,
     )
-    assert (chosen, patch) == (1, "short")
+    assert (chosen, patch) == (1, "longer patch")
     assert review_meta["used_fallback"] is True
 
     llm.chat.side_effect = RuntimeError("gateway timeout")
     chosen2, patch2 = rank_candidates(
-        [(verdict, 1, "short"), (verdict, 2, "longer patch")],
+        entries,
         reviewer=lambda tied: review_tied_candidates(
             llm, repo="example/repo", problem_statement="bug", candidates=tied,
         ),
     )
-    assert (chosen2, patch2) == (1, "short")
+    assert (chosen2, patch2) == (1, "longer patch")
