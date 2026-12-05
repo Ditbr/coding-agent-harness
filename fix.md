@@ -1,7 +1,9 @@
 # Coding Agent Harness 待解决问题清单（Fix Log）
 
 > 本文档作为项目**长期维护的问题追踪与修复台账**，统一记录开发、评测、远端算力与 Harness 迭代过程中发现的所有待解决问题。
-> 关联文档：[README.md](README.md) · [learn.md](learn.md) · [result.md](result.md) · [docs/devlog-week1.md](docs/devlog-week1.md) · [docs/week3-fix.md](docs/week3-fix.md) · [docs/week4-fix.md](docs/week4-fix.md) · [Week 4 开发日志](docs/devlog-week4.md)
+> 关联文档：[README.md](README.md) · [learn.md](learn.md) · [result.md](result.md) · [docs/devlog-week1.md](docs/devlog-week1.md) · [docs/week3-fix.md](docs/week3-fix.md) · [docs/week4-fix.md](docs/week4-fix.md) · [Week 4 开发日志](docs/devlog-week4.md) · [Week 5 计划](docs/week5-plan.md) · [Week 5 开发日志](docs/devlog-week5.md)
+>
+> 2026-12-05 · Week 5 执行面与看板已收官，全仓 **253 passed, 36 subtests passed**。
 
 ---
 
@@ -59,7 +61,7 @@
 | [FIX-035](docs/week3-fix.md#fix-035) | P2 | Eval / Best-of-K | `IN_PROGRESS` | Week 3 Day 6 收口 / Week 4 | 50 题归档回放双轨 `43/50` 且通过集合一致，总采样省 `32.0%`、估算采样费省 `26.1%`，待线上成本验收 |
 | [FIX-036](docs/week3-fix.md#fix-036) | P0 | Harness / Verification | `DONE` | Week 3 Day 6 收口 | 4 级排序非空兜底 + 零泄露 LLM Diff Reviewer 全量官方冷评验收通过：`archived` **23/30（22/26）**、`preflight-all` **24/30（23/26 = 88.5%，`+2/-0`）**，0 空补丁、打满三池 Oracle |
 | [FIX-037](docs/week4-fix.md#fix-037) | P1 | Eval / Ablation | `DONE` | Week 4 Day 3–5 | V0.1→V0.5 同题集消融已归档（`24 → 25 → 41 → 44 → 44 / 50`，V0.5 取 Preflight 首路早停轨），V0.3 达到旧题通过数、循环与缓存目标 |
-| [FIX-038](docs/week4-fix.md#fix-038) | P1 | Harness / Runtime | `IN_PROGRESS` | Week 4 Day 3 / Week 5 | 生成侧仓库错峰落地后，两轮 V0.2、V0.3、V0.4 共 4 轮 50 题生成及 6 并发官方评分均 0 重试、0 基础设施失败；远端隧道熔断与沙箱池待 Week 5 根治 |
+| [FIX-038](docs/week4-fix.md#fix-038) | P1 | Harness / Runtime | `IN_PROGRESS` | Week 4 Day 3 / Week 5 | 生成侧仓库错峰落地后，两轮 V0.2、V0.3、V0.4 共 4 轮 50 题生成及 6 并发官方评分均 0 重试、0 基础设施失败；Week 5 沙箱池和共享隧道熔断已落地，池并发与清理已远端实测，待上线后 50 题生成与评分全量复验 |
 | [FIX-039](docs/week4-fix.md#fix-039) | P2 | Infra / Repo | `DONE` | Week 4 Day 2 收口 | 两个镜像包清理释放 6.21 GB，Day 1 目录降至 49.73 MB，50 题数据权限及校验和已验证 |
 | [FIX-040](docs/week4-fix.md#fix-040) | P2 | Eval / Billing & Config | `DONE` | Week 4 Day 2 收口 | 批跑日志按配置汇率显示 CNY，`.env.example` 默认启用思考，自定义汇率回归测试通过 |
 | [FIX-041](docs/week4-fix.md#fix-041) | P2 | Harness / ACI | `TODO` | Week 5（消融后） | `run_command` 缺少单条命令硬超时封顶，V0.3/V0.4 偶发 `576s~600s` 长尾拖慢整批墙钟；Week 5 补齐可配置 `max_command_timeout_seconds` |
@@ -75,6 +77,7 @@
 | [FIX-051](docs/week4-fix.md#fix-051) | P0 | Harness / LLM | `DONE` | Week 4 Day 6 | 修复 Qwen 工具参数末尾丢失的 `}`，`edit_file` 错误率 `91.6% → 2.6%`；通过数 `31/50 → 35/50`，正式结果 0 P2P 回归 |
 | [FIX-052](docs/week4-fix.md#fix-052) | P1 | Harness / LLM | `DONE` | Week 4 Day 6 | 多 API Key 任务级强亲和与独立限流桶，支持硬熔断后永久重绑和全 Key 脱敏 |
 | [FIX-053](docs/week4-fix.md#fix-053) | P1 | Harness / Controller | `DONE` | Week 4 Day 6 | 连续 3 次无工具 `finish_reason="length"` 时熔断，保留工作区 diff |
+| [FIX-054](docs/week4-fix.md#fix-054) | P1 | Eval / Selector | `DONE` | Week 4 Day 6–7 | 修复前正式存档回放 `early` 44/50、`fixed` 42/50。补齐客观排序信号、Reviewer JSON 解析与主先验回退。 |
 
 ---
 
@@ -396,7 +399,7 @@
 
 > 为避免总台账单文件过长，自 Week 3 起各阶段新增问题详情按周独立维护，并在本文档顶部「问题总览」保持全量双向锚点索引：
 > - **Week 3 问题详情（`FIX-020` ~ `FIX-036`）**：见 [docs/week3-fix.md](docs/week3-fix.md)
-> - **Week 4 问题详情（`FIX-037` ~ `FIX-053`，含跨周承接项状态）**：见 [docs/week4-fix.md](docs/week4-fix.md)
+> - **Week 4 问题详情（`FIX-037` ~ `FIX-054`，含跨周承接项状态）**：见 [docs/week4-fix.md](docs/week4-fix.md)
 
 ---
 
@@ -421,6 +424,8 @@ V0.1 基线 Pass@1 为 10/30（33.3%）。排除有外网故障证据的样本�
 2026-11-27 恢复了 30 题基线评分和对照。RepoMap 尝试遇到网关限流，随后确认当前网关与费率配置和原基线不一致。消融暂停，原基线与对照报告可独立复核。
 
 2026-11-28 完成根因级 Harness 优化（消除 `keep_recent_observations=5` / `mask_threshold=600` 上下文失忆、`view_file` 扩窗至 300 行、升级系统提示词、支持 `--thinking enabled` 安全回放与 `finish_reason="length"` 截断恢复、畸形 JSON 容错、50 项单测全绿）。30 题零泄露官方评分从 **17/30（56.7%）** 提升至 **21/30（70.0%）**，26 题去噪达 **20/26（76.9%）**，空补丁与循环均降至 0，缓存命中率升至 **84.0%**。 [官方评分](runs/week3/boost-30-score/summary.json) · [基线对比](runs/week3/boost-30-comparison.json)
+
+2026-12-05 完成 Week 5 异步沙箱池、精准 GC、隧道恢复、停机续跑与只读轨迹看板。`FIX-038` 保留全量复验，`FIX-035` 线上早停成本、`FIX-041` 命令限时、`FIX-045` 同输入验证性能，以及 `FIX-022`、`FIX-043`、`FIX-049` 的难题和补测继续追踪。Week 6 使用同一个异步池接入 Webhook 自愈队列。[Week 5 开发日志](docs/devlog-week5.md)
 
 ## 新增问题模板（后续直接复制追加）
 

@@ -1,8 +1,8 @@
 # Coding Agent Harness 项目进展报告
 
-> 更新日期：2026-12-04
+> 更新日期：2026-12-05
 >
-> 相关文档：[学习手册](coding-agent-study-guide.md) · [Week 1 计划](week1-plan.md) · [Week 1 开发日志](devlog-week1.md) · [Week 4 计划](week4-plan.md) · [Week 4 开发日志](devlog-week4.md) · [Week 4 问题台账](week4-fix.md) · [技术笔记](../learn.md) · [验证与踩坑](../result.md)
+> 相关文档：[学习手册](coding-agent-study-guide.md) · [Week 1 计划](week1-plan.md) · [Week 1 开发日志](devlog-week1.md) · [Week 4 计划](week4-plan.md) · [Week 4 开发日志](devlog-week4.md) · [Week 4 问题台账](week4-fix.md) · [Week 5 计划](week5-plan.md) · [Week 5 开发日志](devlog-week5.md) · [技术笔记](../learn.md) · [验证与踩坑](../result.md)
 
 ---
 
@@ -21,6 +21,7 @@
 | **Week 4 Day 1–4** | ✅ 已完成 | 锁定 50 题零外网噪声 Verified 集（Gold `50/50`、Empty `0/50`）；单路严格单调演进：**V0.1 `24/50 (48.0%)`** → **V0.2 `25/50 (50.0%)`** → **V0.3 `41/50 (82.0%)`**（闭环 `FIX-033` `-43.9%`）→ **V0.4 Preflight Explorer 单路新高 `44/50 (88.0%)`**（新 24 题 `91.7%`，`+3/-0` vs V0.3、`+20/-0` vs V0.1，0 空补丁、0 循环、缓存 `95.26%`、¥16.06）。 |
 | **Week 4 Day 5** | ✅ 已收官 | V0.5 纯零泄露双轨归档完成（`FIX-044`/`046`/`047`/`048` 闭环）：原顺序双轨 `43/50`；**`V0.4 preflight` 置首后 `early` 达 `44/50（88.0%）`**（`+sympy-15875` 反超 `fixed` `43/50`），早停精确率 **`92.0%`**，总采样 `150 → 100`（后两路省 **`50.0%`** / ¥11.34），验证耗时 `26m02s` 持平 `fixed`。[消融矩阵](week4-fix.md#fix-048) |
 | **Week 4 Day 6–7** | ✅ 已收官 | 同 Harness 三档 V0.3 单路通过数为 **41 / 38 / 35（各 50 题）**，异构 Oracle **47/50（94.0%）**，历史累计 **48/50（96.0%）**。异构三池纯零泄露回放 `early` **44/50**、`fixed` **42/50**，完成 `FIX-050`～`054`。[Day 6 复盘](week4-fix.md#day6-review) · [FIX-054](week4-fix.md#fix-054) |
+| **Week 5** | ✅ 已收官 | 并发沙箱池、托管容器 GC、隧道熔断与优雅停机完成。看板扫描 **105** 个真实 Run，验收四类样本和五组静态导出。全仓 **253 passed, 36 subtests passed**。[Week 5 开发日志](devlog-week5.md) |
 
 ---
 
@@ -312,3 +313,9 @@ V0.4 对照的 1 项 P2P 失败来自未通过的 `sphinx-doc__sphinx-8056`。�
 - [FIX-054](week4-fix.md#fix-054) 依次比较 Tier、是否有回归、回归数、复现通过数和 `clean` 候选净消除的基线既有失败数。第 5 项优先选净消除数更多的候选，五项打平才调用 Reviewer。Reviewer 要求裸 JSON，兼容围栏、附带说明和字符串数字。基线有失败时，候选摘要仅展示已有测试失败数的 `before -> after`。Fallback 按修改路径共识度和候选编号保留主先验。
 
 全仓测试从 Week 3 封板的 **95 passed** 增至 **153 passed**。Week 5 承接异步沙箱池、资源预算与清理、隧道健康恢复、轨迹回放和消融看板，同时追踪真实线上早停成本（`FIX-035`）、验证性能（`FIX-045`）、执行面限时（`FIX-041`）及剩余硬题与补测（`FIX-022`、`FIX-043`、`FIX-049`）。[Week 5 计划](week5-plan.md)
+
+## 六、Week 5 · 异步并发沙箱池与零构建交互式看板
+
+- **执行面**。生成批跑接入 `SyncSandboxPool`，统一内存、CPU 和单仓并发配额。共享探针接管隧道熔断与自愈，托管标签约束 GC 范围，优雅停机保留可续跑记录。远端 `win-docker` 实测 6 任务并发峰值 3、单仓峰值 1，精准回收 2 个受管容器，首次 `SIGINT` 收尾后 0 受管容器残留。
+- **看板**。原生 DOM 与 SVG 提供消融总览、逐题 Diff 和 ReAct/Explorer 回放。只读服务按需加载详情，离线静态包支持按跨组判定差异选题。真实数据验收覆盖 4 类样本，五组静态包共导出 120 份逐题明细、72 条轨迹。
+- **回归与衔接**。Ruff 全绿，`pytest -q` 为 **253 passed, 36 subtests passed**。Week 6 复用原生 `asyncio` `SandboxPool` 承接 GitHub Webhook CI 自愈队列。Week 8 留存高清截图。[Week 5 开发日志](devlog-week5.md) · [Week 5 计划](week5-plan.md)

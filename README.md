@@ -149,6 +149,26 @@ Week 3 保留冻结 30 题的主指标，并使用新版网络噪声审计统一
 
 固定 V0.3 全前缀 Harness，`deepseek-flash`、`glm-5.3-flash`、`qwen3.8-reasoner` 分别通过 **41/50、38/50、35/50**。Qwen 首次通过 `sympy-14248`，同 Harness 并集 **46/50（92.0%）**，换入 DeepSeek V0.4 Preflight 后异构 Oracle 达 **47/50（94.0%）**，历史累计 **48/50（96.0%）**。[Week 4 开发日志](docs/devlog-week4.md) · [Day 6 报告](runs/week4/day6/report.md)
 
+## Week 5 · 并发沙箱池与交互式轨迹看板
+
+生成批跑使用带资源配额和仓库错峰的沙箱池，支持托管容器精准回收、隧道健康恢复和优雅停机。查看 Docker 连通性及托管容器，预演超龄容器清理。
+
+```bash
+coding-harness pool status --json
+coding-harness pool gc --dry-run --max-age 1800
+```
+
+去掉 `--dry-run` 执行清理。看板服务默认监听 `127.0.0.1`，按需加载逐题 Diff、ReAct 步骤和 Explorer 子轨迹。
+
+```bash
+coding-harness dashboard serve --runs-dir runs --port 8765 --open
+coding-harness dashboard export --runs-dir runs \
+  --runs week4/v01-baseline-50 week4/day3/v04-preflight-20261202-090116 \
+  --include-trajectories diffs --out /tmp/harness-dashboard-week4 --json
+```
+
+导出目录须位于 `runs/` 之外。直接打开导出的 `index.html` 可看总览和对比矩阵。通过本地 HTTP 打开静态包可加载逐题 Diff 与轨迹。[Week 5 开发日志](docs/devlog-week5.md) · [Week 5 计划](docs/week5-plan.md)
+
 ## 演进路线（8 周计划）
 
 - [x] **V0.0 基础框架**：EventStream + Local/Docker SandboxRuntime + 正交 ACI 工具 + ContextManager + AgentController + Eval 脚手架与全套单测
@@ -156,4 +176,5 @@ Week 3 保留冻结 30 题的主指标，并使用新版网络噪声审计统一
 - [x] **V0.2 精准定位**：V0.1 Bad Case 归因（E1~E6）+ Tree-sitter & Personalized PageRank Repo Map 升级
 - [x] **V0.3 长上下文与容错**：阈值自动 Compaction + Git Checkpoint/Rollback + 网关 Prompt Caching 降本验证
 - [x] **V0.4 验证闭环与解耦**：Reproduce → Fix → Verify 门禁 + 只读 Explorer Subagent + 50 题完整消融表
-- [ ] **工程化**：异步并发沙箱队列 + GitHub Webhook / CI 自愈提 Draft PR + 轨迹回放看板
+- [x] **Week 5 执行面与可观测性**：异步并发沙箱池、托管容器 GC、隧道健康恢复、零构建轨迹回放与消融看板
+- [ ] **Week 6 CI 自愈**：GitHub Webhook 异步队列与 Draft PR 闭环
