@@ -1,5 +1,6 @@
-"""Tests for full-featured coding-harness CLI (repomap + solve)."""
+"""Tests for the coding-harness CLI."""
 
+import json
 import subprocess
 from unittest.mock import MagicMock, Mock
 
@@ -190,3 +191,81 @@ def test_local_best_of_preserves_user_changes_and_exports_new_source(monkeypatch
     assert not (repo / "discard.py").exists()
     assert subprocess.check_output(["git", "diff", "--cached"], cwd=repo) == staged_before
     assert subprocess.check_output(["git", "diff"], cwd=repo) == unstaged_before
+
+
+def _pool_docker_runner(monkeypatch, *responses):
+    runner = Mock(side_effect=[subprocess.CompletedProcess([], *response) for response in responses])
+    monkeypatch.setattr("harness.runtime.health.subprocess.run", runner)
+    return runner
+
+
+def _pool_listing(created_at=None):
+    working_label = "coding-harness.managed=true"
+    if created_at is not None:
+        working_label += f",coding-harness.created_at={created_at}"
+    return "\n".join(
+        json.dumps({
+            "ID": f"id-{name}", "Names": name, "State": state, "Status": status, "Labels": label,
+        })
+        for name, state, status, label in [
+            ("working", "running", "Up 1 minute", working_label),
+            ("stopped", "exited", "Exited (0)", "coding-harness.managed=true"),
+            ("external", "dead", "Dead", "coding-harness.managed=false"),
+        ]
+    )
+
+
+def test_cli_pool_status(monkeypatch, capsys):
+    runner = _pool_docker_runner(monkeypatch, (0, "27.0.3\n", ""), (0, _pool_listing(), ""))
+    assert cli.main(["pool", "status"]) == 0
+    output = capsys.readouterr().out
+    assert "Docker: HEALTHY (27.0.3)" in output
+    assert "running=1 exited=1 dead=0 total=2" in output
+    assert "working" in output and "stopped" in output and "external" not in output
+    assert [call.args[0][1] for call in runner.call_args_list] == ["info", "ps"]
+
+
+def test_cli_pool_status_json(monkeypatch, capsys):
+    _pool_docker_runner(monkeypatch, (0, "27.0.3\n", ""), (0, _pool_listing(), ""))
+    assert cli.main(["pool", "status", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["docker_reachable"]
+    assert result["server_version"] == "27.0.3"
+    assert [result[name] for name in ("running", "exited", "dead", "total")] == [1, 1, 0, 2]
+    assert [container["name"] for container in result["containers"]] == ["working", "stopped"]
+
+
+def test_cli_pool_status_docker_unavailable_does_not_trigger_recovery(monkeypatch, capsys):
+    monkeypatch.setenv("HARNESS_TUNNEL_RECOVER_CMD", "restart-tunnel")
+    runner = _pool_docker_runner(monkeypatch, (1, "", "tunnel unavailable"))
+    assert cli.main(["pool", "status", "--json"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert not result["docker_reachable"]
+    assert result["state"] == "DEGRADED"
+    assert result["error"] == "tunnel unavailable"
+    runner.assert_called_once()
+
+
+def test_cli_pool_gc_dry_run(monkeypatch, capsys):
+    runner = _pool_docker_runner(monkeypatch, (0, _pool_listing(), ""))
+    assert cli.main(["pool", "gc", "--dry-run"]) == 0
+    output = capsys.readouterr().out
+    assert "dry run" in output
+    assert "matched=1 removed=0" in output
+    assert "stopped" in output and "external" not in output
+    runner.assert_called_once()
+
+
+def test_cli_pool_gc_json_applies_max_age(monkeypatch, capsys):
+    monkeypatch.setattr("harness.runtime.health.time.time", lambda: 160)
+    runner = _pool_docker_runner(
+        monkeypatch, (0, _pool_listing(created_at=100), ""), (0, "", ""), (0, "", ""),
+    )
+    assert cli.main(["pool", "gc", "--json", "--max-age", "60"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["matched"] == result["removed"] == ["working", "stopped"]
+    assert result["dry_run"] is False
+    assert [call.args[0] for call in runner.call_args_list[1:]] == [
+        ["docker", "rm", "-f", "id-working"],
+        ["docker", "rm", "-f", "id-stopped"],
+    ]
