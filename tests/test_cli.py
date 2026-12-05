@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from pathlib import Path
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -269,3 +270,51 @@ def test_cli_pool_gc_json_applies_max_age(monkeypatch, capsys):
         ["docker", "rm", "-f", "id-working"],
         ["docker", "rm", "-f", "id-stopped"],
     ]
+
+
+def test_cli_dashboard_serve(monkeypatch, tmp_path):
+    serve = Mock()
+    monkeypatch.setattr(cli, "serve_dashboard", serve)
+    assert cli.main(["dashboard", "serve"]) == 0
+    serve.assert_called_once_with(Path("runs"), host="127.0.0.1", port=8765, open_browser=False)
+    serve.reset_mock()
+
+    assert cli.main([
+        "dashboard", "serve", "--runs-dir", str(tmp_path), "--host", "::1", "--port", "0", "--open",
+    ]) == 0
+    serve.assert_called_once_with(tmp_path, host="::1", port=0, open_browser=True)
+
+
+def test_cli_dashboard_export(monkeypatch, tmp_path, capsys):
+    summary = Mock()
+    summary.to_dict.return_value = {"runs_exported": 2}
+    export = Mock(return_value=summary)
+    monkeypatch.setattr(cli, "export_dashboard", export)
+    destination = tmp_path / "export"
+    assert cli.main([
+        "dashboard", "export", "--runs-dir", str(tmp_path / "runs"), "--runs", "week4/a", "runs/week4/b",
+        "--include-trajectories", "top", "--max-trajectories", "5", "--out", str(destination), "--json",
+    ]) == 0
+    export.assert_called_once_with(
+        runs_dir=tmp_path / "runs", run_ids=["week4/a", "runs/week4/b"], out_dir=destination,
+        include_trajectories="top", max_trajectories=5,
+    )
+    assert json.loads(capsys.readouterr().out) == {"runs_exported": 2}
+
+    export.reset_mock()
+    assert cli.main(["dashboard", "export", "--out", str(destination)]) == 0
+    export.assert_called_once_with(
+        runs_dir=Path("runs"), run_ids=None, out_dir=destination,
+        include_trajectories="diffs", max_trajectories=30,
+    )
+    assert "Exported" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("args", [
+    ["serve", "--port", "-1"],
+    ["export"],
+    ["export", "--out", "export", "--max-trajectories", "-1"],
+])
+def test_cli_dashboard_rejects_invalid_args(args):
+    with pytest.raises(SystemExit, match="2"):
+        cli.main(["dashboard", *args])

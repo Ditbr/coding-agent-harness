@@ -12,6 +12,7 @@ from pathlib import Path
 
 from harness.agent.controller import AgentController, AgentRunResult
 from harness.config import HarnessConfig
+from harness.dashboard import export_dashboard, serve_dashboard
 from harness.eval.selector import source_candidate
 from harness.events.stream import EventStream, JsonlTrajectoryLogger
 from harness.llm.client import OpenAICompatibleClient
@@ -65,6 +66,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_gc.add_argument("--dry-run", action="store_true", help="List candidates without removing them")
     p_gc.add_argument("--max-age", type=int, default=1800, help="Maximum age in seconds (default: 1800)")
     p_gc.add_argument("--json", action="store_true", help="Output JSON")
+
+    dashboard = sub.add_parser("dashboard", help="Serve or export the read-only run dashboard")
+    dashboard_sub = dashboard.add_subparsers(dest="dashboard_command", required=True)
+    p_serve = dashboard_sub.add_parser("serve", help="Start the local dashboard")
+    p_serve.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    p_serve.add_argument("--host", default="127.0.0.1")
+    p_serve.add_argument("--port", type=int, default=8765)
+    p_serve.add_argument("--open", dest="open_browser", action="store_true")
+    p_export = dashboard_sub.add_parser("export", help="Write an offline dashboard bundle")
+    p_export.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    p_export.add_argument("--runs", nargs="+", metavar="ID_OR_PATH")
+    p_export.add_argument(
+        "--include-trajectories", choices=("none", "diffs", "top", "all"), default="diffs"
+    )
+    p_export.add_argument("--max-trajectories", type=int, default=30)
+    p_export.add_argument("--out", type=Path, required=True)
+    p_export.add_argument("--json", action="store_true", help="Output JSON")
     return parser
 
 
@@ -267,6 +285,37 @@ def _run_pool_gc(args: argparse.Namespace) -> int:
     return int(bool(report.errors))
 
 
+def _run_dashboard(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    try:
+        if args.dashboard_command == "serve":
+            if not 0 <= args.port <= 65535:
+                parser.error("--port must be between 0 and 65535")
+            serve_dashboard(
+                args.runs_dir, host=args.host, port=args.port, open_browser=args.open_browser
+            )
+            return 0
+        if args.max_trajectories < 0:
+            parser.error("--max-trajectories must be nonnegative")
+        summary = export_dashboard(
+            runs_dir=args.runs_dir,
+            run_ids=args.runs,
+            out_dir=args.out,
+            include_trajectories=args.include_trajectories,
+            max_trajectories=args.max_trajectories,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"Dashboard error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(summary.to_dict()))
+    else:
+        print(
+            f"Exported {summary.runs_exported} runs, {summary.instances_exported} instance details"
+            f" and {summary.trajectories_exported} trajectories to {summary.out_dir}"
+        )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -280,6 +329,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.max_age < 0:
             parser.error("--max-age must be nonnegative")
         return _run_pool_gc(args)
+    if args.command == "dashboard":
+        return _run_dashboard(args, parser)
     return 1
 
 
