@@ -29,6 +29,7 @@
 | [FIX-051](#fix-051) | P0 | Harness / LLM | `DONE` | Week 4 Day 6 | 修复 Qwen 工具参数末尾丢失的 `}`，`edit_file` 错误率 `91.6% → 2.6%`；通过数 `31/50 → 35/50`，正式结果 0 P2P 回归 |
 | [FIX-052](#fix-052) | P1 | Harness / LLM | `DONE` | Week 4 Day 6 | 多 API Key 任务级强亲和与独立限流桶，支持硬熔断后永久重绑和全 Key 脱敏 |
 | [FIX-053](#fix-053) | P1 | Harness / Controller | `DONE` | Week 4 Day 6 | 连续 3 次无工具 `finish_reason="length"` 时熔断，保留工作区 diff |
+| [FIX-054](#fix-054) | P1 | Eval / Selector | `DONE` | Week 4 Day 6–7 | 异构三池正式回放 `early` 44/50、`fixed` 42/50。补齐客观排序信号、Reviewer JSON 解析与主先验回退 |
 
 ### 历史编号与状态索引
 
@@ -199,11 +200,11 @@ V0.4 对照的 1 项 P2P 失败来自未通过的 `sphinx-doc__sphinx-8056`。�
 | 换入 Preflight · DeepSeek V0.4 ∪ GLM V0.3 ∪ Qwen V0.3 | **47/50 (94.0%)** |
 | 历史累计 · 纳入上周与本周运行，含 V0.2 Core | **48/50 (96.0%)** |
 
-在 `47/50` 三支路并集里，Qwen 独有 `sympy__sympy-14248` 和 `pytest-dev__pytest-7324`，GLM 与 Qwen 共同补上 `sphinx-doc__sphinx-8056`。V0.2 Core 曾通过 `django__django-13212`，将历史覆盖推至 `48/50`。历史仅余 `matplotlib__matplotlib-26466` 与 `sphinx-doc__sphinx-9229`，加上 `django-13212` 的稳定解共 3 题，留待更强推理模型。Oracle 按已通过题目取并集，线上异构候选选择仍待实测。[V0.2 Core 评分](../runs/week4/day3/v02-core-score/summary.json)
+在 `47/50` 三支路并集里，Qwen 独有 `sympy__sympy-14248` 和 `pytest-dev__pytest-7324`，GLM 与 Qwen 共同补上 `sphinx-doc__sphinx-8056`。V0.2 Core 曾通过 `django__django-13212`，将历史覆盖推至 `48/50`。历史仅余 `matplotlib__matplotlib-26466` 与 `sphinx-doc__sphinx-9229`，加上 `django-13212` 的稳定解共 3 题，留待更强推理模型。Oracle 按已通过题目取并集。异构候选选择已完成双轨存档回放，线上采样成本仍待实测。[V0.2 Core 评分](../runs/week4/day3/v02-core-score/summary.json) · [异构回放](#fix-054)
 
 ---
 
-## 三、Week 4 问题详情（含跨周承接说明与新增项 `FIX-037` ~ `FIX-053`）
+## 三、Week 4 问题详情（含跨周承接说明与新增项 `FIX-037` ~ `FIX-054`）
 
 ### 跨周承接项 Week 4 最新进展索引
 
@@ -483,3 +484,12 @@ E1～E6 沿用已有离线归因规则。E1 为目标测试失败且提交路径
 
 - **状态** `DONE` · **优先级** P1 · **类别** Harness / Controller · **阶段** Week 4 Day 6。
 - `qwen3.8-reasoner` 的 16K 思考输出打满后可能持续返回无工具的 `finish_reason="length"`。`AgentController.run` 允许前两次纠偏，第三次连续命中时熔断并保留当时的工作区 diff。正常响应重置计数，避免将间歇截断累加成死循环。[AgentController](../src/harness/agent/controller.py) · [回归测试](../tests/test_agent_loop.py)
+
+### <a id="fix-054"></a>FIX-054 · 异构三池纯零泄露回放与候选筛选改进
+
+- **状态** `DONE` · **优先级** P1 · **类别** Eval / Selector · **阶段** Week 4 Day 6–7。
+- **正式回放**。修复前按 `DeepSeek V0.4 Preflight → GLM-5.3-Flash V0.3 → Qwen3.8-Reasoner V0.3` 取用存档样本，Oracle **47/50（94.0%）**。两轨相对 `DS-V0.4` 均新增 **0 项 P2P 回归**。`early` 沿用 `sphinx-doc__sphinx-8056` 的 DS 候选，保留基线已有的 1 项 P2P 失败。`fixed` 的官方 P2P 失败总数为 0。
+  - `early` **44/50（88.0%）**，相对 `DS-V0.4` `+0/-0`。采样 **101/150**、**¥50.53**，较 `fixed` 节省 **38.1%**。早停 25 题，精准度 **92.0%（23/25）**。选池 DS 39 / GLM 7 / Qwen 4，Reviewer fallback **7/25（28.0%）**。[官方评分](../runs/week4/day6/heterogeneous-best-of-3/early/score/summary.json) · [选择记录](../runs/week4/day6/heterogeneous-best-of-3/early/selection/decisions.json) · [采样记录](../runs/week4/day6/heterogeneous-best-of-3/early/selection/sampling.json)
+  - `fixed` **42/50（84.0%）**，相对 `DS-V0.4` `+1/-3`。翻盘 `sphinx-doc__sphinx-8056`，回退 `pydata__xarray-2905`、`scikit-learn__scikit-learn-12973`、`sympy__sympy-15875`。采样 **150/150**、**¥81.61**，选池 DS 27 / GLM 16 / Qwen 7。Reviewer 调用 46 次，其中 11 题的待评候选在官方评分中有通过也有未通过，最终命中 **6/11（54.5%，含 fallback）**，fallback **9/46（19.6%）**。[官方评分](../runs/week4/day6/heterogeneous-best-of-3/fixed/score/summary.json) · [选择记录](../runs/week4/day6/heterogeneous-best-of-3/fixed/selection/decisions.json) · [采样记录](../runs/week4/day6/heterogeneous-best-of-3/fixed/selection/sampling.json)
+- **根因**。① 同 Tier 未充分利用客观测试信号，遗漏回归数和 Tier 1 以外的复现通过数。② Reviewer JSON 解析容易被说明文字与花括号干扰，短补丁优先的 fallback 会在部分 Tier 覆盖主先验。③ 同 Tier 的异构评审稀释主力池，`fixed` 仅选回 27 题 DS 候选，新增 1 题通过的同时丢失基线 3 题。
+- **落地与验收**。按 Tier、是否有回归、回归数、复现通过数、净消除的基线既有失败数依次确定主排名。第 5 项在 `clean` 时优先选净消除数更多的候选，其余回归状态按 0 计。五项打平才调用 Reviewer。提示词要求裸 JSON。基线有失败时，候选摘要仅以 `before -> after` 展示已有测试失败数。解析器逐个尝试花括号起点，兼容附带说明、代码围栏、理由中的花括号和字符串编号。Fallback 优先选择修改路径共识度高的候选，共识度相同取最小编号。新增单测覆盖同为 Tier 3 时凭第 5 项决出胜者并跳过 Reviewer，全仓测试 153 项通过。[筛选器](../src/harness/eval/selector.py) · [单测](../tests/test_selector.py)

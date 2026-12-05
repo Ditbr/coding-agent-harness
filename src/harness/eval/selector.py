@@ -42,7 +42,8 @@ REVIEWER_SYSTEM_PROMPT = (
     "rather than a shorter partial workaround that misses edge cases.\n"
     "2. Correctness & root cause: prefer the patch that fixes the underlying mechanism cleanly without subtle bugs.\n"
     "3. Verification evidence: account for each candidate's existing-test regression status and reproducer outcome.\n"
-    'Return ONE JSON object only: {"selected": <candidate_number>, "reason": "<concise 1-2 sentence rationale>"}.'
+    'Return one bare JSON object: {"selected": <candidate_number>, "reason": "<concise 1-2 sentence rationale>"}. '
+    "Do not include Markdown code fences or any surrounding text."
 )
 CandidateReviewer = Callable[[list[tuple["CandidateVerdict", int, str]]], tuple[int | None, str]]
 
@@ -361,26 +362,25 @@ def verify_candidate(
 
 
 def _parse_review_choice(content: str, valid_numbers: set[int]) -> tuple[int | None, str]:
-    text = content.strip()
-    if text.startswith("```") and text.endswith("```"):
-        text = text.split("\n", 1)[1][:-3].strip()
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        match = re.search(r"\{[^{}]*\"selected\"[^{}]*\}", text, re.DOTALL)
-        if not match:
-            return None, "reviewer output was not valid JSON"
+    decoder = json.JSONDecoder()
+    error = "reviewer output contained no JSON object with a selected key"
+    for match in re.finditer(r"\{", content):
         try:
-            data = json.loads(match.group(0))
-        except json.JSONDecodeError:
-            return None, "reviewer output contained malformed JSON"
-    if not isinstance(data, dict):
-        return None, "reviewer output was not a JSON object"
-    selected = data.get("selected")
-    if isinstance(selected, bool) or not isinstance(selected, int) or selected not in valid_numbers:
-        return None, f"reviewer selected invalid candidate {selected!r}"
-    reason = str(data.get("reason", "")).strip()[:400]
-    return selected, reason
+            data, _ = decoder.raw_decode(content, match.start())
+        except ValueError:
+            continue
+        if not isinstance(data, dict) or "selected" not in data:
+            continue
+        selected = data["selected"]
+        if isinstance(selected, str) and selected.isdecimal():
+            try:
+                selected = int(selected)
+            except ValueError:
+                continue
+        if isinstance(selected, int) and not isinstance(selected, bool) and selected in valid_numbers:
+            return selected, str(data.get("reason", "")).strip()[:400]
+        error = f"reviewer selected invalid candidate {selected!r}"
+    return None, error
 
 
 def review_tied_candidates(
@@ -406,6 +406,11 @@ def review_tied_candidates(
             f"- Modified source files: {', '.join(verdict.source_paths) or '(none)'}\n"
             f"- Regression gate: {verdict.regression_status}"
             + (f" ({len(verdict.regressions)} regressions)" if verdict.regressions else "")
+            + (
+                f"\n- Existing-test failures: {len(verdict.baseline_failures)}"
+                f" -> {len(verdict.candidate_failures)}"
+                if verdict.baseline_failures else ""
+            )
             + f"\n- Independent reproducer gate: {verdict.reproduction_status}"
             + (" (diff truncated)" if truncated else "")
         )
@@ -427,18 +432,23 @@ def rank_candidates(
     reviewer: CandidateReviewer | None = None,
     review_out: dict | None = None,
 ) -> tuple[int | None, str]:
-    """Prefer corroborated signals, break same-tier ties via optional reviewer, and preserve fallback."""
+    """Rank by objective test signals before consulting the reviewer on ties."""
     eligible = [(verdict, number, patch) for verdict, number, patch in entries if verdict.tier]
     if not eligible:
         return None, ""
 
-    def primary_key(entry: tuple[CandidateVerdict, int, str]) -> tuple[int, bool, int]:
+    def primary_key(entry: tuple[CandidateVerdict, int, str]) -> tuple[int, bool, int, int, int]:
         verdict = entry[0]
+        resolved_baseline = (
+            len(set(verdict.baseline_failures) - set(verdict.candidate_failures))
+            if verdict.regression_status == "clean" else 0
+        )
         return (
             verdict.tier or 99,
             verdict.regression_status == "regression",
-            -sum(outcome == "passed" for outcome in verdict.reproductions.values())
-            if verdict.tier == 1 else 0,
+            len(verdict.regressions),
+            -sum(outcome == "passed" for outcome in verdict.reproductions.values()),
+            -resolved_baseline,
         )
 
     best_primary = min(primary_key(entry) for entry in eligible)
@@ -471,8 +481,6 @@ def rank_candidates(
     )
     _, number, patch = min(top_tied, key=lambda entry: (
         -agreement[tuple(entry[0].source_paths)],
-        # Keep the primary sample when the regression gate could not distinguish candidates.
-        entry[1] if entry[0].tier in (2, 4) else len(entry[2]),
         entry[1],
     ))
     return number, patch
