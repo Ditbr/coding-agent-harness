@@ -15,6 +15,37 @@ from harness.eval.runner import read_jsonl
 from harness.runtime.base import CommandResult
 
 
+@pytest.mark.parametrize("options", [
+    [],
+    ["--memory-budget", "8g", "--cpu-budget", "3.5", "--max-per-repo", "0", "--gc-orphans", "--tunnel-recover"],
+    ["--max-per-repo", "2"],
+])
+def test_batch_runtime_options_are_forwarded_only_when_supplied(monkeypatch, tmp_path, options):
+    dataset = tmp_path / "tasks.jsonl"
+    dataset.write_text(json.dumps({"instance_id": "a", "problem_statement": "Task"}) + "\n")
+    reproducers = tmp_path / "reproducers.json"
+    write_json(reproducers, {})
+    root = tmp_path / "run"
+    commands = []
+
+    def stage(command, **kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 130)
+
+    monkeypatch.setattr(subprocess, "run", stage)
+    monkeypatch.setattr(sys, "argv", [
+        "run_best_of_k.py", "--dataset", str(dataset), "--reproducers", str(reproducers),
+        "--output-dir", str(root), *options,
+    ])
+    assert runpy.run_path("scripts/run_best_of_k.py")["main"]() == 130
+    assert commands == [[
+        sys.executable, str(Path("scripts/run_agent_batch.py").resolve()),
+        "--dataset", str(dataset), "--output-dir", str(root / "fullprefix-1"),
+        "--workers", "4", "--max-steps", "40", "--thinking", "enabled",
+        "--pipefail", "--with-loop-recovery", *options,
+    ]]
+
+
 @pytest.mark.parametrize("archived, preflight_first", [(False, False), (True, False), (True, True)])
 def test_early_exit_locks_only_double_gate_candidates(monkeypatch, tmp_path, archived, preflight_first):
     dataset = tmp_path / "tasks.jsonl"

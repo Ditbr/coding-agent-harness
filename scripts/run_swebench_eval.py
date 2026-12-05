@@ -22,6 +22,7 @@ from harness.eval.runner import (
     write_predictions_jsonl,
 )
 from harness.runtime.docker_env import docker_environment
+from harness.runtime.health import GracefulStopController, ZombieReaper
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -32,7 +33,10 @@ TRANSPORT_ERRORS = (
 )
 
 
-def evaluate(args: argparse.Namespace, rows: list[dict], predictions: dict[str, dict]) -> dict:
+def evaluate(
+    args: argparse.Namespace, rows: list[dict], predictions: dict[str, dict],
+    stop_ctrl: GracefulStopController | None = None,
+) -> dict | None:
     import docker
     from requests.exceptions import ConnectionError, RequestException, Timeout
     from swebench.harness.constants import (
@@ -184,12 +188,14 @@ def evaluate(args: argparse.Namespace, rows: list[dict], predictions: dict[str, 
         result["seconds"] = round(time.monotonic() - task_start, 3)
         return result
 
-    def run_or_resume(row: dict) -> dict:
+    def run_or_resume(row: dict) -> dict | None:
         path = records / f'{row["instance_id"]}.json'
         if args.resume and path.is_file():
             prior = json.loads(path.read_text(encoding="utf-8"))
             if prior["status"] not in RETRYABLE_STATUSES:
                 return prior
+        if stop_ctrl is not None and stop_ctrl.stopping:
+            return None
         result = evaluate_one(row)
         write_json(path, result)
         return result
@@ -203,6 +209,8 @@ def evaluate(args: argparse.Namespace, rows: list[dict], predictions: dict[str, 
         for (idx, _), result in zip(scheduled, pool.map(lambda pair: run_or_resume(pair[1]), scheduled), strict=True):
             ordered[idx] = result
     results = [item for item in ordered if item is not None]
+    if len(results) < len(rows):
+        return None
 
     resolved = sum(result["resolved"] for result in results)
     summary = {
@@ -235,6 +243,7 @@ def main() -> int:
     parser.add_argument("--docker-timeout", type=int, default=60)
     parser.add_argument("--retries", type=int, default=2)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--gc-orphans", action="store_true", help="Reap orphaned sandboxes before and after evaluation")
     parser.add_argument("--network", choices=("default", "none"), default="default")
     parser.add_argument(
         "--pip-no-build-isolation",
@@ -290,7 +299,20 @@ def main() -> int:
         write_json(manifest, {"fingerprint": fingerprint})
     if args.mode != "predictions":
         write_predictions_jsonl(control, Path("predictions.jsonl"))
-    summary = evaluate(args, rows, predictions)
+    stop_ctrl = GracefulStopController(on_first_signal=lambda: print(
+        "Stopping evaluation dispatch. Waiting for running evaluations to write their checkpoints. "
+        "Use --resume to continue.", flush=True,
+    ))
+    with stop_ctrl:
+        try:
+            if args.gc_orphans:
+                ZombieReaper().reap()
+            summary = evaluate(args, rows, predictions, stop_ctrl)
+        finally:
+            if args.gc_orphans:
+                ZombieReaper().reap()
+    if summary is None:
+        return 130
     failures = infrastructure_failures(summary["instances"], excluded)
     summary.update(failures)
     if args.noise_audit:

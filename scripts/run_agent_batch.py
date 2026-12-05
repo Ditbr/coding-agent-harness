@@ -7,7 +7,8 @@ import json
 import math
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
@@ -22,15 +23,41 @@ from harness.events.stream import EventStream, JsonlTrajectoryLogger
 from harness.llm.client import LLMClient, OpenAICompatibleClient
 from harness.repomap.mapper import RepoMapper
 from harness.runtime.docker import DockerSandboxRuntime
+from harness.runtime.health import GracefulStopController, TunnelHealthMonitor, ZombieReaper
+from harness.runtime.pool import SandboxPoolConfig, SyncSandboxPool, parse_memory_mb
 from harness.tools.aci import build_default_tool_registry
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class _DispatchStopped(Exception):
+    """A task waiting for a sandbox was skipped after a stop request."""
+
+
+class _ContextSandbox:
+    """Adapt a context-managed runtime without start and stop methods to the pool."""
+
+    def __init__(self, manager, container_name: str) -> None:
+        self.container_name = container_name
+        self._manager = manager
+        self._runtime = None
+
+    def start(self) -> None:
+        self._runtime = self._manager.__enter__()
+
+    def stop(self) -> None:
+        if self._runtime is not None:
+            self._manager.__exit__(None, None, None)
+
+    def __getattr__(self, name: str):
+        return getattr(self._runtime, name)
 
 
 def run_instance(
     instance: AgentTask, llm: LLMClient, cfg: HarnessConfig, output: Path,
     with_repomap: bool = False, with_verification: bool = False, with_repomap_tool: bool = False,
     with_explorer: bool = False, explorer_mode: str | None = None,
+    sandbox_pool: SyncSandboxPool | None = None,
 ) -> tuple[Prediction, dict]:
     run_id = output.name
     trajectory = Path("trajectories") / f"{instance.instance_id}.jsonl"
@@ -40,10 +67,24 @@ def run_instance(
     stream.subscribe(JsonlTrajectoryLogger(output / trajectory))
     start = time.monotonic()
     try:
-        with DockerSandboxRuntime(
-            image=instance.docker_image, config=cfg.sandbox,
-            platform="linux/amd64", base_commit=instance.base_commit,
-        ) as runtime:
+        runtime_options = {
+            "image": instance.docker_image, "config": cfg.sandbox,
+            "platform": "linux/amd64", "base_commit": instance.base_commit,
+        }
+        sandbox = (
+            DockerSandboxRuntime(**runtime_options) if sandbox_pool is None else sandbox_pool.acquire(
+                instance_id=instance.instance_id, repo=instance.repo, **runtime_options,
+            )
+        )
+        with ExitStack() as stack:
+            try:
+                runtime = stack.enter_context(sandbox)
+            except (CancelledError, RuntimeError) as exc:
+                if sandbox_pool is not None and (
+                    isinstance(exc, CancelledError) or str(exc) == "Sandbox pool is closed"
+                ):
+                    raise _DispatchStopped from exc
+                raise
             tools = build_default_tool_registry(
                 runtime, enable_verification=with_verification,
                 enable_checkpoints=cfg.recover_tool_loops or with_verification, repo=instance.repo,
@@ -64,6 +105,8 @@ def run_instance(
             )
         outcome = asdict(result)
         patch = outcome.pop("patch")
+    except _DispatchStopped:
+        raise
     except Exception as exc:  # noqa: BLE001 - isolate a failed instance from the rest of the batch
         error = redact_api_keys(f"{type(exc).__name__}: {exc}", cfg.llm.resolved_api_keys())
         events = stream.events
@@ -100,6 +143,11 @@ def main() -> int:
     parser.add_argument("--max-cost", type=float)
     parser.add_argument("--thinking", choices=("", "disabled", "enabled"), help="Override LLM_THINKING")
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--memory-budget", help="Total sandbox memory in MiB or GiB (e.g. 8g)")
+    parser.add_argument("--cpu-budget", type=float, help="Total sandbox CPU cores")
+    parser.add_argument("--max-per-repo", type=int, default=2, help="Concurrent sandboxes per repository (<=0: unlimited)")
+    parser.add_argument("--gc-orphans", action="store_true", help="Reap orphaned sandboxes before and after the batch")
+    parser.add_argument("--tunnel-recover", action="store_true", help="Monitor the Docker tunnel and enable recovery")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--pipefail", action="store_true")
     parser.add_argument("--with-repomap", action="store_true")
@@ -111,6 +159,16 @@ def main() -> int:
     parser.add_argument("--with-compaction", action="store_true")
     parser.add_argument("--compaction-tokens", type=int)
     args = parser.parse_args()
+    memory_budget_mb = None
+    if args.memory_budget is not None:
+        try:
+            memory_budget_mb = parse_memory_mb(args.memory_budget)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if memory_budget_mb <= 0:
+            parser.error("--memory-budget must be positive")
+    if args.cpu_budget is not None and (not math.isfinite(args.cpu_budget) or args.cpu_budget <= 0):
+        parser.error("--cpu-budget must be finite and positive")
     if args.with_repomap and args.with_repomap_tool:
         parser.error("Choose either --with-repomap or --with-repomap-tool")
     cfg = HarnessConfig.from_env()
@@ -204,30 +262,111 @@ def main() -> int:
 
     llm = OpenAICompatibleClient(cfg.llm)
 
-    def run_and_checkpoint(item: AgentTask) -> tuple[Prediction, dict]:
-        with llm.bind_key() as task_llm:
-            prediction, outcome = run_instance(
-                item, task_llm, cfg, output, args.with_repomap, args.with_verification, args.with_repomap_tool,
-                args.with_explorer, explorer_mode,
-            )
+    def run_and_checkpoint(item: AgentTask) -> tuple[Prediction, dict] | None:
+        if stop_ctrl.stopping:
+            return None
+        try:
+            with llm.bind_key() as task_llm:
+                prediction, outcome = run_instance(
+                    item, task_llm, cfg, output, args.with_repomap, args.with_verification, args.with_repomap_tool,
+                    args.with_explorer, explorer_mode, sandbox_pool,
+                )
+        except _DispatchStopped:
+            if not stop_ctrl.stopping:
+                raise
+            return None
         write_json(records / f"{item.instance_id}.json", {"prediction": prediction.to_dict(), "result": outcome})
         return prediction, outcome
 
+    def reap_orphans(phase: str) -> None:
+        report = ZombieReaper().reap()
+        print(
+            f"ZombieReaper ({phase}): scanned={report.scanned}, removed={len(report.removed)}, "
+            f"errors={len(report.errors)}", flush=True,
+        )
+
     usd_to_cny = usd_to_cny_rate()
-    scheduled = interleave_by_repo(pending, repo_key=lambda item: item.repo)
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futures = [pool.submit(run_and_checkpoint, item) for item in scheduled]
-        for future in as_completed(futures):
-            prediction, outcome = future.result()
-            record = {"prediction": prediction.to_dict(), "result": outcome}
-            completed[prediction.instance_id] = record
+    scheduled = iter(interleave_by_repo(pending, repo_key=lambda item: item.repo))
+    stop_ctrl = GracefulStopController(on_first_signal=lambda: print(
+        "Stopping dispatch. Waiting for running tasks to write their checkpoints atomically. "
+        "Use --resume to continue.", flush=True,
+    ))
+
+    def create_runtime(**options):
+        # A dispatched worker may have been waiting for capacity in the pool.
+        if stop_ctrl.stopping:
+            raise _DispatchStopped
+        runtime = DockerSandboxRuntime(**options)
+        if not hasattr(runtime, "start"):
+            return _ContextSandbox(runtime, options["instance_id"])
+        return runtime
+
+    health_monitor = TunnelHealthMonitor() if args.tunnel_recover else None
+    sandbox_pool = SyncSandboxPool(SandboxPoolConfig(
+        max_containers=args.workers, memory_budget_mb=memory_budget_mb,
+        cpu_budget=args.cpu_budget, max_per_repo=args.max_per_repo,
+    ), runtime_factory=create_runtime, health_monitor=health_monitor)
+    pool_closed = False
+    try:
+        stop_ctrl.register_emergency_cleanup(sandbox_pool.close)
+        with stop_ctrl:
+            if args.gc_orphans:
+                reap_orphans("before batch")
+            if health_monitor is not None and not stop_ctrl.stopping:
+                health_monitor.start_background()
+            finished = 0
+            with ThreadPoolExecutor(max_workers=args.workers) as executor:
+                futures = set()
+                while True:
+                    while len(futures) < args.workers and not stop_ctrl.stopping:
+                        item = next(scheduled, None)
+                        if item is None:
+                            break
+                        futures.add(executor.submit(run_and_checkpoint, item))
+                    if not futures:
+                        break
+                    done, futures = wait(
+                        futures, timeout=0.25 if health_monitor is not None and not pool_closed else None,
+                        return_when=FIRST_COMPLETED,
+                    )
+                    if (not done and not pool_closed and stop_ctrl.stopping and not sandbox_pool.active_leases()):
+                        # Tunnel recovery may never arrive. There are no leases left to interrupt.
+                        stop_ctrl.uninstall()
+                        sandbox_pool.close()
+                        pool_closed = True
+                    for future in done:
+                        result = future.result()
+                        if result is None:
+                            continue
+                        prediction, outcome = result
+                        completed[prediction.instance_id] = {"prediction": prediction.to_dict(), "result": outcome}
+                        finished += 1
+                        export()
+                        print(
+                            f"{prediction.instance_id}: {outcome['status']}, {outcome['steps']} steps, "
+                            f"¥{outcome['total_cost_usd'] * usd_to_cny:.6f}, {outcome['patch_chars']} patch chars",
+                            flush=True,
+                        )
             export()
-            print(
-                f"{prediction.instance_id}: {outcome['status']}, {outcome['steps']} steps, "
-                f"¥{outcome['total_cost_usd'] * usd_to_cny:.6f}, {outcome['patch_chars']} patch chars",
-                flush=True,
-            )
-    export()
+    finally:
+        try:
+            if not pool_closed:
+                sandbox_pool.close()
+        finally:
+            try:
+                if health_monitor is not None:
+                    health_monitor.stop_background()
+                metrics = sandbox_pool.metrics()
+                print(
+                    f"PoolMetrics: peak_active={metrics.peak_active}, peak_memory_mb={metrics.peak_memory_mb}, "
+                    f"acquired_total={metrics.acquired_total}, released_total={metrics.released_total}, "
+                    f"release_errors={metrics.release_errors}, avg_wait_ms={metrics.avg_wait_ms:.3f}", flush=True,
+                )
+            finally:
+                if args.gc_orphans:
+                    reap_orphans("after batch")
+    if finished < len(pending):
+        return 130
     return int(any(record["result"]["status"] == "error" for record in completed.values()))
 
 
