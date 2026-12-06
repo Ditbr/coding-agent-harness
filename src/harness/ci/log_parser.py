@@ -34,7 +34,7 @@ class CIFailureContext:
     job_name: str = ""
     workflow_name: str = ""
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
 
@@ -129,9 +129,8 @@ def parse_ci_failure(
         elif line:
             in_traceback = False
 
-    tool: Tool = next(
-        (tool for tool in ("pytest", "unittest", "ruff") if diagnostics[tool]), "generic",
-    )
+    tool_order: tuple[Tool, ...] = ("pytest", "unittest", "ruff")
+    tool: Tool = next((tool for tool in tool_order if diagnostics[tool]), "generic")
     failed_tests = list(dict.fromkeys(
         pytest_nodes if tool == "pytest" else unittest_targets if tool == "unittest" else []
     ))

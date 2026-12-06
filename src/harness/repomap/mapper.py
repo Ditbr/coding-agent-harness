@@ -7,13 +7,13 @@ import hashlib
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from harness.runtime.base import SandboxRuntime
 
 if TYPE_CHECKING:
     import networkx as nx
-    from tree_sitter import Parser
+    from tree_sitter import Node, Parser
 
 
 @dataclass(slots=True)
@@ -139,7 +139,7 @@ class RepoMapper:
                 owners[name].add(file.path)
 
         for source, names in references_by_path.items():
-            weights: Counter[str] = Counter()
+            weights: dict[str, float] = {}
             for name, count in names.items():
                 targets = owners.get(name)
                 if targets is None:
@@ -149,7 +149,7 @@ class RepoMapper:
                     weight = min(count, 4) / target_count
                     for target in targets:
                         if target != source:
-                            weights[target] += weight
+                            weights[target] = weights.get(target, 0) + weight
             for target, weight in weights.items():
                 graph.add_edge(source, target, weight=weight)
 
@@ -163,10 +163,10 @@ class RepoMapper:
         return index
 
     @staticmethod
-    def _index_python(root) -> tuple[list[tuple[str, str]], Counter[str]]:
+    def _index_python(root: Node) -> tuple[list[tuple[str, str]], Counter[str]]:
         symbols = []
         references: Counter[str] = Counter()
-        stack = [(root, ())]
+        stack: list[tuple[Node, tuple[str, ...]]] = [(root, ())]
         while stack:
             node, scopes = stack.pop()
             node_type = node.type
@@ -174,15 +174,15 @@ class RepoMapper:
             if node_type in {"class_definition", "function_definition"}:
                 name_node = node.child_by_field_name("name")
                 if name_node is not None:
-                    name = name_node.text.decode("utf-8")
+                    name = cast(bytes, name_node.text).decode("utf-8")
                     if len(scopes) < 2:
                         params = node.child_by_field_name("parameters")
-                        args = " ".join(params.text.decode("utf-8").split()) if params else ""
+                        args = " ".join(cast(bytes, params.text).decode("utf-8").split()) if params else ""
                         kind = "class" if node_type == "class_definition" else "def"
                         symbols.append((name, f"{node.start_point.row + 1}: {kind} {'.'.join((*scopes, name))}{args}"))
                     scopes = (*scopes, name)
             if node_type == "identifier":
-                references[node.text.decode("utf-8")] += 1
+                references[cast(bytes, node.text).decode("utf-8")] += 1
                 continue
             child_count = node.named_child_count
             if child_count > 16:

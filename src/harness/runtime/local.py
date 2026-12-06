@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from harness.config import SandboxConfig
-from harness.runtime.base import CommandResult, SandboxRuntime, truncate_head_tail
+from harness.runtime.base import CommandResult, SandboxRuntime, SearchResult, truncate_head_tail
 from harness.runtime.search import search_files, workspace_files
 
 
@@ -86,13 +86,14 @@ class LocalWorkspaceRuntime(SandboxRuntime):
                 if not isinstance(exc, subprocess.TimeoutExpired):
                     raise
                 timed_out = True
-                stdout = exc.stdout or ""
-                stderr = exc.stderr or ""
-                if isinstance(stdout, bytes):
-                    stdout = stdout.decode("utf-8", errors="replace")
-                if isinstance(stderr, bytes):
-                    stderr = stderr.decode("utf-8", errors="replace")
-                stderr = f"{stderr}\nCommand timed out after {effective_timeout}s.".strip()
+                timeout_stdout = exc.stdout or ""
+                timeout_stderr = exc.stderr or ""
+                if isinstance(timeout_stdout, bytes):
+                    timeout_stdout = timeout_stdout.decode("utf-8", errors="replace")
+                if isinstance(timeout_stderr, bytes):
+                    timeout_stderr = timeout_stderr.decode("utf-8", errors="replace")
+                stdout = timeout_stdout
+                stderr = f"{timeout_stderr}\nCommand timed out after {effective_timeout}s.".strip()
                 exit_code = 124
 
         duration_ms = int((time.monotonic() - start_ts) * 1000)
@@ -127,7 +128,7 @@ class LocalWorkspaceRuntime(SandboxRuntime):
     def list_files(self, rel_dir: str = ".") -> list[str]:
         return list(workspace_files(self.workspace_root, self._resolve_safe(rel_dir)))
 
-    def search(self, query: str, path: str, file_glob: str, max_matches: int) -> tuple:
+    def search(self, query: str, path: str, file_glob: str, max_matches: int) -> SearchResult:
         if (
             type(self).list_files is not LocalWorkspaceRuntime.list_files
             or type(self).read_file is not LocalWorkspaceRuntime.read_file

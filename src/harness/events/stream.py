@@ -8,7 +8,8 @@ import stat
 from collections.abc import Callable
 from pathlib import Path
 from threading import RLock
-from typing import Self, TextIO
+from types import TracebackType
+from typing import Any, Self, TextIO
 
 from harness.events.schema import Event
 
@@ -86,7 +87,10 @@ class JsonlTrajectoryLogger:
     def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         self.close()
 
     def __del__(self) -> None:
@@ -94,8 +98,8 @@ class JsonlTrajectoryLogger:
             self.close()
 
     @staticmethod
-    def load(path: Path) -> list[dict]:
-        records: list[dict] = []
+    def load(path: Path) -> list[dict[str, Any]]:
+        records: list[dict[str, Any]] = []
         with Path(path).open("r", encoding="utf-8") as fh:
             for line in fh:
                 line = line.strip()

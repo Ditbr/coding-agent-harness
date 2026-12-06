@@ -76,6 +76,13 @@ Ruff 和 `git diff --check` 通过。定向回归 39 项通过，全量回归 47
 - 在 CI 测试环境启用 `mypy --strict` 和 `pytest-cov`。优先补齐运行时接口、错误分支和跨模块数据结构，为覆盖率薄弱分支补必要测试。
 - 保持运行时零新增必选依赖。CI 运行 Ruff、严格类型检查和覆盖率门禁，Docker 审计由独立入口按需触发。
 
+完成记录（本地 Python 3.12）
+
+- `.venv/bin/mypy src/harness` 在严格模式下通过，检查 44 个源文件，0 个错误。隔离的 `.[dev]` 与 `.[dev,repomap]` 环境也通过类型检查。
+- 语句覆盖率从 91.21% 提升到 92.71%，通过 85% 门禁。新增 17 个合成用例，覆盖 Docker exec 帧读取与超时、独立搜索脚本和 ACI 编辑拒绝分支。全量回归 493 项通过、1 项跳过、36 个子测试通过。
+- `runtime/search.py` 通过 Python 3.9 AST 语法检查，并在 Python 3.9.6 中独立运行合成搜索用例。
+- `.github/workflows/ci.yml` 已接入两项门禁。使用 CI 同款 extras 在本地隔离环境运行门禁，覆盖率为 92.68%，488 项通过、6 项跳过、36 个子测试通过。
+
 ### Stage 5 · Day 7 · 端到端全回归与收官归档
 
 - 验证本地与 Docker 的基本命令、文件操作、补丁导出和容器回收。复用独立 CI Demo 验证失败复现、修复和回归链路。
@@ -118,10 +125,10 @@ git diff --check
 git status --short
 ```
 
-Stage 4 的命令在安装测试依赖并完成类型配置后接入 CI。
+Stage 4 本地验收命令如下。严格模式由 `pyproject.toml` 启用。
 
 ```bash
-.venv/bin/mypy --strict src/harness
+.venv/bin/mypy src/harness
 .venv/bin/pytest --cov=harness --cov-report=term-missing --cov-fail-under=85 -q
 ```
 

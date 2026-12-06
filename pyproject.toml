@@ -14,7 +14,7 @@ dependencies = []
 docker = ["docker>=7.0.0"]
 repomap = ["tree-sitter>=0.23.0", "tree-sitter-python>=0.23.0", "networkx>=3.3", "scipy>=1.11"]
 eval = ["swebench==5.0.2"]
-dev = ["pytest>=8.0.0", "ruff>=0.6.0"]
+dev = ["pytest>=8.0.0", "ruff>=0.6.0", "mypy>=1.11.0", "pytest-cov>=5.0.0"]
 all = [
     "docker>=7.0.0",
     "tree-sitter>=0.23.0",
@@ -23,6 +23,8 @@ all = [
     "scipy>=1.11",
     "pytest>=8.0.0",
     "ruff>=0.6.0",
+    "mypy>=1.11.0",
+    "pytest-cov>=5.0.0",
     "swebench==5.0.2",
 ]
 
@@ -42,3 +44,25 @@ target-version = "py311"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["docker_stress: live Docker container red-team security stress tests"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = [
+    "docker", "docker.*",
+    "tree_sitter", "tree_sitter_python",
+    "networkx", "networkx.*",
+    "scipy", "scipy.*",
+    "swebench", "swebench.*",
+    "requests", "requests.*",
+]
+ignore_missing_imports = true
+
+[tool.coverage.run]
+source = ["harness"]
+
+[tool.coverage.report]
+show_missing = true

@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from types import TracebackType
 from typing import Self
 
 from harness.runtime.search import search_files
+
+# Docker's JSON transport turns each (line number, excerpt) tuple into a list.
+SearchResult = tuple[int, dict[str, int], Mapping[str, Sequence[tuple[int, str] | list[int | str]]]]
 
 
 def truncate_head_tail(text: str, max_chars: int = 8000, head_ratio: float = 0.30) -> tuple[str, bool]:
@@ -47,7 +51,10 @@ class SandboxRuntime(ABC):
         self.start()
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         self.stop()
 
     @abstractmethod
@@ -86,7 +93,7 @@ class SandboxRuntime(ABC):
                 except (OSError, UnicodeError):
                     continue
 
-    def search(self, query: str, path: str, file_glob: str, max_matches: int) -> tuple:
+    def search(self, query: str, path: str, file_glob: str, max_matches: int) -> SearchResult:
         return search_files(query, file_glob, self.list_files(path), self.read_file, max_matches)
 
     @abstractmethod

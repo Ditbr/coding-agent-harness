@@ -6,8 +6,10 @@ import codecs
 import ntpath
 import re
 import unicodedata
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from fnmatch import fnmatchcase
+from typing import cast
 from urllib.parse import urlsplit
 
 from harness.config import redact_api_keys
@@ -46,7 +48,7 @@ class PatchValidationResult:
     patch_bytes: int
     violations: list[str]
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
 
@@ -74,9 +76,8 @@ def _diff_path(value: str, prefix: str = "") -> str:
     if value.startswith('"'):
         if not re.fullmatch(_GIT_QUOTED_PATH, value):
             raise ValueError("Invalid quoted path")
-        value = codecs.escape_decode(value[1:-1].encode())[0].decode(
-            "utf-8", errors="surrogateescape",
-        )
+        escape_decode = cast(Callable[[bytes], tuple[bytes, int]], codecs.escape_decode)
+        value = escape_decode(value[1:-1].encode())[0].decode("utf-8", errors="surrogateescape")
     return value.removeprefix(prefix)
 
 
@@ -107,9 +108,9 @@ def _parse_patch(patch: str, violations: list[str]) -> list[_FileDiff]:
                     malformed = True
                 remaining = (max(old, 0), max(new, 0))
                 if line.startswith("+"):
-                    current.added_lines.append(line[1:])
+                    cast(_FileDiff, current).added_lines.append(line[1:])
                 elif line.startswith("-"):
-                    current.removed_lines.append(line[1:])
+                    cast(_FileDiff, current).removed_lines.append(line[1:])
                 continue
             malformed = True
             remaining = (0, 0)

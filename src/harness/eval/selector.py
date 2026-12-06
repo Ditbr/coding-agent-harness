@@ -213,8 +213,8 @@ def _failures(result: CommandResult, *, runner: str) -> set[str] | None:
             return None
         ids = (UNITTEST_FAILURE if runner == "django" else FAILURE_LINE).findall(output)
         if runner == "django":
-            summary = re.search(r"^FAILED \(([^\n]+)\)$", output, re.MULTILINE)
-            count = sum(map(int, re.findall(r"(?:failures|errors)=(\d+)", summary[1]))) if summary else 0
+            unittest_summary = re.search(r"^FAILED \(([^\n]+)\)$", output, re.MULTILINE)
+            count = sum(map(int, re.findall(r"(?:failures|errors)=(\d+)", unittest_summary[1]))) if unittest_summary else 0
         else:
             summaries = PYTEST_SUMMARY.findall(result.stdout)
             summary = summaries[-1] if summaries else ""
@@ -430,7 +430,7 @@ def rank_candidates(
     entries: list[tuple[CandidateVerdict, int, str]],
     *,
     reviewer: CandidateReviewer | None = None,
-    review_out: dict | None = None,
+    review_out: dict[str, list[int] | int | str | bool | None] | None = None,
 ) -> tuple[int | None, str]:
     """Rank by objective test signals before consulting the reviewer on ties."""
     eligible = [(verdict, number, patch) for verdict, number, patch in entries if verdict.tier]

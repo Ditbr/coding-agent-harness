@@ -11,8 +11,9 @@ import urllib.request
 import zipfile
 import zlib
 from dataclasses import asdict, dataclass
-from http.client import HTTPException
-from typing import Any
+from http.client import HTTPException, HTTPMessage, HTTPResponse
+from typing import IO, Any, Protocol, cast
+from urllib.response import addinfourl
 
 from harness.config import redact_api_keys
 
@@ -41,9 +42,9 @@ class WorkflowRunInfo:
     html_url: str
     workflow_name: str
     event: str
-    pull_requests: list[dict]
+    pull_requests: list[dict[str, Any]]
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
@@ -55,12 +56,15 @@ class FailedJobLog:
     html_url: str
     log_text: str
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def redirect_request(
+        self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str,
+        headers: HTTPMessage, newurl: str,
+    ) -> None:
         return None
 
 
@@ -90,6 +94,15 @@ def _validate_id(name: str, value: int) -> None:
         raise ValueError(f"{name} must be a positive integer")
 
 
+class _OpenRequest(Protocol):
+    def __call__(self, request: urllib.request.Request, /, *, timeout: float) -> HTTPResponse | addinfourl: ...
+
+
+class _RequestOpener(Protocol):
+    @property
+    def open(self) -> _OpenRequest: ...
+
+
 class GitHubClient:
     """Accept an optional single-request opener, either callable or with an open method.
 
@@ -101,7 +114,7 @@ class GitHubClient:
         token: str = "",
         *,
         api_base: str = "https://api.github.com",
-        opener=None,
+        opener: _RequestOpener | _OpenRequest | None = None,
         max_log_bytes: int = _DEFAULT_MAX_BYTES,
         timeout: float = 30,
     ):
@@ -113,7 +126,7 @@ class GitHubClient:
         self._timeout = timeout
         if opener is None:
             opener = urllib.request.build_opener(_NoRedirect())
-        self._open = getattr(opener, "open", opener)
+        self._open = cast(_OpenRequest, getattr(opener, "open", opener))
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__}>"
@@ -127,7 +140,7 @@ class GitHubClient:
         self,
         path: str,
         *,
-        payload: dict | None = None,
+        payload: dict[str, object] | None = None,
         max_bytes: int = _DEFAULT_MAX_BYTES,
     ) -> tuple[bytes, str]:
         url = f"{self._api_base}{path}"
@@ -149,7 +162,7 @@ class GitHubClient:
                 if send_token:
                     request.add_unredirected_header("Authorization", f"Bearer {self._token}")
                 try:
-                    response = self._open(request, timeout=self._timeout)
+                    response: HTTPResponse | addinfourl = self._open(request, timeout=self._timeout)
                 except urllib.error.HTTPError as exc:
                     if exc.code not in _REDIRECT_STATUSES:
                         try:
@@ -184,7 +197,7 @@ class GitHubClient:
                 raise self._error(f"GitHub request failed: {exc}", status) from None
         raise AssertionError("redirect loop exhausted")
 
-    def _json(self, path: str, *, payload: dict | None = None) -> tuple[Any, str]:
+    def _json(self, path: str, *, payload: dict[str, object] | None = None) -> tuple[Any, str]:
         body, link = self._request(path, payload=payload)
         try:
             return json.loads(body.decode("utf-8")), link
@@ -211,7 +224,7 @@ class GitHubClient:
     def get_default_branch(self, repo: str) -> str:
         _validate_repo(repo)
         data, _ = self._json(f"/repos/{repo}")
-        return data["default_branch"]
+        return cast(str, data["default_branch"])
 
     def _decode_log(self, body: bytes) -> str:
         if not body.startswith(b"PK\x03\x04"):
@@ -246,7 +259,7 @@ class GitHubClient:
         _validate_id("run_id", run_id)
         if isinstance(max_jobs, bool) or not isinstance(max_jobs, int) or max_jobs < 0:
             raise ValueError("max_jobs must be a non-negative integer")
-        logs = []
+        logs: list[FailedJobLog] = []
         page = 1
         while len(logs) < max_jobs:
             path = f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"
@@ -275,16 +288,16 @@ class GitHubClient:
             page += 1
         return logs
 
-    def find_existing_autofix_pr(self, repo: str, *, head_branch: str) -> dict | None:
+    def find_existing_autofix_pr(self, repo: str, *, head_branch: str) -> dict[str, Any] | None:
         _validate_repo(repo)
         owner, _ = repo.split("/")
         query = urllib.parse.urlencode({"state": "open", "head": f"{owner}:{head_branch}"})
         pulls, _ = self._json(f"/repos/{repo}/pulls?{query}")
-        return pulls[0] if pulls else None
+        return cast(dict[str, Any] | None, pulls[0] if pulls else None)
 
     def create_draft_pr(
         self, repo: str, *, title: str, body: str, head: str, base: str, draft: bool = True
-    ) -> dict:
+    ) -> dict[str, Any]:
         _validate_repo(repo)
         if not isinstance(head, str) or not head.startswith("ci-autofix/"):
             raise ValueError("head must start with ci-autofix/")
@@ -293,10 +306,10 @@ class GitHubClient:
         pr, _ = self._json(f"/repos/{repo}/pulls", payload={
             "title": title, "body": body, "head": head, "base": base, "draft": draft,
         })
-        return pr
+        return cast(dict[str, Any], pr)
 
-    def post_pr_comment(self, repo: str, pr_number: int, body: str) -> dict:
+    def post_pr_comment(self, repo: str, pr_number: int, body: str) -> dict[str, Any]:
         _validate_repo(repo)
         _validate_id("pr_number", pr_number)
         comment, _ = self._json(f"/repos/{repo}/issues/{pr_number}/comments", payload={"body": body})
-        return comment
+        return cast(dict[str, Any], comment)

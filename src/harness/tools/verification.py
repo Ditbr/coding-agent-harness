@@ -8,6 +8,7 @@ import re
 import shlex
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
+from typing import cast
 
 from harness.events.schema import Observation
 from harness.runtime.base import CommandResult, SandboxRuntime
@@ -157,7 +158,7 @@ def _is_source_path(path: PurePosixPath) -> bool:
 def _decode_git_path(raw: str) -> str:
     raw = raw.split("\t", 1)[0]
     if raw.startswith('"'):
-        return ast.literal_eval(raw).encode("latin-1").decode("utf-8", errors="replace")
+        return cast(str, ast.literal_eval(raw)).encode("latin-1").decode("utf-8", errors="replace")
     return raw
 
 
@@ -217,7 +218,7 @@ class VerificationGate:
 
     def _execute_test(
         self, command: str, targets: tuple[str, ...], timeout: int,
-    ) -> tuple[CommandResult, dict]:
+    ) -> tuple[CommandResult, dict[str, bool | str | list[str]]]:
         source = patch_changes(self.runtime.git_diff()).source
         result = self.runtime.run_command(command, timeout=timeout)
         output = result.combined_output
@@ -246,7 +247,7 @@ class VerificationGate:
             "baseline_reproduction": targets in self.reproductions,
         }
 
-    def run_command(self, command: str, timeout: int) -> tuple[CommandResult, dict]:
+    def run_command(self, command: str, timeout: int) -> tuple[CommandResult, dict[str, bool | str | list[str]]]:
         targets = _test_selection(command)
         if targets is None:
             return self.runtime.run_command(command, timeout=timeout), {}

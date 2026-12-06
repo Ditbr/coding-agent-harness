@@ -9,10 +9,10 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import Field, asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast, overload
 
 from harness.config import usd_to_cny_rate
 from harness.events.schema import EventType
@@ -25,12 +25,21 @@ _JSON_ESCAPE = re.compile(
     r"\\u[dD][89a-bA-B][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|"
     r"\\u[0-9a-fA-F]{4}|\\."
 )
-_JSON_SPACE = re.compile(r"[ \t\r\n]*")
 _DECODER = json.JSONDecoder()
+
+
+class _WhitespacePattern(Protocol):
+    def match(self, string: str, pos: int = 0) -> re.Match[str]: ...
+
+
+# The pattern also matches empty whitespace at every valid offset.
+_JSON_SPACE = cast(_WhitespacePattern, re.compile(r"[ \t\r\n]*"))
 
 
 class _Serializable:
     __slots__ = ()
+    if TYPE_CHECKING:
+        __dataclass_fields__: ClassVar[dict[str, Field[Any]]]
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -799,6 +808,20 @@ def _usage(value: Any) -> dict[str, int | float] | None:
         for key, raw in _mapping(value).items()
         if key in _USAGE_FIELDS and (number := _number(raw)) is not None
     } or None
+
+
+@overload
+def _add_usage(
+    left: dict[str, int | float] | None,
+    right: dict[str, int | float],
+) -> dict[str, int | float]: ...
+
+
+@overload
+def _add_usage(
+    left: dict[str, int | float] | None,
+    right: dict[str, int | float] | None,
+) -> dict[str, int | float] | None: ...
 
 
 def _add_usage(

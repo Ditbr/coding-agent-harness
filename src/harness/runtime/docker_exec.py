@@ -7,11 +7,36 @@ import struct
 import subprocess
 import time
 from contextlib import ExitStack
+from typing import Protocol, TypedDict, cast
 
 from harness.runtime.docker_env import docker_environment
 
 
-def open_exec_client():
+class _CreatedExec(TypedDict):
+    Id: str
+
+
+class _ExecStatus(TypedDict):
+    ExitCode: int | None
+
+
+class _ExecStream(Protocol):
+    def close(self) -> None: ...
+
+
+class _ExecSocket(Protocol):
+    def recv(self, size: int) -> bytes: ...
+    def settimeout(self, timeout: float) -> None: ...
+
+
+class DockerExecClient(Protocol):
+    def exec_create(self, container: str, cmd: list[str], *, workdir: str) -> _CreatedExec: ...
+    def exec_start(self, exec_id: str, *, socket: bool) -> _ExecStream: ...
+    def exec_inspect(self, exec_id: str) -> _ExecStatus: ...
+    def close(self) -> None: ...
+
+
+def open_exec_client() -> DockerExecClient | None:
     env = docker_environment()
     if env.get("SANDBOX_DOCKER_EXEC") == "cli" or any(
         env.get(key) for key in ("DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH")
@@ -28,18 +53,18 @@ def open_exec_client():
             ))
             if context.get("TLSMaterial"):
                 return None
-            host = context["Endpoints"]["docker"]["Host"]
+            host = cast(str, context["Endpoints"]["docker"]["Host"])
         if not host.startswith(("tcp://", "unix://")):
             return None
         # These endpoints use the same Engine API for exec on Docker Desktop and WSL2.
         client = docker.APIClient(base_url=host, version="1.44", timeout=10)
         client.trust_env = False
-        return client
+        return cast(DockerExecClient, client)
     except (ImportError, OSError, subprocess.SubprocessError, KeyError, ValueError):
         return None
 
 
-def exec_output(client, exec_id: str, timeout: int, deadline: float) -> tuple[str, str, int]:
+def exec_output(client: DockerExecClient, exec_id: str, timeout: int, deadline: float) -> tuple[str, str, int]:
     channels = {1: bytearray(), 2: bytearray()}
     with ExitStack() as stack:
         stream = client.exec_start(exec_id, socket=True)
@@ -47,7 +72,7 @@ def exec_output(client, exec_id: str, timeout: int, deadline: float) -> tuple[st
         stack.callback(stream.close)
         if response is not None:
             stack.callback(response.close)
-        sock = getattr(stream, "_sock", stream)
+        sock = cast(_ExecSocket, getattr(stream, "_sock", stream))
         # The HTTP parser may have prefetched bytes attached to the upgraded response.
         # Read through its buffer so fast commands cannot lose their first output frame.
         buffered = response.raw._fp.fp if response is not None else None

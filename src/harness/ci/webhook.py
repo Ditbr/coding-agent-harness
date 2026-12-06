@@ -14,7 +14,7 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Protocol, Self, TypeVar
+from typing import Any, Protocol, Self, TypeVar, cast
 from urllib.parse import urlsplit
 
 from harness.runtime.health import GracefulStopController, TunnelHealthMonitor
@@ -216,7 +216,7 @@ class CIWebhookService:
     def server_address(self) -> tuple[str, int]:
         if self._server is None:
             raise RuntimeError("Webhook service has not started")
-        return self._server.server_address
+        return cast(tuple[str, int], self._server.server_address)
 
     @property
     def port(self) -> int:
@@ -249,7 +249,7 @@ class CIWebhookService:
     def shutdown(self) -> None:
         self._request_stop()
         if self._http_thread is not None and self._http_thread.ident is not None:
-            self._server.shutdown()
+            cast(_WebhookHTTPServer, self._server).shutdown()
             self._http_thread.join()
         if self._server is not None:
             self._server.server_close()
@@ -395,7 +395,7 @@ class CIWebhookService:
             repo=repo,
             run_id=run_id,
             commit_sha=_string(run.get("head_sha")),
-            base_branch=_string(head_branch) or _string(repository.get("default_branch")) or "main",
+            base_branch=_string(head_branch) or _string(cast(dict[str, Any], repository).get("default_branch")) or "main",
             run_url=_string(run.get("html_url")),
             commit_message=_string(head_commit.get("message")) if isinstance(head_commit, dict) else "",
             dry_run=self.config.dry_run,

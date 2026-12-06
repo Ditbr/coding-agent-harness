@@ -21,7 +21,7 @@ from harness.events.schema import Event
 from harness.events.stream import EventStream, JsonlTrajectoryLogger
 from harness.llm.client import LLMClient, LLMResponse, OpenAICompatibleClient
 from harness.runtime.base import SandboxRuntime
-from harness.runtime.pool import SandboxPool
+from harness.runtime.pool import SandboxLeaseOptions, SandboxPool
 from harness.tools.aci import build_default_tool_registry
 
 from .github_client import GitHubClient, _validate_repo
@@ -58,7 +58,7 @@ class HealRequest:
     max_cost_usd: float = 0.50
     explorer_mode: str | None = "preflight"
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         for name in ("local_repo", "log_file", "out_dir"):
             if data[name] is not None:
@@ -92,7 +92,7 @@ class HealReport:
     errors: list[str] = field(default_factory=list)
     artifacts: dict[str, str] = field(default_factory=dict)
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
@@ -122,7 +122,7 @@ class _RedactingLLM(LLMClient):
         self._client = client
         self._secrets = secrets
 
-    def chat(self, messages: list[dict], tools: list[dict] | None = None) -> LLMResponse:
+    def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> LLMResponse:
         return self._client.chat(messages=_redact(messages, self._secrets), tools=tools)
 
 
@@ -227,7 +227,7 @@ class CIHealer:
         return HealReport(**self._redacted_report(report, secrets))
 
     @staticmethod
-    def _redacted_report(report: HealReport, secrets: tuple[str, ...]) -> dict:
+    def _redacted_report(report: HealReport, secrets: tuple[str, ...]) -> dict[str, Any]:
         data = report.to_dict()
         for name, value in data.items():
             if name not in {"status", "artifacts"}:
@@ -339,7 +339,7 @@ class CIHealer:
         sandbox_cfg = replace(
             cfg.sandbox, backend="docker", network_disabled=True, docker_image=request.docker_image,
         )
-        lease = {
+        lease: SandboxLeaseOptions = {
             "image": request.docker_image, "config": sandbox_cfg, "repo": request.repo,
             "instance_id": report.branch_name.removeprefix(_BRANCH_PREFIX),
             "base_commit": report.commit_sha,
@@ -348,7 +348,8 @@ class CIHealer:
         }
         repair_dir = workspace / "repair"
         await _in_worker(self._clone, str(workspace / "base"), repair_dir)
-        async with self._sandbox_pool.acquire(**lease, workspace_src=str(repair_dir)) as runtime:
+        lease["workspace_src"] = str(repair_dir)
+        async with self._sandbox_pool.acquire(**lease) as runtime:
             before = await _in_worker(runtime.run_command, report.repro_cmd)
             report.repro_before_output = before.combined_output
             if before.exit_code == 0:
@@ -373,7 +374,8 @@ class CIHealer:
 
         verify_dir = workspace / "verify"
         await _in_worker(self._clone, str(workspace / "base"), verify_dir)
-        async with self._sandbox_pool.acquire(**lease, workspace_src=str(verify_dir)) as runtime:
+        lease["workspace_src"] = str(verify_dir)
+        async with self._sandbox_pool.acquire(**lease) as runtime:
             try:
                 await _in_worker(runtime.apply_patch, report.patch)
             except (RuntimeError, OSError) as exc:

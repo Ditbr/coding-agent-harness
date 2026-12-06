@@ -3,17 +3,23 @@
 The CLI in this module also runs inside historical SWE-bench Python environments.
 """
 
+from __future__ import annotations
+
 import fnmatch
 import json
 import os
 import re
 import sys
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
 IGNORED_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache"}
 
 
-def _workspace_symlink_file(root, path):
+_LocalSearchResult = tuple[int, dict[str, int], dict[str, list[tuple[int, str]]]]
+
+
+def _workspace_symlink_file(root: Path, path: Path) -> bool:
     try:
         target = path.resolve(strict=True)
         target.relative_to(root)
@@ -22,7 +28,7 @@ def _workspace_symlink_file(root, path):
         return False
 
 
-def workspace_files(root, base, *, regular_only=False):
+def workspace_files(root: Path, base: Path, *, regular_only: bool = False) -> Iterator[str]:
     if base.is_symlink() and not _workspace_symlink_file(root, base):
         return
     if base.is_file():
@@ -56,7 +62,11 @@ def workspace_files(root, base, *, regular_only=False):
         pending.extend(reversed(subdirs))
 
 
-def search_files(query, file_glob, paths, read_file, max_matches):
+def search_files(
+    query: str, file_glob: str, paths: Iterable[str], read_file: Callable[[str], str],
+    max_matches: int,
+) -> _LocalSearchResult:
+    prefilter: Callable[[str], re.Match[str] | None] | None
     try:
         pattern = re.compile(query)
     except re.error:
@@ -71,8 +81,8 @@ def search_files(query, file_glob, paths, read_file, max_matches):
 
     match = pattern.search
 
-    counts = {}
-    excerpts = {}
+    counts: dict[str, int] = {}
+    excerpts: dict[str, list[tuple[int, str]]] = {}
     total = 0
     for path in paths:
         if file_glob and not (
@@ -106,7 +116,7 @@ if __name__ == "__main__":
     except (RuntimeError, ValueError):
         raise SystemExit("Path escapes the repository")
 
-    def read_workspace_file(rel_path):
+    def read_workspace_file(rel_path: str) -> str:
         path = (root / rel_path).resolve()
         try:
             path.relative_to(root)

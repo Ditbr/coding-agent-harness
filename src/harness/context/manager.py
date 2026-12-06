@@ -58,7 +58,7 @@ class ContextManager:
         if response.raw_message:
             # Keep standard replay fields (including reasoning_content for thinking models)
             # and drop non-standard gateway extras that can cause replay bloat or HTTP 400.
-            sanitized = {
+            sanitized: dict[str, Any] = {
                 key: response.raw_message[key]
                 for key in ("role", "content", "tool_calls", "reasoning_content")
                 if key in response.raw_message and response.raw_message[key] is not None
@@ -170,7 +170,7 @@ class ContextManager:
         return (self._message_bytes(self._messages) + self._message_bytes(tools) + 3) // 4
 
     @staticmethod
-    def _message_bytes(messages: list) -> int:
+    def _message_bytes(messages: list[dict[str, Any]]) -> int:
         return len(json.dumps(messages, ensure_ascii=False).encode("utf-8"))
 
     def compaction_messages(self, patch: str) -> list[dict[str, str]]:

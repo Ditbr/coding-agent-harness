@@ -6,6 +6,7 @@ import json
 import re
 import socket
 import webbrowser
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
@@ -71,7 +72,7 @@ def create_dashboard_server(
         def _reject_method(self) -> None:
             self.send_error(405)
 
-        def __getattr__(self, name: str):
+        def __getattr__(self, name: str) -> Callable[[], None]:
             # BaseHTTPRequestHandler dispatches even extension methods through do_*.
             if name.startswith("do_"):
                 return self._reject_method

@@ -365,9 +365,8 @@ def _run_ci_heal(args: argparse.Namespace, token: str) -> int:
     needs_log = args.log_file is None
     needs_sha = args.local_repo is None and not args.commit_sha
     needs_run = needs_log or needs_sha
-    run_id: str | int = args.run_id
-    if run_id.isascii() and run_id.isdecimal():
-        run_id = int(run_id)
+    raw_run_id: str = args.run_id
+    run_id: str | int = int(raw_run_id) if raw_run_id.isascii() and raw_run_id.isdecimal() else raw_run_id
     if run_id == "local" and needs_run:
         raise ValueError("Use --run-id to fetch CI details or supply --log-file and a local repo or commit SHA")
     if needs_run and (not isinstance(run_id, int) or run_id < 1):

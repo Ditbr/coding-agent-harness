@@ -6,6 +6,7 @@ import json
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from typing import Any
 
 from harness.agent.explorer import READ_TOOLS, Explorer
 from harness.agent.explorer import TOOL_NAME as EXPLORER_TOOL
@@ -71,7 +72,7 @@ class AgentController:
             )
         self.context = context if context is not None else ContextManager(system_prompt, config=self.config.context)
 
-    def _compact_context(self, rid: str, instance_id: str, step: int, tools: list[dict]) -> TokenUsage | None:
+    def _compact_context(self, rid: str, instance_id: str, step: int, tools: list[dict[str, Any]]) -> TokenUsage | None:
         before = self.context.estimated_request_tokens(tools)
         usage = None
         try:
@@ -154,7 +155,7 @@ class AgentController:
         explorer_call_id = "explorer-preflight"
         if self.explorer_mode:
             def record_exploration(
-                event_type: EventType, child_step: int, payload: dict, usage: TokenUsage | None,
+                event_type: EventType, child_step: int, payload: dict[str, Any], usage: TokenUsage | None,
             ) -> None:
                 nonlocal total_cost, total_prompt, total_cached, total_completion
                 if usage is not None:

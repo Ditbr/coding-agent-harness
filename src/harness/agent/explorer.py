@@ -6,6 +6,7 @@ import json
 import time
 from collections.abc import Callable
 from pathlib import PurePosixPath
+from typing import Any
 
 from harness.context.manager import ContextManager
 from harness.events.schema import EventType, Observation, TokenUsage
@@ -34,7 +35,7 @@ SYSTEM_PROMPT = (
     "The parent agent will implement any changes. " + REPORT_INSTRUCTIONS
 )
 
-EventCallback = Callable[[EventType, int, dict, TokenUsage | None], None]
+EventCallback = Callable[[EventType, int, dict[str, Any], TokenUsage | None], None]
 
 
 def _location(value: object) -> bool:

@@ -7,7 +7,7 @@ import re
 from collections import Counter, deque
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar, cast
 
 from harness.eval.models import (
     AgentTask,
@@ -45,8 +45,8 @@ def interleave_by_repo(items: Sequence[_T], repo_key: Callable[[_T], str]) -> li
     return scheduled
 
 
-def infrastructure_failures(rows: list[dict], noise_ids: set[str] | frozenset[str]) -> dict[str, list[dict]]:
-    failures: dict[str, list[dict]] = {"clean_infra_failures": [], "noise_infra_failures": []}
+def infrastructure_failures(rows: list[dict[str, Any]], noise_ids: set[str] | frozenset[str]) -> dict[str, list[dict[str, Any]]]:
+    failures: dict[str, list[dict[str, Any]]] = {"clean_infra_failures": [], "noise_infra_failures": []}
     for row in rows:
         if row["status"] in EVALUATION_INTERRUPTED:
             iid = row["instance_id"]
@@ -61,7 +61,7 @@ def network_failure_evidence(path: Path) -> list[str]:
     return sorted(set(NETWORK_FAILURES.findall(path.read_text(encoding="utf-8", errors="replace"))))
 
 
-def read_jsonl(path: Path, *, allow_trailing_partial: bool = False) -> list[dict]:
+def read_jsonl(path: Path, *, allow_trailing_partial: bool = False) -> list[dict[str, Any]]:
     rows = []
     with Path(path).open("r", encoding="utf-8") as fh:
         for line_number, line in enumerate(fh, 1):
@@ -79,9 +79,9 @@ def read_jsonl(path: Path, *, allow_trailing_partial: bool = False) -> list[dict
 
 
 def load_instances_jsonl(path: Path) -> list[EvalInstance]:
-    def test_ids(raw: dict, name: str) -> list[str]:
+    def test_ids(raw: dict[str, Any], name: str) -> list[str]:
         value = raw.get(name, raw.get(name.lower(), []))
-        return json.loads(value) if isinstance(value, str) else list(value)
+        return cast(list[str], json.loads(value)) if isinstance(value, str) else list(value)
 
     return [
         EvalInstance(

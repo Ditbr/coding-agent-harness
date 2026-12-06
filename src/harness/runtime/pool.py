@@ -15,12 +15,28 @@ from concurrent.futures import Future
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
-from typing import Protocol, TypeVar
+from typing import NotRequired, Protocol, TypedDict, TypeVar, Unpack
 
 from harness.config import SandboxConfig
 from harness.runtime.docker import DockerSandboxRuntime
 
 _Snapshot = TypeVar("_Snapshot")
+
+
+class SandboxLeaseOptions(TypedDict):
+    image: str
+    instance_id: NotRequired[str]
+    repo: NotRequired[str]
+    config: NotRequired[SandboxConfig | None]
+    workdir: NotRequired[str]
+    platform: NotRequired[str | None]
+    base_commit: NotRequired[str | None]
+    host_mount: NotRequired[str | None]
+    workspace_src: NotRequired[str | None]
+
+
+class _WorkspaceOptions(TypedDict, total=False):
+    workspace_src: str
 
 
 def parse_memory_mb(spec: str | int | None) -> int:
@@ -243,7 +259,9 @@ class SandboxPool:
         if docker_memory.isdigit():
             docker_memory = f"{memory}m"
         config = replace(config, memory_limit=docker_memory)
-        workspace_options = {"workspace_src": workspace_src} if workspace_src is not None else {}
+        workspace_options: _WorkspaceOptions = (
+            {"workspace_src": workspace_src} if workspace_src is not None else {}
+        )
 
         def make_runtime() -> DockerSandboxRuntime:
             return self._runtime_factory(
@@ -353,7 +371,7 @@ class SyncSandboxPool:
             self._loop.close()
 
     @contextmanager
-    def acquire(self, **kwargs) -> Iterator[DockerSandboxRuntime]:
+    def acquire(self, **kwargs: Unpack[SandboxLeaseOptions]) -> Iterator[DockerSandboxRuntime]:
         manager = self._pool.acquire(**kwargs)
         with self._lock:
             if self._closing is not None:

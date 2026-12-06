@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal
+from typing import Literal, TypedDict
 
 from .loader import DashboardStore, InstanceCompareRow
 from .server import _read_index
@@ -16,6 +16,11 @@ from .server import _read_index
 TrajectoryMode = Literal["none", "diffs", "top", "all"]
 _BOOTSTRAP = "<!-- DASHBOARD_STATIC_DATA -->"
 _FAILURES = {"FAIL", "ERROR", "EMPTY"}
+
+
+class _Manifest(TypedDict):
+    run_slugs: dict[str, str]
+    instances: dict[str, dict[str, str]]
 
 
 @dataclass(slots=True)
@@ -27,7 +32,7 @@ class ExportSummary:
     include_trajectories: TrajectoryMode
     files: list[str]
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, object]:
         return asdict(self) | {"out_dir": str(self.out_dir)}
 
 
@@ -133,7 +138,7 @@ def export_dashboard(
     overview = {"runs": [store.get_run(run_id).to_dict() for run_id in selected]}
     rows = store.compare_runs(selected)
     compare = overview | {"rows": [row.to_dict() for row in rows]}
-    manifest = {
+    manifest: _Manifest = {
         "run_slugs": {run_id: _slug(run_id) for run_id in selected},
         "instances": {run_id: {} for run_id in selected},
     }

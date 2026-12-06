@@ -16,15 +16,21 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from types import FrameType
-from typing import Any, Literal, Self
+from typing import Any, Literal, Protocol, Self, cast
 
 from harness.runtime.docker_env import docker_environment
 
 MANAGED_LABEL = "coding-harness.managed=true"
 _TERMINAL_STATES = {"exited", "dead", "created"}
 _COMMAND_ERRORS = (OSError, subprocess.SubprocessError)
-_DockerRunner = Callable[..., subprocess.CompletedProcess[str]]
 _HealthState = Literal["HEALTHY", "DEGRADED"]
+
+
+class _DockerRunner(Protocol):
+    def __call__(
+        self, args: list[str], /, *, capture_output: Literal[True], text: Literal[True],
+        timeout: int, env: dict[str, str],
+    ) -> subprocess.CompletedProcess[str]: ...
 
 
 def _run_command(runner: _DockerRunner, command: list[str]) -> str:
@@ -88,7 +94,7 @@ class ZombieReaper:
     """Reap only containers carrying the harness's management label."""
 
     def __init__(self, runner: _DockerRunner | None = None) -> None:
-        self._runner = subprocess.run if runner is None else runner
+        self._runner = cast(_DockerRunner, subprocess.run) if runner is None else runner
 
     def list_managed_containers(self) -> list[ManagedContainer]:
         output = _run_command(
@@ -179,7 +185,7 @@ class TunnelHealthMonitor:
         self._failure_threshold = failure_threshold
         self._backoff_schedule = backoff_schedule
         self._recover_cooldown = recover_cooldown
-        self._runner = subprocess.run if runner is None else runner
+        self._runner = cast(_DockerRunner, subprocess.run) if runner is None else runner
         self._clock = clock
 
         self._condition = threading.Condition()

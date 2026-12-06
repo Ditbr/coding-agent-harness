@@ -11,12 +11,12 @@ import uuid
 from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryFile
-from typing import BinaryIO
+from typing import BinaryIO, cast
 
 from harness.config import SandboxConfig
-from harness.runtime.base import CommandResult, SandboxRuntime, truncate_head_tail
+from harness.runtime.base import CommandResult, SandboxRuntime, SearchResult, truncate_head_tail
 from harness.runtime.docker_env import docker_environment
-from harness.runtime.docker_exec import exec_output, open_exec_client
+from harness.runtime.docker_exec import DockerExecClient, exec_output, open_exec_client
 
 TRANSIENT_DOCKER_ERRORS = (
     "cannot connect to the docker daemon",
@@ -130,7 +130,7 @@ class DockerSandboxRuntime(SandboxRuntime):
                 self._labels[f"coding-harness.{name}"] = value
         self.container_name = f"coding-harness-{uuid.uuid4().hex[:10]}"
         self._container_id: str | None = None
-        self._exec_client = None
+        self._exec_client: DockerExecClient | None = None
         self._patch_base = "HEAD"
         self._checkpoints: dict[str, str] = {}
 
@@ -394,7 +394,7 @@ class DockerSandboxRuntime(SandboxRuntime):
         from requests.exceptions import RequestException, Timeout
 
         try:
-            return exec_output(self._exec_client, exec_id, timeout, deadline)
+            return exec_output(cast(DockerExecClient, self._exec_client), exec_id, timeout, deadline)
         except Timeout as exc:
             raise subprocess.TimeoutExpired("Docker SDK exec", timeout + 10) from exc
         except (DockerException, RequestException, OSError) as exc:
@@ -484,7 +484,7 @@ print(json.dumps(sorted(list_files())))
         self._raise_for_workspace_boundary(result)
         if result.exit_code:
             raise RuntimeError(result.combined_output or f"Failed to list {rel_dir}")
-        return json.loads(result.stdout)
+        return cast(list[str], json.loads(result.stdout))
 
     def python_sources(self) -> Iterator[tuple[str, str]]:
         # Read tracked Python sources in one exec instead of a round trip per file.
@@ -513,14 +513,14 @@ for raw_path in paths:
             path, source = json.loads(line)
             yield path, source
 
-    def search(self, query: str, path: str, file_glob: str, max_matches: int) -> tuple:
+    def search(self, query: str, path: str, file_glob: str, max_matches: int) -> SearchResult:
         script = Path(__file__).with_name("search.py").read_text(encoding="utf-8")
         command = shlex.join(["python3", "-c", script, query, path, file_glob, str(max_matches)])
         result = self._execute(command, 30, full_output=True)
         self._raise_for_workspace_boundary(result)
         if result.exit_code:
             raise RuntimeError(result.combined_output or f"Failed to search {path}")
-        total, counts, excerpts = json.loads(result.stdout)
+        total, counts, excerpts = cast(SearchResult, json.loads(result.stdout))
         return total, counts, excerpts
 
     def git_diff(self) -> str:
