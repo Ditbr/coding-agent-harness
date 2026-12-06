@@ -8,13 +8,18 @@ from .guardrails import (
     render_pr_body,
     validate_ci_patch,
 )
+from .healer import CIHealer, HealReport, HealRequest, HealStatus
 from .log_parser import CIFailureContext, build_heal_prompt, parse_ci_failure, strip_ci_noise
 
 __all__ = [
     "CIFailureContext",
+    "CIHealer",
     "FailedJobLog",
     "GitHubAPIError",
     "GitHubClient",
+    "HealReport",
+    "HealRequest",
+    "HealStatus",
     "PRReportData",
     "PatchPolicy",
     "PatchValidationResult",
