@@ -310,6 +310,13 @@ def test_patch_guardrails_prevent_verification_and_publish(case, edit, violation
     assert report.changed_files == [edit[0]]
     assert len(case.runtimes) == 1
     case.assert_redacted(report.patch)
+    report_path = case.out_dir / "report.json"
+    assert report.artifacts["report"] == str(report_path)
+    contents = report_path.read_text(encoding="utf-8")
+    case.assert_redacted(contents)
+    saved_report = json.loads(contents)
+    assert "[redacted]" in saved_report["repro_before_output"]
+    assert saved_report == report.to_dict()
     case.assert_no_publish()
 
 

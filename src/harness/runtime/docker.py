@@ -107,6 +107,7 @@ class DockerSandboxRuntime(SandboxRuntime):
             "--env", "LANG=C.UTF-8",
             "--env", "LC_ALL=C.UTF-8",
             "--env", "PYTHONIOENCODING=utf-8",
+            "--env", "PYTHONDONTWRITEBYTECODE=1",
             "--entrypoint", "/bin/sleep",
         ]
         if self.platform:
@@ -442,10 +443,19 @@ for raw_path in paths:
 
     def git_diff(self) -> str:
         base = shlex.quote(self._patch_base)
+        cache_excludes = shlex.join([
+            ":(top,exclude,glob)**/__pycache__/**",
+            ":(top,exclude,glob)**/*.pyc",
+            ":(top,exclude,glob)**/*.pyo",
+            ":(top,exclude,glob)**/.pytest_cache/**",
+            ":(top,exclude,glob)**/.ruff_cache/**",
+            ":(top,exclude,glob)**/.mypy_cache/**",
+        ])
         return self._checked_command(
             'set -e; temp_dir=$(mktemp -d); trap \'rm -rf "$temp_dir"\' EXIT; '
             'export GIT_INDEX_FILE="$temp_dir/index"; '
-            f"git read-tree {base}; git add -A; git diff --cached --binary --no-ext-diff {base} --",
+            f"git read-tree {base}; git add -A -- :/ {cache_excludes}; "
+            f"git diff --cached --binary --no-ext-diff {base} --",
             retry_timeout=True,
         )
 

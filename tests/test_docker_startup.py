@@ -13,6 +13,46 @@ def _proc(returncode: int, stdout: str = "", stderr: str = "") -> subprocess.Com
     return subprocess.CompletedProcess(args=["docker"], returncode=returncode, stdout=stdout, stderr=stderr)
 
 
+def test_docker_run_disables_python_bytecode_writes():
+    args = DockerSandboxRuntime().build_run_args()
+    setting = args.index("PYTHONDONTWRITEBYTECODE=1")
+    assert args[setting - 1] == "--env"
+
+
+def test_docker_git_diff_excludes_caches_without_gitignore(monkeypatch, tmp_path):
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
+
+    git("init", "-q")
+    (tmp_path / "value.py").write_text("value = 1\n")
+    git("add", "value.py")
+    rt = DockerSandboxRuntime()
+    monkeypatch.setattr(rt, "_patch_base", git("write-tree"))
+    (tmp_path / "value.py").write_text("value = 2\n")
+    (tmp_path / "new.py").write_text("new_value = 3\n")
+    for name in (
+        "__pycache__/root.data", "pkg/sub/__pycache__/nested.data", "standalone.pyc",
+        "pkg/standalone.pyo", ".pytest_cache/v/cache/nodeids", "pkg/.pytest_cache/data",
+        "pkg/.ruff_cache/data", "pkg/sub/.mypy_cache/data",
+    ):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\x00cache")
+
+    def run_diff(command, *, retry_timeout):
+        assert retry_timeout
+        return subprocess.check_output(["sh", "-c", command], cwd=tmp_path / "pkg", text=True)
+
+    monkeypatch.setattr(rt, "_checked_command", run_diff)
+    diff = rt.git_diff()
+    assert [line for line in diff.splitlines() if line.startswith("diff --git ")] == [
+        "diff --git a/new.py b/new.py",
+        "diff --git a/value.py b/value.py",
+    ]
+    assert git("ls-files") == "value.py"
+    assert "+value = 2" in diff
+
+
 def test_docker_start_retries_health_probe_with_exponential_backoff(monkeypatch):
     sleeps = []
     monkeypatch.setattr("harness.runtime.docker.time.sleep", sleeps.append)

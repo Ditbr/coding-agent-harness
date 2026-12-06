@@ -179,7 +179,6 @@ class CIHealer:
             regression_cmd=request.regression_cmd,
         )
         secrets = tuple(filter(None, (self._github_token,)))
-        report_path = None
         try:
             cfg = self._config if self._config is not None else HarnessConfig.from_env()
             secrets += cfg.llm.resolved_api_keys()
@@ -205,7 +204,6 @@ class CIHealer:
                     if verified:
                         body = self._pr_body(report, run_url, secrets, monotonic() - start)
                         if request.out_dir is not None:
-                            report_path = request.out_dir / "report.json"
                             await _in_worker(self._write_review_files, request.out_dir, report, body, secrets)
                         if request.dry_run:
                             report.status = "fixed_dry_run"
@@ -216,7 +214,8 @@ class CIHealer:
             report.errors.append(str(exc))
 
         report.seconds = monotonic() - start
-        if report_path is not None:
+        if request.out_dir is not None:
+            report_path = request.out_dir / "report.json"
             report.artifacts["report"] = str(report_path)
             try:
                 safe_report = self._redacted_report(report, secrets)
