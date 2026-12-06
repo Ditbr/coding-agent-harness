@@ -1,8 +1,8 @@
 # Coding Agent Harness 项目进展报告
 
-> 更新日期：2026-12-05
+> 更新日期：2026-12-06
 >
-> 相关文档：[学习手册](coding-agent-study-guide.md) · [Week 1 计划](week1-plan.md) · [Week 1 开发日志](devlog-week1.md) · [Week 4 计划](week4-plan.md) · [Week 4 开发日志](devlog-week4.md) · [Week 4 问题台账](week4-fix.md) · [Week 5 计划](week5-plan.md) · [Week 5 开发日志](devlog-week5.md) · [技术笔记](../learn.md) · [验证与踩坑](../result.md)
+> 相关文档：[学习手册](coding-agent-study-guide.md) · [Week 1 计划](week1-plan.md) · [Week 1 开发日志](devlog-week1.md) · [Week 4 计划](week4-plan.md) · [Week 4 开发日志](devlog-week4.md) · [Week 4 问题台账](week4-fix.md) · [Week 5 计划](week5-plan.md) · [Week 5 开发日志](devlog-week5.md) · [Week 6 计划](week6-plan.md) · [Week 6 开发日志](devlog-week6.md) · [技术笔记](../learn.md) · [验证与踩坑](../result.md)
 
 ---
 
@@ -22,6 +22,7 @@
 | **Week 4 Day 5** | ✅ 已收官 | V0.5 纯零泄露双轨归档完成（`FIX-044`/`046`/`047`/`048` 闭环）：原顺序双轨 `43/50`；**`V0.4 preflight` 置首后 `early` 达 `44/50（88.0%）`**（`+sympy-15875` 反超 `fixed` `43/50`），早停精确率 **`92.0%`**，总采样 `150 → 100`（后两路省 **`50.0%`** / ¥11.34），验证耗时 `26m02s` 持平 `fixed`。[消融矩阵](week4-fix.md#fix-048) |
 | **Week 4 Day 6–7** | ✅ 已收官 | 同 Harness 三档 V0.3 单路通过数为 **41 / 38 / 35（各 50 题）**，异构 Oracle **47/50（94.0%）**，历史累计 **48/50（96.0%）**。异构三池纯零泄露回放 `early` **44/50**、`fixed` **42/50**，完成 `FIX-050`～`054`。[Day 6 复盘](week4-fix.md#day6-review) · [FIX-054](week4-fix.md#fix-054) |
 | **Week 5** | ✅ 已收官 | 并发沙箱池、托管容器 GC、隧道熔断与优雅停机完成。看板扫描 **105** 个真实 Run，验收四类样本和五组静态导出。全仓 **253 passed, 36 subtests passed**。[Week 5 开发日志](devlog-week5.md) |
+| **Week 6** | ✅ 已收官 | 真实 GitHub Webhook → 隔离修复与验证 → **3/3 Draft PR 转绿**，合计 **¥0.0579**，远端受管容器 **0** 残留。全仓 **437 passed, 36 subtests passed**。[Week 6 开发日志](devlog-week6.md) |
 
 ---
 
@@ -319,3 +320,9 @@ V0.4 对照的 1 项 P2P 失败来自未通过的 `sphinx-doc__sphinx-8056`。�
 - **执行面**。生成批跑接入 `SyncSandboxPool`，统一内存、CPU 和单仓并发配额。共享探针接管隧道熔断与自愈，托管标签约束 GC 范围，优雅停机保留可续跑记录。远端 `win-docker` 实测 6 任务并发峰值 3、单仓峰值 1，精准回收 2 个受管容器，首次 `SIGINT` 收尾后 0 受管容器残留。
 - **看板**。原生 DOM 与 SVG 提供消融总览、逐题 Diff 和 ReAct/Explorer 回放。只读服务按需加载详情，离线静态包支持按跨组判定差异选题。真实数据验收覆盖 4 类样本，五组静态包共导出 120 份逐题明细、72 条轨迹。
 - **回归与衔接**。Ruff 全绿，`pytest -q` 为 **253 passed, 36 subtests passed**。Week 6 复用原生 `asyncio` `SandboxPool` 承接 GitHub Webhook CI 自愈队列。Week 8 留存高清截图。[Week 5 开发日志](devlog-week5.md) · [Week 5 计划](week5-plan.md)
+
+## 七、Week 6 · GitHub Webhook / Actions CI 自愈自动提 Draft PR 端到端闭环
+
+- **自愈链路**。Actions 日志结构化后由异步 Webhook Worker 交给 `SandboxPool`，在断网容器中复现、修复，过补丁护栏后再用干净容器跑复现与回归。CLI 默认 dry-run，显式启用发布且验证通过才创建 Draft PR。
+- **远端与实战**。`win-docker` 通过 `docker cp` 注入独立工作区，配合 `deepseek-flash` 完成 **3/3 dry-run（¥0.0425）**。真实 Demo 经 ECS 反向隧道接收 GitHub 失败事件，三个 Draft PR 对应的 CI 均转绿。真实闭环合计 **¥0.0579**，服务处理 **3** 个任务，沙箱租约 **6 次取得、6 次释放、0 次释放错误**，远端受管容器 **0** 残留。 [公开 Demo PR](https://github.com/Ditbr/ci-autofix-demo/pulls) · [完整实证](devlog-week6.md)
+- **加固与衔接**。修复缓存混入 Docker Diff（`FIX-055`）与失败报告缺失（`FIX-056`）。Ruff 全绿，全仓 **437 passed, 36 subtests passed**，零新增必选依赖。Week 7 承接红队安全压测、10K+ 文件大仓库性能压测与严格类型检查、覆盖率封板。 [Week 6 计划](week6-plan.md) · [Demo 演练准备](week6-demo-setup.md)

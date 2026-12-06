@@ -169,6 +169,20 @@ coding-harness dashboard export --runs-dir runs \
 
 导出目录须位于 `runs/` 之外。直接打开导出的 `index.html` 可看总览和对比矩阵。通过本地 HTTP 打开静态包可加载逐题 Diff 与轨迹。[Week 5 开发日志](docs/devlog-week5.md) · [Week 5 计划](docs/week5-plan.md)
 
+## Week 6 · GitHub Actions CI 自愈
+
+`ci heal` 处理指定的失败 Run，`ci serve` 接收带签名的 GitHub Webhook 并异步处理白名单仓库的失败事件。先按演练指南配置本地凭证和带测试依赖的容器镜像，再执行以下命令。 [Demo 演练准备](docs/week6-demo-setup.md)
+
+```bash
+coding-harness ci heal --repo "$DEMO_REPO" --run-id "$RUN_ID" \
+  --image "$CI_AUTOFIX_IMAGE" --out-dir "$HOME/week6-demo-results/manual/$RUN_ID"
+
+coding-harness ci serve --host 127.0.0.1 --port 8780 --allowed-repos "$DEMO_REPO" \
+  --image "$CI_AUTOFIX_IMAGE" --out-dir "$HOME/week6-demo-results/webhook"
+```
+
+两个命令默认 dry-run，验证成功后仍只保留本地报告。显式加 `--create-pr` 可在验证通过后发布 Draft PR。真实 Demo 已完成 **3/3 Draft PR 转绿**，总计 **¥0.0579**，远端受管容器 **0** 残留。 [公开 Demo PR](https://github.com/Ditbr/ci-autofix-demo/pulls) · [Week 6 计划](docs/week6-plan.md) · [Week 6 开发日志](docs/devlog-week6.md)
+
 ## 演进路线（8 周计划）
 
 - [x] **V0.0 基础框架**：EventStream + Local/Docker SandboxRuntime + 正交 ACI 工具 + ContextManager + AgentController + Eval 脚手架与全套单测
@@ -177,4 +191,4 @@ coding-harness dashboard export --runs-dir runs \
 - [x] **V0.3 长上下文与容错**：阈值自动 Compaction + Git Checkpoint/Rollback + 网关 Prompt Caching 降本验证
 - [x] **V0.4 验证闭环与解耦**：Reproduce → Fix → Verify 门禁 + 只读 Explorer Subagent + 50 题完整消融表
 - [x] **Week 5 执行面与可观测性**：异步并发沙箱池、托管容器 GC、隧道健康恢复、零构建轨迹回放与消融看板
-- [ ] **Week 6 CI 自愈**：GitHub Webhook 异步队列与 Draft PR 闭环
+- [x] **Week 6 CI 自愈**：GitHub Webhook 异步队列、隔离复现与回归验证，真实 **3/3 Draft PR 转绿**

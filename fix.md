@@ -1,9 +1,9 @@
 # Coding Agent Harness 待解决问题清单（Fix Log）
 
 > 本文档作为项目**长期维护的问题追踪与修复台账**，统一记录开发、评测、远端算力与 Harness 迭代过程中发现的所有待解决问题。
-> 关联文档：[README.md](README.md) · [learn.md](learn.md) · [result.md](result.md) · [docs/devlog-week1.md](docs/devlog-week1.md) · [docs/week3-fix.md](docs/week3-fix.md) · [docs/week4-fix.md](docs/week4-fix.md) · [Week 4 开发日志](docs/devlog-week4.md) · [Week 5 计划](docs/week5-plan.md) · [Week 5 开发日志](docs/devlog-week5.md)
+> 关联文档：[README.md](README.md) · [learn.md](learn.md) · [result.md](result.md) · [docs/devlog-week1.md](docs/devlog-week1.md) · [docs/week3-fix.md](docs/week3-fix.md) · [docs/week4-fix.md](docs/week4-fix.md) · [Week 4 开发日志](docs/devlog-week4.md) · [Week 5 计划](docs/week5-plan.md) · [Week 5 开发日志](docs/devlog-week5.md) · [Week 6 开发日志](docs/devlog-week6.md)
 >
-> 2026-12-05 · Week 5 执行面与看板已收官，全仓 **253 passed, 36 subtests passed**。
+> 2026-12-06 · Week 6 CI 自愈已收官，真实 Draft PR 的 Actions **3/3 转绿**，全仓 **437 passed, 36 subtests passed**。
 
 ---
 
@@ -78,6 +78,8 @@
 | [FIX-052](docs/week4-fix.md#fix-052) | P1 | Harness / LLM | `DONE` | Week 4 Day 6 | 多 API Key 任务级强亲和与独立限流桶，支持硬熔断后永久重绑和全 Key 脱敏 |
 | [FIX-053](docs/week4-fix.md#fix-053) | P1 | Harness / Controller | `DONE` | Week 4 Day 6 | 连续 3 次无工具 `finish_reason="length"` 时熔断，保留工作区 diff |
 | [FIX-054](docs/week4-fix.md#fix-054) | P1 | Eval / Selector | `DONE` | Week 4 Day 6–7 | 修复前正式存档回放 `early` 44/50、`fixed` 42/50。补齐客观排序信号、Reviewer JSON 解析与主先验回退。 |
+| [FIX-055](docs/devlog-week6.md#fix-055) | P1 | Runtime / Docker | `DONE` | Week 6 Stage 6 | 禁写 Python 字节码并排除各层级缓存，避免无 `.gitignore` 仓库的 pytest 产物触发二进制护栏。 |
+| [FIX-056](docs/devlog-week6.md#fix-056) | P1 | CI / Reporting | `DONE` | Week 6 Stage 6 | 配置产物目录后，`CIHealer.heal` 各返回状态均原子写入脱敏的 `report.json`。 |
 
 ---
 
@@ -400,6 +402,7 @@
 > 为避免总台账单文件过长，自 Week 3 起各阶段新增问题详情按周独立维护，并在本文档顶部「问题总览」保持全量双向锚点索引：
 > - **Week 3 问题详情（`FIX-020` ~ `FIX-036`）**：见 [docs/week3-fix.md](docs/week3-fix.md)
 > - **Week 4 问题详情（`FIX-037` ~ `FIX-054`，含跨周承接项状态）**：见 [docs/week4-fix.md](docs/week4-fix.md)
+> - **Week 6 实战加固（`FIX-055` ~ `FIX-056`）**：见 [Week 6 开发日志](docs/devlog-week6.md#fix-055)
 
 ---
 
@@ -426,6 +429,8 @@ V0.1 基线 Pass@1 为 10/30（33.3%）。排除有外网故障证据的样本�
 2026-11-28 完成根因级 Harness 优化（消除 `keep_recent_observations=5` / `mask_threshold=600` 上下文失忆、`view_file` 扩窗至 300 行、升级系统提示词、支持 `--thinking enabled` 安全回放与 `finish_reason="length"` 截断恢复、畸形 JSON 容错、50 项单测全绿）。30 题零泄露官方评分从 **17/30（56.7%）** 提升至 **21/30（70.0%）**，26 题去噪达 **20/26（76.9%）**，空补丁与循环均降至 0，缓存命中率升至 **84.0%**。 [官方评分](runs/week3/boost-30-score/summary.json) · [基线对比](runs/week3/boost-30-comparison.json)
 
 2026-12-05 完成 Week 5 异步沙箱池、精准 GC、隧道恢复、停机续跑与只读轨迹看板。`FIX-038` 保留全量复验，`FIX-035` 线上早停成本、`FIX-041` 命令限时、`FIX-045` 同输入验证性能，以及 `FIX-022`、`FIX-043`、`FIX-049` 的难题和补测继续追踪。Week 6 使用同一个异步池接入 Webhook 自愈队列。[Week 5 开发日志](docs/devlog-week5.md)
+
+2026-12-06 完成 Week 6 收官。`bb80f65` 修复 Docker Diff 混入 Python 缓存（`FIX-055`）与失败态报告缺失（`FIX-056`）。真实演练 **3/3 Draft PR 的 Actions 转绿**，全仓 Ruff 通过，**437 passed, 36 subtests passed**。 [Week 6 开发日志](docs/devlog-week6.md)
 
 ## 新增问题模板（后续直接复制追加）
 
