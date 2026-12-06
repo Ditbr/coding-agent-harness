@@ -22,7 +22,7 @@ def _workspace_symlink_file(root, path):
         return False
 
 
-def workspace_files(root, base):
+def workspace_files(root, base, *, regular_only=False):
     if base.is_symlink() and not _workspace_symlink_file(root, base):
         return
     if base.is_file():
@@ -38,6 +38,7 @@ def workspace_files(root, base):
                 ordered = sorted(entries, key=lambda entry: entry.name)
         except OSError:
             continue
+        prefix = "" if directory == root else directory.relative_to(root).as_posix() + "/"
         subdirs = []
         for entry in ordered:
             if entry.is_dir(follow_symlinks=False):
@@ -46,9 +47,12 @@ def workspace_files(root, base):
                 continue
             if entry.name == ".git":
                 continue
-            path = directory / entry.name
-            if not entry.is_symlink() or _workspace_symlink_file(root, path):
-                yield path.relative_to(root).as_posix()
+            if entry.is_symlink():
+                if not _workspace_symlink_file(root, directory / entry.name):
+                    continue
+            elif regular_only and not entry.is_file(follow_symlinks=False):
+                continue
+            yield prefix + entry.name
         pending.extend(reversed(subdirs))
 
 
@@ -57,6 +61,15 @@ def search_files(query, file_glob, paths, read_file, max_matches):
         pattern = re.compile(query)
     except re.error:
         pattern = re.compile(re.escape(query))
+        prefilter = pattern.search
+    else:
+        # A match from an independently scanned line also exists within the
+        # file for these context-free expressions. Skip escapes, anchors,
+        # groups and repeats, including expressions that depend on a line
+        # boundary or could backtrack across splitlines() separators.
+        prefilter = None if re.search(r"[\\^$()*+?{]", query) else pattern.search
+
+    match = pattern.search
 
     counts = {}
     excerpts = {}
@@ -70,8 +83,10 @@ def search_files(query, file_glob, paths, read_file, max_matches):
             text = read_file(path)
         except (UnicodeDecodeError, OSError):
             continue
+        if prefilter is not None and not prefilter(text):
+            continue
         for number, line in enumerate(text.splitlines(), 1):
-            if pattern.search(line):
+            if match(line):
                 counts[path] = counts.get(path, 0) + 1
                 total += 1
                 if total <= max_matches:

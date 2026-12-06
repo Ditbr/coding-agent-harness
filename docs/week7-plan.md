@@ -51,10 +51,25 @@
 - 工作区环节用容器内自行创建的外部临时文件检查读取、写入、存在性、列举及搜索。超时环节用有上限的后台进程验证状态 124、进程清理和 Diff 导出。
 - 报告逐项记录配置核对结果、容器内拦截证据和清理状态。清理失败或无法核对残留数量时，审计返回失败。完成记录：`win-docker` 实机审计 `6/6 PASS`。
 
-### Stage 3 · Day 3 ~ Day 4 · 大仓库性能基准与瓶颈优化
+### Stage 3 · Day 3 ~ Day 4 · 大仓库性能基准与瓶颈优化 · 已完成
 
-- 固定种子生成 10K+ 文件，包含不同深度、文件大小、忽略目录和软链接。为工作区列举、文本搜索和 RepoMap 构建分别记录冷、热运行数据。
-- 对热点分别检查遍历、系统调用、解析和容器往返成本。相同夹具、资源配额和查询执行前后对照，并比较文件列表、搜索命中和 RepoMap 输出。
+- 在 macOS、Python 3.12.16 上用种子 `42` 生成 10,000 个合成 Python 文件。基线与优化后各测 5 轮，热查询在同一个 RepoMapper 实例上更换查询词。P95 使用线性插值，`tracemalloc` 峰值由独立轮次测得，热查询峰值只计预热后的新增分配。
+- 基线 `cProfile` 中，搜索的 10,001 次逐文件读取累计耗时 1.31 秒，其中逐文件路径解析耗时 1.07 秒。工作区遍历改为每个目录计算一次相对前缀。普通文件通过禁止跟随软链接的打开方式读取，软链接沿用工作区范围校验。可安全整文件预筛的正则跳过无命中文件的逐行扫描，含行边界等上下文约束的表达式沿用逐行匹配。
+- 排序 RepoMap 在基线中全量读取和解析，Tree-sitter 的 10,001 次解析累计耗时 1.08 秒。冷路径减少子节点列表和引用集合分配，并在剩余预算低于最短可输出段落时停止遍历。热查询重新读取并对 Python 内容取指纹，复用未变文件的符号与引用，文件内容或列表变化时按新快照重建图。
+- JSONL 基线的 10,000 次打开和关闭累计耗时约 0.21 秒。优化后复用追加句柄，每行写入后即可读取，文件替换或删除后重新打开。
+
+| 工作负载 | P50 前 → 后（ms） | P95 前 → 后（ms） | P50 / P95 加速 | 输出 |
+| --- | ---: | ---: | ---: | --- |
+| `workspace_list` | 198.25 → 18.58 | 204.96 → 19.69 | 10.67× / 10.41× | 一致 |
+| `search_code` | 820.22 → 245.23 | 837.14 → 247.39 | 3.34× / 3.38× | 一致 |
+| `repomap_ast` | 205.83 → 24.81 | 207.47 → 25.52 | 8.30× / 8.13× | 一致 |
+| `repomap_ranked_cold` | 2329.52 → 2041.75 | 2377.25 → 2055.78 | 1.14× / 1.16× | 一致 |
+| `repomap_ranked_warm` | 2352.17 → 633.16 | 2385.31 → 640.87 | 3.71× / 3.72× | 一致 |
+| `event_stream_jsonl` | 234.56 → 64.55 | 278.69 → 64.78 | 3.63× / 4.30× | 一致 |
+
+5 项工作负载的 6 条测量路径均通过输出摘要比对。文件列表共 10,001 项，含 1 个内部文件软链接，搜索命中 11 次，事件文件共 10,000 行且尾条可读。双格式报告保存在 `runs/week7/perf-benchmark/{baseline,optimized}/`。
+
+Ruff 和 `git diff --check` 通过。定向回归 39 项通过，全量回归 476 项通过、36 个子测试通过，两次均按默认配置跳过实机 Docker 审计。
 
 ### Stage 4 · Day 5 ~ Day 6 · 严格类型、覆盖率与 CI
 
@@ -88,10 +103,24 @@ HARNESS_RUN_DOCKER_STRESS=1 HARNESS_STRESS_IMAGE=ci-autofix-demo:stage6 HARNESS_
 .venv/bin/coding-harness pool status --json
 ```
 
-Stage 3 使用待接入的基准入口记录耗时和剖析数据。Stage 4 的命令在安装测试依赖并完成类型配置后接入 CI。
+Stage 3 在优化前用基线命令保存报告，再复测并校验输出摘要。
 
 ```bash
-.venv/bin/python -m cProfile -o runs/week7/performance.prof "$HARNESS_BENCHMARK_ENTRYPOINT"
+.venv/bin/python scripts/benchmark_large_repo.py --num-files 10000 --runs 5 \
+  --out-dir runs/week7/perf-benchmark/baseline
+.venv/bin/python scripts/benchmark_large_repo.py --num-files 10000 --runs 5 \
+  --out-dir runs/week7/perf-benchmark/optimized \
+  --compare-baseline runs/week7/perf-benchmark/baseline/benchmark_report.json
+.venv/bin/ruff check src tests scripts
+.venv/bin/pytest tests/test_performance_optimizations.py tests/test_security_stress.py -v
+.venv/bin/pytest -q
+git diff --check
+git status --short
+```
+
+Stage 4 的命令在安装测试依赖并完成类型配置后接入 CI。
+
+```bash
 .venv/bin/mypy --strict src/harness
 .venv/bin/pytest --cov=harness --cov-report=term-missing --cov-fail-under=85 -q
 ```

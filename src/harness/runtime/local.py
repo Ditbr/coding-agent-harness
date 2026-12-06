@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -11,7 +12,27 @@ from pathlib import Path
 
 from harness.config import SandboxConfig
 from harness.runtime.base import CommandResult, SandboxRuntime, truncate_head_tail
-from harness.runtime.search import workspace_files
+from harness.runtime.search import search_files, workspace_files
+
+
+def _open_without_symlinks(path: Path) -> int:
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    if hasattr(os, "O_NOFOLLOW_ANY"):
+        return os.open(path, flags | os.O_NOFOLLOW_ANY)
+
+    # Open each ancestor relative to its parent without following links.
+    # O_PATH, where available, also supports execute-only directories.
+    directory_flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
+    parts = path.parts
+    directory = os.open(parts[0], directory_flags)
+    try:
+        for part in parts[1:-1]:
+            child = os.open(part, directory_flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        return os.open(parts[-1], flags | os.O_NOFOLLOW, dir_fd=directory)
+    finally:
+        os.close(directory)
 
 
 class LocalWorkspaceRuntime(SandboxRuntime):
@@ -105,6 +126,28 @@ class LocalWorkspaceRuntime(SandboxRuntime):
 
     def list_files(self, rel_dir: str = ".") -> list[str]:
         return list(workspace_files(self.workspace_root, self._resolve_safe(rel_dir)))
+
+    def search(self, query: str, path: str, file_glob: str, max_matches: int) -> tuple:
+        if (
+            type(self).list_files is not LocalWorkspaceRuntime.list_files
+            or type(self).read_file is not LocalWorkspaceRuntime.read_file
+            or os.open not in os.supports_dir_fd
+        ):
+            return super().search(query, path, file_glob, max_matches)
+        base = self._resolve_safe(path)
+        paths = workspace_files(self.workspace_root, base, regular_only=True)
+        return search_files(query, file_glob, paths, self._read_search_file, max_matches)
+
+    def _read_search_file(self, rel_path: str) -> str:
+        try:
+            fd = _open_without_symlinks(self.workspace_root / rel_path)
+        except OSError:
+            # Resolve links through the same containment check as ordinary reads.
+            return self.read_file(rel_path)
+        with os.fdopen(fd, encoding="utf-8") as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                raise FileNotFoundError(rel_path)
+            return file.read()
 
     def _git(self, *args: str, index: Path | None = None, stdin: bytes = b"", required: bool = True) -> str:
         proc = subprocess.run(
