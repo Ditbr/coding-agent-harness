@@ -344,10 +344,12 @@ class CIHealer:
             "image": request.docker_image, "config": sandbox_cfg, "repo": request.repo,
             "instance_id": report.branch_name.removeprefix(_BRANCH_PREFIX),
             "base_commit": report.commit_sha,
+            # Keep dependencies installed in the image's default workspace available.
+            "workdir": "/ci-workspace",
         }
         repair_dir = workspace / "repair"
         await _in_worker(self._clone, str(workspace / "base"), repair_dir)
-        async with self._sandbox_pool.acquire(**lease, host_mount=str(repair_dir)) as runtime:
+        async with self._sandbox_pool.acquire(**lease, workspace_src=str(repair_dir)) as runtime:
             before = await _in_worker(runtime.run_command, report.repro_cmd)
             report.repro_before_output = before.combined_output
             if before.exit_code == 0:
@@ -372,7 +374,7 @@ class CIHealer:
 
         verify_dir = workspace / "verify"
         await _in_worker(self._clone, str(workspace / "base"), verify_dir)
-        async with self._sandbox_pool.acquire(**lease, host_mount=str(verify_dir)) as runtime:
+        async with self._sandbox_pool.acquire(**lease, workspace_src=str(verify_dir)) as runtime:
             try:
                 await _in_worker(runtime.apply_patch, report.patch)
             except (RuntimeError, OSError) as exc:

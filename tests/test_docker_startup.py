@@ -1,6 +1,7 @@
 """Tests for DockerSandboxRuntime startup health probe and exponential backoff retries."""
 
 import subprocess
+import tarfile
 from unittest.mock import Mock
 
 import pytest
@@ -72,3 +73,105 @@ def test_docker_start_fails_fast_on_non_transient_run_error(monkeypatch):
     with pytest.raises(RuntimeError, match="Unable to find image"):
         rt.start()
     assert sleeps == []
+
+
+def test_workspace_src_and_host_mount_are_mutually_exclusive():
+    with pytest.raises(ValueError, match="Specify at most one of host_mount and workspace_src"):
+        DockerSandboxRuntime(host_mount="/mount", workspace_src="/source")
+
+
+def test_workspace_copy_precedes_git_checks_and_uses_docker_context(monkeypatch):
+    calls = Mock()
+    calls.run.side_effect = [_proc(0, stdout="cid\n"), _proc(0)]
+    calls.checked.side_effect = ["", "", "", "abc\n\nbaseline\n"]
+    env = {"DOCKER_CONTEXT": "win-docker"}
+    monkeypatch.setattr("harness.runtime.docker.docker_environment", lambda: env)
+    monkeypatch.setattr("harness.runtime.docker.open_exec_client", calls.open_client)
+    monkeypatch.setattr("harness.runtime.docker.subprocess.run", calls.run)
+    rt = DockerSandboxRuntime(workspace_src="/local workspace", workdir="/new work", base_commit="abc")
+    monkeypatch.setattr(rt, "_checked_command", calls.checked)
+
+    rt.start()
+
+    assert "-v" not in calls.run.call_args_list[0].args[0]
+    assert calls.run.call_args.args[0] == ["docker", "cp", "/local workspace/.", "cid:/new work"]
+    assert calls.run.call_args.kwargs["env"] == env
+    assert [call[0] for call in calls.mock_calls] == [
+        "run", "open_client", "checked", "run", "checked", "checked", "checked",
+    ]
+    assert calls.checked.call_args_list[0].args[0] == "rm -rf '/new work' && mkdir -p '/new work'"
+    assert "safe.directory" in calls.checked.call_args_list[2].args[0]
+    assert calls.checked.call_args_list[3].args[0].startswith("git log")
+
+
+def test_workspace_copy_retries_with_container_ownership(monkeypatch, tmp_path):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+
+    def copy_archive(args, *, stdin, **kwargs):
+        assert args == ["docker", "cp", "-", "cid:/testbed"]
+        with tarfile.open(fileobj=stdin, mode="r") as tar:
+            head = tar.getmember("./.git/HEAD")
+            assert (head.uid, head.gid) == (123, 456)
+            assert tar.extractfile(head).read() == b"ref: refs/heads/main\n"
+
+    def run(args, **kwargs):
+        if args[1] == "run":
+            return _proc(0, stdout="cid\n")
+        if args[2] == "-":
+            copy_archive(args, **kwargs)
+        return _proc(0)
+
+    monkeypatch.setattr("harness.runtime.docker.open_exec_client", lambda: None)
+    monkeypatch.setattr("harness.runtime.docker.subprocess.run", run)
+    rt = DockerSandboxRuntime(workspace_src=str(tmp_path))
+    checked = Mock(side_effect=["", "./.git\n", "123\n456\n", "", ""])
+    monkeypatch.setattr(rt, "_checked_command", checked)
+
+    rt.start()
+
+    assert checked.call_args_list[1] == checked.call_args_list[3]
+    assert checked.call_args_list[2].args[0] == "id -u && id -g"
+
+
+@pytest.mark.parametrize("workdir", ["/", "//.", "/testbed/..", "relative"])
+def test_workspace_copy_rejects_unsafe_workdir_and_removes_container(monkeypatch, workdir):
+    run = Mock(side_effect=[_proc(0, stdout="cid\n"), _proc(0)])
+    client = Mock()
+    monkeypatch.setattr("harness.runtime.docker.open_exec_client", lambda: client)
+    monkeypatch.setattr("harness.runtime.docker.subprocess.run", run)
+    rt = DockerSandboxRuntime(workspace_src="/source", workdir=workdir)
+    checked = Mock()
+    monkeypatch.setattr(rt, "_checked_command", checked)
+
+    with pytest.raises(ValueError, match="absolute, non-root workdir"):
+        rt.start()
+
+    checked.assert_not_called()
+    assert run.call_count == 2
+    assert run.call_args.args[0] == ["docker", "rm", "-f", "cid"]
+    client.close.assert_called_once()
+    assert rt._container_id is None
+
+
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [(_proc(1, stderr="copy failed"), "copy failed"),
+     (subprocess.TimeoutExpired("docker cp", 40), "workspace copy timed out")],
+)
+def test_workspace_copy_failure_removes_container(monkeypatch, failure, message):
+    run = Mock(side_effect=[_proc(0, stdout="cid\n"), failure, _proc(0)])
+    client = Mock()
+    monkeypatch.setattr("harness.runtime.docker.open_exec_client", lambda: client)
+    monkeypatch.setattr("harness.runtime.docker.subprocess.run", run)
+    rt = DockerSandboxRuntime(workspace_src="/source")
+    checked = Mock()
+    monkeypatch.setattr(rt, "_checked_command", checked)
+
+    with pytest.raises(RuntimeError, match=message):
+        rt.start()
+
+    checked.assert_called_once_with("rm -rf /testbed && mkdir -p /testbed")
+    assert run.call_args.args[0] == ["docker", "rm", "-f", "cid"]
+    client.close.assert_called_once()
+    assert rt._container_id is None

@@ -59,7 +59,9 @@ def repo(tmp_path):
 
 class FakeRuntime(LocalWorkspaceRuntime):
     def __init__(self, *, case, **options):
-        super().__init__(options["host_mount"], options["config"])
+        assert options["host_mount"] is None
+        assert options["workdir"] == "/ci-workspace"
+        super().__init__(options["workspace_src"], options["config"])
         self.case = case
         self.options = options
         self.container_name = f"fake-{len(case.runtimes)}"

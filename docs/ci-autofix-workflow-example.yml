@@ -1,0 +1,48 @@
+# Choose one integration mode per repository.
+# Webhook mode uses GitHub's native Workflow runs webhook on a repository or GitHub App.
+# Start the local service with LLM credentials, GITHUB_WEBHOOK_SECRET and a repository-scoped
+# GITHUB_TOKEN with Actions read, Contents write and Pull requests write permissions.
+#   coding-harness ci serve --allowed-repos OWNER/REPO --image YOUR_CI_IMAGE --create-pr
+# Expose 127.0.0.1:8780 through an HTTPS reverse tunnel and configure GitHub to send JSON
+# to https://YOUR_TUNNEL_HOST/webhook/github with the same webhook secret.
+# Let the service filter failed runs and ci-autofix/* branches. The Actions job below is optional in webhook mode.
+#
+# Runner mode uses the job below. Copy this file to .github/workflows/ on the default branch,
+# replace CI with the source workflow's name, and provision an isolated Linux runner with
+# the ci-autofix label, Docker, and coding-harness installed from a trusted revision.
+# Set CI_AUTOFIX_IMAGE to a trusted image with git and your test dependencies, and configure
+# LLM_API_KEY plus the LLM_BASE_URL and LLM_MODEL variables for your provider.
+# Allow GitHub Actions to create pull requests in the repository settings.
+name: CI Autofix
+
+'on':
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  heal:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      !startsWith(github.event.workflow_run.head_branch, 'ci-autofix/') &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: [self-hosted, linux, ci-autofix]
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Reproduce, repair, and open a draft PR
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
+          CI_AUTOFIX_IMAGE: ${{ vars.CI_AUTOFIX_IMAGE }}
+          FAILED_RUN_ID: ${{ github.event.workflow_run.id }}
+          BASE_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          coding-harness ci heal --repo "$GITHUB_REPOSITORY" --run-id "$FAILED_RUN_ID" \
+            --base-branch "$BASE_BRANCH" --image "$CI_AUTOFIX_IMAGE" --create-pr

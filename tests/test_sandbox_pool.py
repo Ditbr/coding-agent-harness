@@ -173,6 +173,16 @@ def test_pool_reserves_environment_defaults_and_passes_runtime_options(monkeypat
     asyncio.run(exercise())
 
 
+def test_pool_passes_workspace_src_to_runtime():
+    async def exercise():
+        pool = SandboxPool(SandboxPoolConfig(), fake_runtime_factory)
+        async with pool.acquire(image="test", workspace_src="/client/checkout") as runtime:
+            assert runtime.options["workspace_src"] == "/client/checkout"
+            assert runtime.options["host_mount"] is None
+
+    asyncio.run(exercise())
+
+
 def test_start_body_and_cleanup_failures_release_capacity():
     async def exercise():
         startup = fake_runtime_factory(instance_id="startup")

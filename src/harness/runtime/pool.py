@@ -220,6 +220,7 @@ class SandboxPool:
         platform: str | None = None,
         base_commit: str | None = None,
         host_mount: str | None = None,
+        workspace_src: str | None = None,
     ) -> AsyncIterator[DockerSandboxRuntime]:
         if config is None:
             defaults = SandboxConfig(backend="docker")
@@ -242,12 +243,13 @@ class SandboxPool:
         if docker_memory.isdigit():
             docker_memory = f"{memory}m"
         config = replace(config, memory_limit=docker_memory)
+        workspace_options = {"workspace_src": workspace_src} if workspace_src is not None else {}
 
         def make_runtime() -> DockerSandboxRuntime:
             return self._runtime_factory(
                 image=image, workdir=workdir, config=config, platform=platform,
                 base_commit=base_commit, host_mount=host_mount, pool_id=self.config.pool_id,
-                instance_id=instance_id, repo=repo,
+                instance_id=instance_id, repo=repo, **workspace_options,
             )
 
         active = await self._admit(waiter, instance_id, make_runtime)

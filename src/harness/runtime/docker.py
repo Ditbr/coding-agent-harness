@@ -5,10 +5,13 @@ from __future__ import annotations
 import json
 import shlex
 import subprocess
+import tarfile
 import time
 import uuid
 from collections.abc import Iterator
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryFile
+from typing import BinaryIO
 
 from harness.config import SandboxConfig
 from harness.runtime.base import CommandResult, SandboxRuntime, truncate_head_tail
@@ -49,6 +52,7 @@ class DockerSandboxRuntime(SandboxRuntime):
         platform: str | None = None,
         base_commit: str | None = None,
         *,
+        workspace_src: str | None = None,
         startup_retries: int = 3,
         startup_backoff_seconds: float = 5.0,
         probe_before_start: bool = False,
@@ -57,10 +61,13 @@ class DockerSandboxRuntime(SandboxRuntime):
         repo: str | None = None,
         extra_labels: dict[str, str] | None = None,
     ) -> None:
+        if host_mount is not None and workspace_src is not None:
+            raise ValueError("Specify at most one of host_mount and workspace_src")
         self.config = config or SandboxConfig(backend="docker")
         self.image = image or self.config.docker_image
         self.workdir = workdir
         self.host_mount = host_mount
+        self.workspace_src = workspace_src
         self.platform = platform
         self.base_commit = base_commit
         self.startup_retries = max(0, startup_retries)
@@ -177,6 +184,8 @@ class DockerSandboxRuntime(SandboxRuntime):
         self._container_id = proc.stdout.strip()
         try:
             self._exec_client = open_exec_client()
+            if self.workspace_src:
+                self._copy_workspace(self.workspace_src)
             self._checked_command(
                 "if command -v git >/dev/null; then "
                 f"git config --global --add safe.directory {shlex.quote(self.workdir)}; fi"
@@ -195,6 +204,47 @@ class DockerSandboxRuntime(SandboxRuntime):
         except BaseException:
             self.stop()
             raise
+
+    def _copy_workspace(self, source: str) -> None:
+        workdir = PurePosixPath(self.workdir)
+        if not workdir.is_absolute() or not workdir.name or ".." in workdir.parts:
+            raise ValueError("workspace_src requires an absolute, non-root workdir without '..'")
+        target = shlex.quote(str(workdir))
+        self._checked_command(f"rm -rf {target} && mkdir -p {target}")
+        self._copy_to_container(f"{source}/.")
+
+        # Some daemons retain the client UID/GID. Normalize the archive when the
+        # sandbox user cannot own the copied tree with all capabilities dropped.
+        owner_check = 'find . ! -uid "$(id -u)" -print -quit'
+        if self._checked_command(owner_check):
+            uid, gid = map(int, self._checked_command("id -u && id -g").split())
+
+            def set_owner(entry: tarfile.TarInfo) -> tarfile.TarInfo:
+                entry.uid, entry.gid = uid, gid
+                entry.uname = entry.gname = ""
+                return entry
+
+            with TemporaryFile() as archive:
+                with tarfile.open(fileobj=archive, mode="w") as tar:
+                    tar.add(source, arcname=".", filter=set_owner)
+                archive.seek(0)
+                self._copy_to_container("-", stdin=archive)
+            if self._checked_command(owner_check):
+                raise RuntimeError("Docker workspace copy did not assign ownership to the sandbox user")
+
+    def _copy_to_container(self, source: str, *, stdin: BinaryIO | None = None) -> None:
+        try:
+            copied = subprocess.run(
+                ["docker", "cp", source, f"{self._require_started()}:{self.workdir}"],
+                stdin=stdin, capture_output=True, text=True, check=False,
+                env=docker_environment(), timeout=self.config.cmd_timeout_seconds + 10,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("Docker workspace copy timed out") from exc
+        except OSError as exc:
+            raise RuntimeError(f"Failed to copy Docker workspace: {exc}") from exc
+        if copied.returncode:
+            raise RuntimeError(f"Failed to copy Docker workspace: {copied.stderr.strip()}")
 
     def stop(self) -> None:
         if self._exec_client is not None:
