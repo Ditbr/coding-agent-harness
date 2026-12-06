@@ -3,12 +3,13 @@
 import json
 import subprocess
 from pathlib import Path
-from unittest.mock import MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
 from harness import __main__ as cli
 from harness.agent.controller import AgentRunResult
+from harness.ci import HealReport
 
 
 def _init_repo(tmp_path):
@@ -318,3 +319,181 @@ def test_cli_dashboard_export(monkeypatch, tmp_path, capsys):
 def test_cli_dashboard_rejects_invalid_args(args):
     with pytest.raises(SystemExit, match="2"):
         cli.main(["dashboard", *args])
+
+
+@pytest.fixture
+def ci_healer(monkeypatch):
+    monkeypatch.setenv("LLM_API_KEY", "test-llm-key")
+    monkeypatch.delenv("LLM_API_KEYS", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    healer = AsyncMock()
+    healer.heal.return_value = HealReport("fixed_dry_run", "local/demo", "local", "", "ci-autofix/local")
+    factory = Mock(return_value=healer)
+    monkeypatch.setattr(cli, "CIHealer", factory)
+    return factory, healer
+
+
+def test_cli_ci_heal_local_defaults(ci_healer, tmp_path, capsys):
+    factory, healer = ci_healer
+    log = tmp_path / "failure.log"
+    assert cli.main(["ci", "heal", "--local-repo", str(tmp_path), "--log-file", str(log)]) == 0
+    request, = healer.heal.await_args.args
+    assert request.repo == "local/demo" and request.run_id == "local"
+    assert request.commit_sha == "" and request.base_branch == "main"
+    assert request.local_repo == tmp_path and request.log_file == log
+    assert request.dry_run and request.docker_image == "python:3.12-slim"
+    assert request.regression_cmd == "pytest -q" and request.out_dir is None
+    assert request.max_steps == 30 and request.max_cost_usd == 0.50
+    assert request.explorer_mode == "preflight"
+    assert factory.call_args.kwargs["github_client"] is None
+    assert factory.call_args.args[0]._closed
+    assert "[fixed_dry_run]" in capsys.readouterr().out
+
+
+def test_cli_ci_heal_create_pr_and_json(ci_healer, monkeypatch, tmp_path, capsys):
+    factory, healer = ci_healer
+    monkeypatch.setenv("GITHUB_TOKEN", "test-github-token")
+    github = Mock()
+    monkeypatch.setattr(cli, "GitHubClient", github)
+    report = HealReport("fixed_pr_created", "example/demo", 42, "a" * 40, "ci-autofix/42")
+    healer.heal.return_value = report
+    assert cli.main([
+        "ci", "heal", "--repo", "example/demo", "--run-id", "42", "--commit-sha", "a" * 40,
+        "--base-branch", "release", "--image", "fixture:latest", "--repro-cmd", "pytest target",
+        "--regression-cmd", "pytest unit", "--out-dir", str(tmp_path), "--max-steps", "10",
+        "--max-cost", "0.25", "--explorer-mode", "none", "--create-pr", "--json",
+    ]) == 0
+    request, = healer.heal.await_args.args
+    assert request.repo == "example/demo" and request.run_id == 42
+    assert request.commit_sha == "a" * 40 and request.base_branch == "release"
+    assert request.dry_run is False and request.explorer_mode is None
+    assert request.docker_image == "fixture:latest" and request.out_dir == tmp_path
+    assert request.repro_cmd == "pytest target" and request.regression_cmd == "pytest unit"
+    assert request.max_steps == 10 and request.max_cost_usd == 0.25
+    github.assert_called_once_with("test-github-token")
+    assert factory.call_args.kwargs["github_client"] is github.return_value
+    assert factory.call_args.kwargs["github_token"] == "test-github-token"
+    assert json.loads(capsys.readouterr().out) == report.to_dict()
+
+
+def test_cli_ci_heal_accepts_custom_local_run_id(ci_healer, tmp_path):
+    _, healer = ci_healer
+    assert cli.main([
+        "ci", "heal", "--local-repo", str(tmp_path), "--log-file", "failure.log",
+        "--run-id", "manual-smoke",
+    ]) == 0
+    assert healer.heal.await_args.args[0].run_id == "manual-smoke"
+
+
+@pytest.mark.parametrize(("status", "exit_code"), [
+    ("fixed_dry_run", 0), ("fixed_pr_created", 0), ("skipped_duplicate", 0),
+    ("not_reproduced", 1), ("agent_failed", 1), ("guardrail_rejected", 1),
+    ("regression_failed", 1), ("error", 1),
+])
+def test_cli_ci_heal_status_exit_code(ci_healer, status, exit_code):
+    _, healer = ci_healer
+    healer.heal.return_value.status = status
+    assert cli.main(["ci", "heal", "--local-repo", ".", "--log-file", "failure.log"]) == exit_code
+
+
+@pytest.mark.parametrize(("arguments", "message"), [
+    (["--log-file", "failure.log"], "--repo"),
+    (["--repo", "invalid", "--run-id", "42"], "owner/name"),
+    (["--repo", "example/demo", "--run-id", "bad"], "--run-id"),
+    (["--repo", "example/demo"], "--log-file"),
+    (["--repo", "example/demo", "--run-id", "42"], "GITHUB_TOKEN"),
+    (["--local-repo", ".", "--log-file", "failure.log", "--create-pr"], "GITHUB_TOKEN"),
+    (["--local-repo", ".", "--log-file", "failure.log", "--max-cost", "nan"], "--max-cost"),
+])
+def test_cli_ci_heal_missing_or_invalid_arguments(ci_healer, arguments, message, capsys):
+    _, healer = ci_healer
+    assert cli.main(["ci", "heal", *arguments]) == 2
+    assert message in capsys.readouterr().err
+    healer.heal.assert_not_awaited()
+
+
+def test_cli_ci_heal_requires_llm_credentials(ci_healer, monkeypatch, capsys):
+    _, healer = ci_healer
+    monkeypatch.delenv("LLM_API_KEY")
+    assert cli.main(["ci", "heal", "--local-repo", ".", "--log-file", "failure.log"]) == 2
+    assert "LLM_API_KEY" in capsys.readouterr().err
+    healer.heal.assert_not_awaited()
+
+
+@pytest.fixture
+def ci_server(monkeypatch):
+    monkeypatch.delenv("GITHUB_WEBHOOK_SECRET", raising=False)
+    monkeypatch.delenv("CI_ALLOWED_REPOS", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    serve = Mock()
+    monkeypatch.setattr(cli, "serve_webhook", serve)
+    return serve
+
+
+def test_cli_ci_serve_requires_secret(ci_server, capsys):
+    assert cli.main(["ci", "serve", "--allowed-repos", "example/demo"]) == 2
+    assert "GITHUB_WEBHOOK_SECRET" in capsys.readouterr().err
+    ci_server.assert_not_called()
+
+
+def test_cli_ci_serve_requires_allowlist(ci_server, monkeypatch, capsys):
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "test-hook-secret")
+    assert cli.main(["ci", "serve"]) == 2
+    error = capsys.readouterr().err
+    assert "CI_ALLOWED_REPOS" in error
+    assert "test-hook-secret" not in error
+    ci_server.assert_not_called()
+
+
+def test_cli_ci_serve_uses_environment_allowlist_and_defaults(ci_server, monkeypatch):
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "test-hook-secret")
+    monkeypatch.setenv("CI_ALLOWED_REPOS", "example/demo, example/other")
+    assert cli.main(["ci", "serve"]) == 0
+    ci_server.assert_called_once()
+    config, healer = ci_server.call_args.args
+    pool = ci_server.call_args.kwargs["sandbox_pool"]
+    assert config.secret == "test-hook-secret"
+    assert config.allowed_repos == frozenset({"example/demo", "example/other"})
+    assert (config.host, config.port) == ("127.0.0.1", 8780)
+    assert config.worker_concurrency == pool.config.max_containers == 2
+    assert config.max_queue_size == 32 and pool.config.max_per_repo == 1
+    assert config.out_dir == Path("runs/week6/webhook")
+    assert config.dry_run and config.docker_image == "python:3.12-slim"
+    assert config.regression_cmd == "pytest -q"
+    assert healer._sandbox_pool is pool
+    assert ci_server.call_args.kwargs["tunnel_monitor"] is None
+
+
+def test_cli_ci_serve_wires_flags_and_token(ci_server, monkeypatch, tmp_path):
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "test-hook-secret")
+    monkeypatch.setenv("GITHUB_TOKEN", "test-github-token")
+    monkeypatch.setenv("CI_ALLOWED_REPOS", "example/ignored")
+    github = Mock()
+    monkeypatch.setattr(cli, "GitHubClient", github)
+    assert cli.main([
+        "ci", "serve", "--allowed-repos", "example/demo, example/other", "--host", "0.0.0.0",
+        "--port", "0", "--workers", "3", "--max-queue-size", "4", "--max-per-repo", "2",
+        "--memory-budget", "8g", "--image", "fixture:latest", "--regression-cmd", "pytest unit",
+        "--out-dir", str(tmp_path), "--create-pr", "--tunnel-recover",
+    ]) == 0
+    config, healer = ci_server.call_args.args
+    pool = ci_server.call_args.kwargs["sandbox_pool"]
+    monitor = ci_server.call_args.kwargs["tunnel_monitor"]
+    assert config.allowed_repos == frozenset({"example/demo", "example/other"})
+    assert (config.host, config.port) == ("0.0.0.0", 0)
+    assert config.worker_concurrency == pool.config.max_containers == 3
+    assert config.max_queue_size == 4 and pool.config.max_per_repo == 2
+    assert pool.config.memory_budget_mb == 8192
+    assert config.out_dir == tmp_path and config.docker_image == "fixture:latest"
+    assert config.regression_cmd == "pytest unit" and config.dry_run is False
+    assert isinstance(monitor, cli.TunnelHealthMonitor) and pool._health_monitor is monitor
+    github.assert_called_once_with("test-github-token")
+    assert healer._github_client is github.return_value
+    assert healer._github_token == "test-github-token"
+
+
+def test_cli_ci_serve_create_pr_requires_token(ci_server, monkeypatch, capsys):
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "test-hook-secret")
+    assert cli.main(["ci", "serve", "--allowed-repos", "example/demo", "--create-pr"]) == 2
+    assert "GITHUB_TOKEN" in capsys.readouterr().err
+    ci_server.assert_not_called()

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
+import math
+import os
 import subprocess
 import sys
 from collections import Counter
@@ -11,6 +14,8 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 from harness.agent.controller import AgentController, AgentRunResult
+from harness.ci import CIHealer, GitHubClient, HealReport, HealRequest, WebhookConfig, serve_webhook
+from harness.ci.github_client import _validate_repo
 from harness.config import HarnessConfig
 from harness.dashboard import export_dashboard, serve_dashboard
 from harness.eval.selector import source_candidate
@@ -20,6 +25,7 @@ from harness.repomap.mapper import RepoMapper
 from harness.runtime.docker import DockerSandboxRuntime
 from harness.runtime.health import TunnelHealthMonitor, ZombieReaper
 from harness.runtime.local import LocalWorkspaceRuntime
+from harness.runtime.pool import SandboxPool, SandboxPoolConfig, parse_memory_mb
 from harness.tools.aci import build_default_tool_registry
 
 
@@ -83,6 +89,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--max-trajectories", type=int, default=30)
     p_export.add_argument("--out", type=Path, required=True)
     p_export.add_argument("--json", action="store_true", help="Output JSON")
+
+    ci = sub.add_parser("ci", help="Heal failed CI runs or receive GitHub webhooks")
+    ci_sub = ci.add_subparsers(dest="ci_command", required=True)
+    p_heal = ci_sub.add_parser("heal", help="Heal a single failed CI run")
+    p_heal.add_argument("--repo", help="GitHub repository in owner/name format")
+    p_heal.add_argument("--run-id", default="local")
+    p_heal.add_argument("--commit-sha", default="")
+    p_heal.add_argument("--base-branch", default="main")
+    p_heal.add_argument("--local-repo", type=Path)
+    p_heal.add_argument("--log-file", type=Path)
+    p_heal.add_argument("--repro-cmd")
+    p_heal.add_argument("--max-steps", type=int, default=30)
+    p_heal.add_argument("--max-cost", type=float, default=0.50)
+    p_heal.add_argument("--explorer-mode", choices=("preflight", "tool", "none"), default="preflight")
+    p_heal.add_argument("--json", action="store_true", help="Output JSON")
+    p_webhook = ci_sub.add_parser("serve", help="Receive GitHub workflow failure webhooks")
+    p_webhook.add_argument("--host", default="127.0.0.1")
+    p_webhook.add_argument("--port", type=int, default=8780)
+    p_webhook.add_argument("--allowed-repos", help="Comma-separated GitHub repository allowlist")
+    p_webhook.add_argument("--workers", type=int, default=2)
+    p_webhook.add_argument("--memory-budget")
+    p_webhook.add_argument("--max-per-repo", type=int, default=1)
+    p_webhook.add_argument("--max-queue-size", type=int, default=32)
+    p_webhook.add_argument("--tunnel-recover", action="store_true")
+    for command, out_dir in ((p_heal, None), (p_webhook, Path("runs/week6/webhook"))):
+        command.add_argument("--image", default="python:3.12-slim")
+        command.add_argument("--regression-cmd", default="pytest -q")
+        command.add_argument("--out-dir", type=Path, default=out_dir)
+        command.add_argument("--create-pr", action="store_true", help="Publish a Draft PR on success")
     return parser
 
 
@@ -316,6 +351,109 @@ def _run_dashboard(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
     return 0
 
 
+def _run_ci_heal(args: argparse.Namespace, token: str) -> int:
+    repo = args.repo
+    if repo is None:
+        if args.local_repo is None:
+            raise ValueError("--repo is required unless --local-repo is provided")
+        repo = "local/demo"
+    _validate_repo(repo)
+    if args.max_steps < 1:
+        raise ValueError("--max-steps must be positive")
+    if not math.isfinite(args.max_cost) or args.max_cost <= 0:
+        raise ValueError("--max-cost must be finite and positive")
+    needs_log = args.log_file is None
+    needs_sha = args.local_repo is None and not args.commit_sha
+    needs_run = needs_log or needs_sha
+    run_id: str | int = args.run_id
+    if run_id.isascii() and run_id.isdecimal():
+        run_id = int(run_id)
+    if run_id == "local" and needs_run:
+        raise ValueError("Use --run-id to fetch CI details or supply --log-file and a local repo or commit SHA")
+    if needs_run and (not isinstance(run_id, int) or run_id < 1):
+        raise ValueError("--run-id must be a positive integer when fetching CI details")
+    uses_github = args.create_pr or needs_run
+    if (args.create_pr or needs_log) and not token:
+        raise ValueError("GITHUB_TOKEN is required to fetch CI logs or create a draft PR")
+    cfg = HarnessConfig.from_env()
+    if not cfg.llm.api_key:
+        raise ValueError("LLM_API_KEY or LLM_API_KEYS is required")
+    request = HealRequest(
+        repo=repo, run_id=run_id, commit_sha=args.commit_sha, base_branch=args.base_branch,
+        local_repo=args.local_repo, log_file=args.log_file, repro_cmd=args.repro_cmd,
+        regression_cmd=args.regression_cmd, docker_image=args.image, out_dir=args.out_dir,
+        dry_run=not args.create_pr, max_steps=args.max_steps, max_cost_usd=args.max_cost,
+        explorer_mode=None if args.explorer_mode == "none" else args.explorer_mode,
+    )
+    pool = SandboxPool(SandboxPoolConfig(max_containers=1, max_per_repo=1))
+    healer = CIHealer(
+        pool, config=cfg, github_client=GitHubClient(token) if uses_github else None,
+        github_token=token,
+    )
+
+    async def heal() -> HealReport:
+        try:
+            return await healer.heal(request)
+        finally:
+            await pool.close_all()
+
+    report = asyncio.run(heal())
+    if args.json:
+        print(json.dumps(report.to_dict()))
+    else:
+        print(f"[{report.status}] {report.repo} run={report.run_id} branch={report.branch_name}")
+        for detail in (report.root_cause, report.pr_url, *report.violations, *report.errors):
+            if detail:
+                print(detail)
+    return int(report.status not in {"fixed_dry_run", "fixed_pr_created", "skipped_duplicate"})
+
+
+def _run_ci_serve(args: argparse.Namespace, token: str) -> int:
+    secret = os.getenv("GITHUB_WEBHOOK_SECRET", "")
+    if not secret:
+        raise ValueError("GITHUB_WEBHOOK_SECRET is required")
+    repo_list = args.allowed_repos
+    if repo_list is None:
+        repo_list = os.getenv("CI_ALLOWED_REPOS", "")
+    repos = frozenset(repo.strip() for repo in repo_list.split(",") if repo.strip())
+    if not repos:
+        raise ValueError("--allowed-repos or CI_ALLOWED_REPOS is required")
+    config = WebhookConfig(
+        secret=secret, allowed_repos=repos, host=args.host, port=args.port,
+        max_queue_size=args.max_queue_size, worker_concurrency=args.workers,
+        dry_run=not args.create_pr, docker_image=args.image, regression_cmd=args.regression_cmd,
+        out_dir=args.out_dir,
+    )
+    if args.create_pr and not token:
+        raise ValueError("GITHUB_TOKEN is required to create a draft PR")
+    memory_mb = None
+    if args.memory_budget is not None:
+        memory_mb = parse_memory_mb(args.memory_budget)
+        if memory_mb <= 0:
+            raise ValueError("--memory-budget must be positive")
+    monitor = TunnelHealthMonitor() if args.tunnel_recover else None
+    pool = SandboxPool(
+        SandboxPoolConfig(
+            max_containers=args.workers, memory_budget_mb=memory_mb, max_per_repo=args.max_per_repo,
+        ),
+        health_monitor=monitor,
+    )
+    healer = CIHealer(pool, github_client=GitHubClient(token), github_token=token)
+    serve_webhook(config, healer, sandbox_pool=pool, tunnel_monitor=monitor)
+    return 0
+
+
+def _run_ci(args: argparse.Namespace) -> int:
+    token = os.getenv("GITHUB_TOKEN", "")
+    try:
+        if args.ci_command == "heal":
+            return _run_ci_heal(args, token)
+        return _run_ci_serve(args, token)
+    except (OSError, ValueError) as exc:
+        print(f"CI error: {exc}", file=sys.stderr)
+        return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -331,6 +469,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_pool_gc(args)
     if args.command == "dashboard":
         return _run_dashboard(args, parser)
+    if args.command == "ci":
+        return _run_ci(args)
     return 1
 
 
