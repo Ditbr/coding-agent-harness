@@ -13,14 +13,43 @@ from pathlib import Path
 IGNORED_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache"}
 
 
+def _workspace_symlink_file(root, path):
+    try:
+        target = path.resolve(strict=True)
+        target.relative_to(root)
+        return target.is_file()
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def workspace_files(root, base):
+    if base.is_symlink() and not _workspace_symlink_file(root, base):
+        return
     if base.is_file():
         yield base.relative_to(root).as_posix()
         return
-    for directory, subdirs, names in os.walk(base):
-        subdirs[:] = sorted(d for d in subdirs if d not in IGNORED_DIRS)
-        for name in sorted(names):
-            yield (Path(directory) / name).relative_to(root).as_posix()
+    pending = [base]
+    while pending:
+        directory = pending.pop()
+        if directory != base and directory.is_symlink():
+            continue
+        try:
+            with os.scandir(directory) as entries:
+                ordered = sorted(entries, key=lambda entry: entry.name)
+        except OSError:
+            continue
+        subdirs = []
+        for entry in ordered:
+            if entry.is_dir(follow_symlinks=False):
+                if entry.name not in IGNORED_DIRS:
+                    subdirs.append(directory / entry.name)
+                continue
+            if entry.name == ".git":
+                continue
+            path = directory / entry.name
+            if not entry.is_symlink() or _workspace_symlink_file(root, path):
+                yield path.relative_to(root).as_posix()
+        pending.extend(reversed(subdirs))
 
 
 def search_files(query, file_glob, paths, read_file, max_matches):
@@ -53,8 +82,14 @@ def search_files(query, file_glob, paths, read_file, max_matches):
 if __name__ == "__main__":
     root = Path.cwd()
     query, rel_dir, file_glob, max_matches = sys.argv[1:]
-    base = (root / rel_dir).resolve()
-    base.relative_to(root)
+    relative = Path(rel_dir)
+    if relative.is_absolute():
+        raise SystemExit("Expected a repository-relative path")
+    try:
+        base = (root / relative).resolve()
+        base.relative_to(root)
+    except (RuntimeError, ValueError):
+        raise SystemExit("Path escapes the repository")
 
     def read_workspace_file(rel_path):
         path = (root / rel_path).resolve()

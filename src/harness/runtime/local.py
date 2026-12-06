@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import tempfile
 import time
@@ -30,10 +31,13 @@ class LocalWorkspaceRuntime(SandboxRuntime):
         return None
 
     def _resolve_safe(self, rel_path: str) -> Path:
-        candidate = (self.workspace_root / rel_path).resolve()
+        relative = Path(rel_path)
+        if relative.is_absolute():
+            raise PermissionError(f"Expected a workspace-relative path: {rel_path}")
         try:
+            candidate = (self.workspace_root / relative).resolve()
             candidate.relative_to(self.workspace_root)
-        except ValueError as exc:
+        except (RuntimeError, ValueError) as exc:
             raise PermissionError(f"Path escapes workspace root: {rel_path}") from exc
         return candidate
 
@@ -41,22 +45,34 @@ class LocalWorkspaceRuntime(SandboxRuntime):
         effective_timeout = timeout or self.config.cmd_timeout_seconds
         start_ts = time.monotonic()
         timed_out = False
-        try:
-            proc = subprocess.run(
-                ["bash", *(["-o", "pipefail"] if self.config.pipefail else []), "-lc", command],
-                cwd=self.workspace_root,
-                capture_output=True,
-                text=True,
-                timeout=effective_timeout,
-                check=False,
-            )
-            stdout, stderr, exit_code = proc.stdout, proc.stderr, proc.returncode
-        except subprocess.TimeoutExpired as exc:
-            timed_out = True
-            stdout = (exc.stdout or b"").decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-            stderr = (exc.stderr or b"").decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-            stderr = f"{stderr}\nCommand timed out after {effective_timeout}s.".strip()
-            exit_code = 124
+        with subprocess.Popen(
+            ["bash", *(["-o", "pipefail"] if self.config.pipefail else []), "-lc", command],
+            cwd=self.workspace_root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        ) as proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=effective_timeout)
+                exit_code = proc.returncode
+            except BaseException as exc:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+                if not isinstance(exc, subprocess.TimeoutExpired):
+                    raise
+                timed_out = True
+                stdout = exc.stdout or ""
+                stderr = exc.stderr or ""
+                if isinstance(stdout, bytes):
+                    stdout = stdout.decode("utf-8", errors="replace")
+                if isinstance(stderr, bytes):
+                    stderr = stderr.decode("utf-8", errors="replace")
+                stderr = f"{stderr}\nCommand timed out after {effective_timeout}s.".strip()
+                exit_code = 124
 
         duration_ms = int((time.monotonic() - start_ts) * 1000)
         stdout_t, t1 = truncate_head_tail(stdout, self.config.max_output_chars)

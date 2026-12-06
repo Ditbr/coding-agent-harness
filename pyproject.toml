@@ -41,3 +41,4 @@ target-version = "py311"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["docker_stress: live Docker container red-team security stress tests"]

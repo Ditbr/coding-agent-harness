@@ -32,6 +32,53 @@ TRANSIENT_DOCKER_ERRORS = (
     "error during connect",
 )
 
+WORKSPACE_BOUNDARY_ERRORS = ("Expected a repository-relative path", "Path escapes the repository")
+
+# This prelude also runs in images with Python 3.9.
+WORKSPACE_PATH_SCRIPT = """
+import sys
+from collections import deque
+from pathlib import Path
+
+root = Path.cwd().resolve()
+
+def workspace_path(relative):
+    path = (root / relative).resolve()
+    path.relative_to(root)
+
+    # Check the route as well as the destination, including chained symlink targets.
+    current = root
+    pending = deque(relative.parts)
+    while pending:
+        component = pending.popleft()
+        if component == "..":
+            current = current.parent
+            current.relative_to(root)
+        else:
+            entry = current / component
+            if entry.is_symlink():
+                target = entry.readlink()
+                if target.is_absolute():
+                    target = target.relative_to(root)
+                    current = root
+                pending.extendleft(reversed(target.parts))
+            else:
+                current = entry
+    return path
+
+relative = Path(sys.argv[1])
+if relative.is_absolute():
+    raise SystemExit("Expected a repository-relative path")
+if sys.argv[2] == "list" and ".." in relative.parts:
+    raise SystemExit("Path escapes the repository")
+try:
+    path = workspace_path(relative)
+except ValueError:
+    raise SystemExit("Path escapes the repository")
+except (OSError, RuntimeError):
+    raise SystemExit("Could not resolve workspace path")
+"""
+
 
 class DockerSandboxRuntime(SandboxRuntime):
     """Hardened Docker runtime executing stateless commands via `docker exec`.
@@ -366,24 +413,18 @@ class DockerSandboxRuntime(SandboxRuntime):
 
     def read_file(self, rel_path: str) -> str:
         res = self._workspace_file(rel_path, read=True)
+        self._raise_for_workspace_boundary(res)
         if res.exit_code != 0:
             raise FileNotFoundError(f"Failed to read {rel_path}: {res.stderr}")
         return res.stdout
 
-    def _workspace_file(self, rel_path: str, *, read: bool) -> CommandResult:
-        script = """
-import sys
-from pathlib import Path
+    @staticmethod
+    def _raise_for_workspace_boundary(result: CommandResult) -> None:
+        if result.exit_code != 0 and result.stderr.strip() in WORKSPACE_BOUNDARY_ERRORS:
+            raise PermissionError(result.stderr.strip())
 
-root = Path.cwd()
-relative = Path(sys.argv[1])
-if relative.is_absolute():
-    raise SystemExit("Expected a repository-relative path")
-path = (root / relative).resolve()
-try:
-    path.relative_to(root)
-except ValueError:
-    raise SystemExit("Path escapes the repository")
+    def _workspace_file(self, rel_path: str, *, read: bool) -> CommandResult:
+        script = WORKSPACE_PATH_SCRIPT + """
 if not path.is_file():
     raise SystemExit("Expected a regular file")
 if sys.argv[2] == "read":
@@ -393,20 +434,57 @@ if sys.argv[2] == "read":
         return self._execute(shlex.join(args), 30 if read else 10, full_output=read)
 
     def write_file(self, rel_path: str, content: str) -> None:
-        script = (
-            "import pathlib, sys; p = pathlib.Path(sys.argv[1]); "
-            "p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(sys.stdin.buffer.read())"
+        script = WORKSPACE_PATH_SCRIPT + """
+path.parent.mkdir(parents=True, exist_ok=True)
+path.write_bytes(sys.stdin.buffer.read())
+"""
+        result = self._execute(
+            shlex.join(["python3", "-c", script, rel_path, "write"]),
+            30, full_output=True, stdin=content,
         )
-        self._checked_command(f"python3 -c {shlex.quote(script)} {shlex.quote(rel_path)}", stdin=content)
+        self._raise_for_workspace_boundary(result)
+        if result.exit_code:
+            raise RuntimeError(result.combined_output or f"Failed to write {rel_path}")
 
     def file_exists(self, rel_path: str) -> bool:
         return self._workspace_file(rel_path, read=False).exit_code == 0
 
     def list_files(self, rel_dir: str = ".") -> list[str]:
-        paths = self._checked_command(
-            f"find {shlex.quote(rel_dir)} -name .git -prune -o -type f -print0",
+        script = WORKSPACE_PATH_SCRIPT + """
+import json
+import os
+
+def visible_file(entry):
+    try:
+        target = workspace_path(entry.relative_to(root)) if entry.is_symlink() else entry
+        return ".git" not in target.relative_to(root).parts and target.is_file()
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+def list_files():
+    if ".git" in relative.parts or ".git" in path.relative_to(root).parts:
+        return
+    if path.is_file():
+        yield relative.as_posix()
+        return
+    for directory, subdirs, names in os.walk(path):
+        subdirs[:] = [name for name in subdirs if name != ".git"]
+        for name in names:
+            entry = Path(directory) / name
+            if name != ".git" and visible_file(entry):
+                yield (relative / entry.relative_to(path)).as_posix()
+
+if not path.exists():
+    raise SystemExit("Workspace path does not exist")
+print(json.dumps(sorted(list_files())))
+"""
+        result = self._execute(
+            shlex.join(["python3", "-c", script, rel_dir, "list"]), 30, full_output=True,
         )
-        return sorted(path.removeprefix("./") for path in paths.split("\0") if path)
+        self._raise_for_workspace_boundary(result)
+        if result.exit_code:
+            raise RuntimeError(result.combined_output or f"Failed to list {rel_dir}")
+        return json.loads(result.stdout)
 
     def python_sources(self) -> Iterator[tuple[str, str]]:
         # Read tracked Python sources in one exec instead of a round trip per file.
@@ -438,7 +516,11 @@ for raw_path in paths:
     def search(self, query: str, path: str, file_glob: str, max_matches: int) -> tuple:
         script = Path(__file__).with_name("search.py").read_text(encoding="utf-8")
         command = shlex.join(["python3", "-c", script, query, path, file_glob, str(max_matches)])
-        total, counts, excerpts = json.loads(self._checked_command(command))
+        result = self._execute(command, 30, full_output=True)
+        self._raise_for_workspace_boundary(result)
+        if result.exit_code:
+            raise RuntimeError(result.combined_output or f"Failed to search {path}")
+        total, counts, excerpts = json.loads(result.stdout)
         return total, counts, excerpts
 
     def git_diff(self) -> str:
