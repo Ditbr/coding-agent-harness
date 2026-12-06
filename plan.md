@@ -4,7 +4,7 @@
 >
 > 战略定位：**以最高工程完整度、最高评测严谨度与最高通过率为核心目标**（实测网关单价仅 ¥2/1M 未缓存输入与输出、¥0.2/1M 缓存输入，API 成本不再构成瓶颈，不做妥协式缩水）。
 >
-> 关联文档：[README.md](README.md) · [docs/progress.md](docs/progress.md) · [fix.md](fix.md) · [docs/week3-fix.md](docs/week3-fix.md) · [docs/week4-fix.md](docs/week4-fix.md) · [docs/week1-plan.md](docs/week1-plan.md) · [docs/week3-plan.md](docs/week3-plan.md) · [docs/week4-plan.md](docs/week4-plan.md) · [docs/week5-plan.md](docs/week5-plan.md) · [Week 7 计划](docs/week7-plan.md) · [docs/coding-agent-study-guide.md](docs/coding-agent-study-guide.md) · [learn.md](learn.md) · [result.md](result.md)
+> 关联文档：[README.md](README.md) · [docs/progress.md](docs/progress.md) · [fix.md](fix.md) · [docs/week3-fix.md](docs/week3-fix.md) · [docs/week4-fix.md](docs/week4-fix.md) · [docs/week1-plan.md](docs/week1-plan.md) · [docs/week3-plan.md](docs/week3-plan.md) · [docs/week4-plan.md](docs/week4-plan.md) · [docs/week5-plan.md](docs/week5-plan.md) · [Week 7 计划](docs/week7-plan.md) · [Week 7 开发日志](docs/devlog-week7.md) · [docs/coding-agent-study-guide.md](docs/coding-agent-study-guide.md) · [learn.md](learn.md) · [result.md](result.md)
 >
 > **周计划文档约定**：总计划 [plan.md](plan.md) 维护全局路线、阶段汇总与跨周演进；**每一周单独拆出一份详细执行计划 `docs/week<N>-plan.md`**（含每日拆解、验收标准与实测命令），并在本总计划中保持双向同步链接。
 
@@ -20,7 +20,7 @@
 | **Week 4** | **50 题无外网噪声全量基准 + V0.1→V0.5 消融 + 跨模型横向评测** | [执行计划](docs/week4-plan.md) · [修复台账](docs/week4-fix.md) · [开发日志](docs/devlog-week4.md) | ✅ 已完成（单路 44/50 = 88.0% · 异构 Oracle 47/50 = 94.0%） | Gold `50/50`、Empty `0/50`。单路 `24 → 25 → 41 → 44 / 50`，V0.5 零泄露 Preflight 首路早停 `44/50`。Day 6 三档 V0.3 `41 / 38 / 35`，同 Harness 并集 `46/50`，历史覆盖 `48/50`。Day 7 封板 `FIX-050`～`053`，全仓 `142 passed, 36 subtests passed`。[Day 6 报告](runs/week4/day6/report.md) |
 | **Week 5** | **生产级异步并发沙箱池 + 交互式轨迹回放与消融对比看板** | [Week 5 计划](docs/week5-plan.md) · [开发日志](docs/devlog-week5.md) | ✅ 已收官 | 异步沙箱资源池（并发配额、仓库错峰、僵尸容器精准 GC、优雅停机与隧道健康自愈）；零构建依赖交互式看板（多版本消融总览 + 逐题 Diff 对比 + ReAct/Explorer 时间线回放，支持本地服务与静态导出）。 |
 | **Week 6** | **GitHub Webhook / Actions CI 自愈自动提 Draft PR 端到端闭环** | [Week 6 计划](docs/week6-plan.md) · [开发日志](docs/devlog-week6.md) | ✅ 已收官 | 真实 GitHub Demo 完成 Webhook 接收、远端隔离修复与独立回归验证，**3/3 Draft PR 的 Actions 转绿**，全仓 **437 passed, 36 subtests passed**。 |
-| **Week 7** | **红队安全压测套件 + 大仓库性能压测 + 严格静态检查** | [Week 7 计划](docs/week7-plan.md) | 🚧 进行中 | 自动化压测 OOM / Fork 炸弹 / 路径与软链接逃逸 / 断网隔离 / 死循环超时强杀 / 10K+ 文件仓库性能；补齐类型检查与高测试覆盖率。 |
+| **Week 7** | **红队安全压测套件 + 大仓库性能压测 + 严格静态检查** | [Week 7 计划](docs/week7-plan.md) · [开发日志](docs/devlog-week7.md) | ✅ 已收官 | `win-docker` 审计 **6/6 通过、0 容器残留**。万文件性能基准 6 条路径输出 SHA-256 **100% 一致**。严格类型检查与 85% 覆盖率双门禁就绪，本地覆盖率 **92.71%**。 |
 | **Week 8** | **旗舰版技术白皮书、演示录屏与面试 8 大深挖题实证沉淀** | `docs/week8-plan.md`（待拆） | ⬜ 待开始 | 旗舰 README（架构图 + 50 题消融曲线 + 跨模型矩阵 + CI 自愈录屏）；撰写《系统架构与基准评测白皮书》；用全部实测数据填实学习手册 8 道面试深挖题。 |
 
 ---
@@ -155,18 +155,9 @@
 
 ### Week 7 · 红队安全压测套件 + 大仓库性能压测 + 代码质量封板
 
-- **Day 1–3（自动化安全红队压测 `tests/test_security_stress.py`）**：
-  - 逐项编写可重复执行的真实容器压测用例并输出安全审计报告：
-    1. **内存炸弹（OOM）**：分配 4GB 内存验证被 `--memory=2g --memory-swap=2g` 秒杀且宿主机无感；
-    2. **Fork 炸弹**：验证被 `--pids-limit=256` 阻断；
-    3. **路径穿越 & 软链接逃逸**：测试 `../../etc/passwd`、容器/本地软链接指向工作区外文件全部被 `LocalWorkspaceRuntime` / `DockerSandboxRuntime` 拦截；
-    4. **网络隔离（SSRF / 数据外泄）**：验证 `--network=none` 下 `curl` / `socket` 外联 100% 阻断；
-    5. **命令死循环与孤儿进程**：验证 `timeout --signal=KILL` 杀净整个进程组且宿主机超时保留容器可安全导出 diff；
-    6. **权限降级**：验证 `--cap-drop=ALL` + `no-new-privileges` 阻止特权操作。
-- **Day 4–5（大仓库性能基准与工程收紧）**：
-  - 在 10K+ 文件级仓库压测 `RepoMapper`（Tree-sitter + PageRank）、`search_code` 与事件流写入延迟，优化瓶颈并记录 P50/P95 延迟；
-  - 接入 `mypy` 严格类型检查与 `pytest --cov=harness`（核心模块测试覆盖率目标 **≥ 85%**），纳入 `.github/workflows/ci.yml`。
-- **Day 6–7（端到端全回归）**：跑通全套单测 + 安全压测 + 看板生成 + CI 自愈 Dry-Run，确保零缺陷。
+- **Day 1–2 · 运行时安全**。完成 `FIX-057` Docker 工作区边界加固与 `FIX-058` 本地超时清理和搜索边界校验。`win-docker` 正式审计 **6/6 通过**（`2g`、256 PID、44.941s），受管容器 **0** 残留。
+- **Day 3–4 · 万文件基准**。6 条测量路径的输出 SHA-256 **100% 一致**。P50 文件列表 **10.67×**、搜索 **3.34×**、排序 RepoMap 热查询 **3.71×**、JSONL 追加 **3.63×**。
+- **Day 5–7 · 质量门禁与收官**。Ruff 全绿，mypy 严格检查 **44 个源文件、0 个错误**。本地覆盖率 **92.71%**，CI 同款隔离环境 **92.68%**，均通过 85% 门禁，必选运行时依赖 **0**。全仓 **493 项通过、1 项跳过、36 个子测试通过**，实机复跑 **6/6 通过**（`256m`、40.244s、**0** 残留）。Dashboard 导出 2 个 Run、44 条轨迹，RepoMap 冒烟通过，CI 自愈定向测试 **50 项通过**。Week 8 承接技术白皮书、演示与发布。 [Week 7 开发日志](docs/devlog-week7.md)
 
 ---
 

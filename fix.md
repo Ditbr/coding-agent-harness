@@ -80,6 +80,8 @@
 | [FIX-054](docs/week4-fix.md#fix-054) | P1 | Eval / Selector | `DONE` | Week 4 Day 6–7 | 修复前正式存档回放 `early` 44/50、`fixed` 42/50。补齐客观排序信号、Reviewer JSON 解析与主先验回退。 |
 | [FIX-055](docs/devlog-week6.md#fix-055) | P1 | Runtime / Docker | `DONE` | Week 6 Stage 6 | 禁写 Python 字节码并排除各层级缓存，避免无 `.gitignore` 仓库的 pytest 产物触发二进制护栏。 |
 | [FIX-056](docs/devlog-week6.md#fix-056) | P1 | CI / Reporting | `DONE` | Week 6 Stage 6 | 配置产物目录后，`CIHealer.heal` 各返回状态均原子写入脱敏的 `report.json`。 |
+| [FIX-057](docs/devlog-week7.md#fix-057) | P0 | Runtime / Docker | `DONE` | Week 7 Stage 1 | `write_file` 和 `list_files` 校验容器内工作区边界，阻断越界路径与链式软链接逃逸，越界请求统一返回 `PermissionError`。 |
+| [FIX-058](docs/devlog-week7.md#fix-058) | P1 | Runtime / Local / Search | `DONE` | Week 7 Stage 1 | 本地命令超时向独立进程组发送 `SIGKILL`，共用搜索逻辑过滤外部和损坏的软链接。 |
 
 ---
 

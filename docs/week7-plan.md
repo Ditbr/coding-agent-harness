@@ -2,9 +2,9 @@
 
 > 本阶段目标 · 加固本地与 Docker 工作区的文件访问和超时清理，在 `win-docker` 上验证运行时隔离，建立万文件仓库性能基线，并将静态检查和覆盖率门禁接入 CI。
 >
-> 关联文档：[总执行计划](../plan.md) · [Week 6 计划](week6-plan.md) · [Week 6 开发日志](devlog-week6.md)
+> 关联文档：[总执行计划](../plan.md) · [Week 6 计划](week6-plan.md) · [Week 6 开发日志](devlog-week6.md) · [Week 7 开发日志](devlog-week7.md)
 >
-> 2026-12-06 · 🚧 进行中
+> 2026-12-06 · ✅ 已收官
 
 ---
 
@@ -71,7 +71,7 @@
 
 Ruff 和 `git diff --check` 通过。定向回归 39 项通过，全量回归 476 项通过、36 个子测试通过，两次均按默认配置跳过实机 Docker 审计。
 
-### Stage 4 · Day 5 ~ Day 6 · 严格类型、覆盖率与 CI
+### Stage 4 · Day 5 ~ Day 6 · 严格类型、覆盖率与 CI · 已完成
 
 - 在 CI 测试环境启用 `mypy --strict` 和 `pytest-cov`。优先补齐运行时接口、错误分支和跨模块数据结构，为覆盖率薄弱分支补必要测试。
 - 保持运行时零新增必选依赖。CI 运行 Ruff、严格类型检查和覆盖率门禁，Docker 审计由独立入口按需触发。
@@ -83,10 +83,21 @@ Ruff 和 `git diff --check` 通过。定向回归 39 项通过，全量回归 47
 - `runtime/search.py` 通过 Python 3.9 AST 语法检查，并在 Python 3.9.6 中独立运行合成搜索用例。
 - `.github/workflows/ci.yml` 已接入两项门禁。使用 CI 同款 extras 在本地隔离环境运行门禁，覆盖率为 92.68%，488 项通过、6 项跳过、36 个子测试通过。
 
-### Stage 5 · Day 7 · 端到端全回归与收官归档
+### Stage 5 · Day 7 · 端到端全回归与收官归档 · 已完成
 
-- 验证本地与 Docker 的基本命令、文件操作、补丁导出和容器回收。复用独立 CI Demo 验证失败复现、修复和回归链路。
-- 归档安全审计、性能对照、类型与覆盖率结果及 CI 记录。同步周计划状态，列清每项已验证结论的环境与产物。
+基于 Stage 4 提交 `f6aa598`，在 macOS、Python 3.12.16 与远端 `win-docker` 完成复跑。
+
+| 检查 | 实测结果 |
+| --- | --- |
+| Ruff / mypy | Ruff 通过，严格模式检查 44 个源文件、0 个错误 |
+| 全仓 pytest 与覆盖率 | 493 项通过、1 项跳过、36 个子测试通过，18.97s。语句覆盖率 92.71%，通过 85% 门禁，已清理 `.coverage` |
+| `win-docker` opt-in pytest | 1 个用例内 6/6 项实机检查通过，内存 `256m`、PID 上限 256，审计耗时 40.244s（pytest 40.27s） |
+| 远端 `pool status --json` | Docker 状态 `HEALTHY`，受管容器总数 0 |
+| Dashboard 静态导出 | 2 个归档 Run、44 个实例详情、44 条轨迹、48 个文件，验证 `index.html` 与 `data/manifest.json` 后清理临时目录 |
+| CLI RepoMap | `--max-tokens 400` 冒烟成功，输出仓库符号索引 |
+| CI 自愈 dry-run | CI Healer、Webhook、Dashboard Server 的合成夹具回归 50 项通过，7.58s |
+
+正式安全审计、性能对照及质量门禁结果汇入开发日志，供 Week 8 技术白皮书、演示和发布使用。 [Week 7 开发日志](devlog-week7.md)
 
 ## 五、命令速查
 
@@ -130,6 +141,16 @@ Stage 4 本地验收命令如下。严格模式由 `pyproject.toml` 启用。
 ```bash
 .venv/bin/mypy src/harness
 .venv/bin/pytest --cov=harness --cov-report=term-missing --cov-fail-under=85 -q
+```
+
+Stage 5 补充冒烟命令如下。Ruff、覆盖率和远端审计沿用上面的命令，导出校验结束后清理临时目录。
+
+```bash
+.venv/bin/coding-harness dashboard export --runs-dir runs \
+  --runs week4/v01-baseline-50 week4/day3/v04-preflight-20261202-090116 \
+  --include-trajectories diffs --out /tmp/week7-dashboard-smoke --json
+.venv/bin/coding-harness repomap --repo . --max-tokens 400
+.venv/bin/pytest tests/test_ci_healer.py tests/test_ci_webhook.py tests/test_dashboard_server.py -v
 ```
 
 ## 六、数据与交付边界

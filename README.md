@@ -183,6 +183,32 @@ coding-harness ci serve --host 127.0.0.1 --port 8780 --allowed-repos "$DEMO_REPO
 
 两个命令默认 dry-run，验证成功后仍只保留本地报告。显式加 `--create-pr` 可在验证通过后发布 Draft PR。真实 Demo 已完成 **3/3 Draft PR 转绿**，总计 **¥0.0579**，远端受管容器 **0** 残留。 [公开 Demo PR](https://github.com/Ditbr/ci-autofix-demo/pulls) · [Week 6 计划](docs/week6-plan.md) · [Week 6 开发日志](docs/devlog-week6.md)
 
+## Week 7 · 红队安全压测、万文件性能基准与质量门禁
+
+- **运行时隔离**。Docker 文件操作拒绝工作区越界与链式软链接逃逸，本地超时回收独立进程组。`win-docker` 正式审计在 `2g` 内存、256 PID 上限下 **6/6 通过**，耗时 **44.941s**，受管容器 **0** 残留。Stage 5 在 `256m` 下复跑仍为 **6/6**、**0** 残留。
+- **万文件基准**。6 条路径的输出 SHA-256 **100% 一致**。P50 文件列表加速 **10.67×**，搜索 **3.34×**，排序 RepoMap 热查询 **3.71×**。
+- **质量门禁**。mypy 严格模式检查 **44 个源文件、0 个错误**，语句覆盖率 **92.71%**，通过 CI 的 **85%** 门禁。全仓 **493 项通过、1 项跳过、36 个子测试通过**，必选运行时依赖 **0**。
+
+从仓库根目录运行质量检查和万文件基准。
+
+```bash
+.venv/bin/ruff check src tests scripts
+.venv/bin/mypy src/harness
+.venv/bin/pytest --cov=harness --cov-report=term-missing --cov-fail-under=85 -q
+.venv/bin/python scripts/benchmark_large_repo.py --num-files 10000 --runs 5 \
+  --out-dir runs/week7/perf-benchmark/current
+```
+
+将 Docker 上下文设为 `win-docker` 后，从本地复跑审计并核对远端受管容器数量。
+
+```bash
+HARNESS_RUN_DOCKER_STRESS=1 HARNESS_STRESS_IMAGE=ci-autofix-demo:stage6 HARNESS_STRESS_MEMORY=256m \
+  .venv/bin/pytest tests/test_security_stress.py -m docker_stress -v
+.venv/bin/coding-harness pool status --json
+```
+
+性能对照、静态看板导出及 CI 自愈 dry-run 结果见收官记录。 [Week 7 计划](docs/week7-plan.md) · [Week 7 开发日志](docs/devlog-week7.md)
+
 ## 演进路线（8 周计划）
 
 - [x] **V0.0 基础框架**：EventStream + Local/Docker SandboxRuntime + 正交 ACI 工具 + ContextManager + AgentController + Eval 脚手架与全套单测
@@ -192,3 +218,4 @@ coding-harness ci serve --host 127.0.0.1 --port 8780 --allowed-repos "$DEMO_REPO
 - [x] **V0.4 验证闭环与解耦**：Reproduce → Fix → Verify 门禁 + 只读 Explorer Subagent + 50 题完整消融表
 - [x] **Week 5 执行面与可观测性**：异步并发沙箱池、托管容器 GC、隧道健康恢复、零构建轨迹回放与消融看板
 - [x] **Week 6 CI 自愈**：GitHub Webhook 异步队列、隔离复现与回归验证，真实 **3/3 Draft PR 转绿**
+- [x] **Week 7 运行时安全、性能与质量**：实机审计 **6/6**，万文件基准，严格类型检查与 **85%** 覆盖率门禁

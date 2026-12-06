@@ -2,7 +2,7 @@
 
 > 更新日期：2026-12-06
 >
-> 相关文档：[学习手册](coding-agent-study-guide.md) · [Week 1 计划](week1-plan.md) · [Week 1 开发日志](devlog-week1.md) · [Week 4 计划](week4-plan.md) · [Week 4 开发日志](devlog-week4.md) · [Week 4 问题台账](week4-fix.md) · [Week 5 计划](week5-plan.md) · [Week 5 开发日志](devlog-week5.md) · [Week 6 计划](week6-plan.md) · [Week 6 开发日志](devlog-week6.md) · [技术笔记](../learn.md) · [验证与踩坑](../result.md)
+> 相关文档：[学习手册](coding-agent-study-guide.md) · [Week 1 计划](week1-plan.md) · [Week 1 开发日志](devlog-week1.md) · [Week 4 计划](week4-plan.md) · [Week 4 开发日志](devlog-week4.md) · [Week 4 问题台账](week4-fix.md) · [Week 5 计划](week5-plan.md) · [Week 5 开发日志](devlog-week5.md) · [Week 6 计划](week6-plan.md) · [Week 6 开发日志](devlog-week6.md) · [Week 7 计划](week7-plan.md) · [Week 7 开发日志](devlog-week7.md) · [技术笔记](../learn.md) · [验证与踩坑](../result.md)
 
 ---
 
@@ -23,6 +23,7 @@
 | **Week 4 Day 6–7** | ✅ 已收官 | 同 Harness 三档 V0.3 单路通过数为 **41 / 38 / 35（各 50 题）**，异构 Oracle **47/50（94.0%）**，历史累计 **48/50（96.0%）**。异构三池纯零泄露回放 `early` **44/50**、`fixed` **42/50**，完成 `FIX-050`～`054`。[Day 6 复盘](week4-fix.md#day6-review) · [FIX-054](week4-fix.md#fix-054) |
 | **Week 5** | ✅ 已收官 | 并发沙箱池、托管容器 GC、隧道熔断与优雅停机完成。看板扫描 **105** 个真实 Run，验收四类样本和五组静态导出。全仓 **253 passed, 36 subtests passed**。[Week 5 开发日志](devlog-week5.md) |
 | **Week 6** | ✅ 已收官 | 真实 GitHub Webhook → 隔离修复与验证 → **3/3 Draft PR 转绿**，合计 **¥0.0579**，远端受管容器 **0** 残留。全仓 **437 passed, 36 subtests passed**。[Week 6 开发日志](devlog-week6.md) |
+| **Week 7** | ✅ 已收官 | `win-docker` 实机审计 **6/6 通过、0 容器残留**。万文件性能基准 6 条路径的输出 SHA-256 **100% 一致**。严格类型检查 44 个源文件，覆盖率 **92.71%**，全仓 **493 项通过、1 项跳过、36 个子测试通过**。 [Week 7 开发日志](devlog-week7.md) |
 
 ---
 
