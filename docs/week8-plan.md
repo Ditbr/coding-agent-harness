@@ -2,7 +2,7 @@
 
 > 本周目标 · 将 Week 1–7 的代码、评测与实机证据整理成可复核的技术交付，完成面试实证库、看板演示、旗舰 README 和收官发布。
 >
-> 关联文档 · [总执行计划](../plan.md) · [Week 6 计划](week6-plan.md) · [Week 7 计划](week7-plan.md) · [项目进展](progress.md) · [技术白皮书](architecture-and-benchmark-report.md)
+> 关联文档 · [总执行计划](../plan.md) · [Week 6 计划](week6-plan.md) · [Week 7 计划](week7-plan.md) · [项目进展](progress.md) · [技术白皮书](architecture-and-benchmark-report.md) · [面试实证库](interview-prep-evidence.md)
 >
 > 2026-12-07 · 🚧 进行中
 
@@ -23,18 +23,18 @@
 
 ## 三、Day 1–7 执行拆解
 
-### Stage 1 · Day 1–2 · 技术白皮书
+### Stage 1 · Day 1–2 · 技术白皮书（已完成）
 
 - [x] 对照 Week 1–7 的日志与修复台账，检查当前 ACI、上下文、评测投影、筛选、沙箱调度、Dashboard 与 CI 源码。Week 2 和 Week 3 使用合卷开发日志。
 - [x] 编写七章正文，纳入架构 Mermaid 图、五个反转案例、五代消融和 E1–E6 归因、三模型同配置对比及端到端实战表。
 - [x] 添加总计划关联链接，并将总路线图 Week 8 行标为 `🚧 进行中`。
-- [x] 检查文档链接、敏感信息和 Git 差异，供 Review。Stage 1 的 Ruff、mypy、pytest 不适用。
+- [x] 检查文档链接、敏感信息和 Git 差异，并完成本地提交 `a27ca05`。`git show --stat HEAD` 确认该提交只含本计划、白皮书和 `plan.md`。Stage 1 的 Ruff、mypy、pytest 不适用。
 
-### Stage 2 · Day 3–4 · 面试 8+2 深挖题实证库
+### Stage 2 · Day 3–4 · 面试 8+2 深挖题实证库（已完成，待 Review）
 
-- [ ] 按学习指南第 6.2 节顺序回答 RepoMap、结构化 ACI、ReAct 与固定流水线、长上下文、Prompt Cache、单写多读、沙箱隔离、实验归因八题。长上下文题以当前默认全前缀和可选 65K 安全阀为准，并交代早期滑动遮蔽的反例。 [学习指南](coding-agent-study-guide.md)
-- [ ] 为 Benchmark Data Leakage 与单因子消融各增一题。泄露用 `FIX-017`／`FIX-044` 和合成回归证据，归因用 Week 3 思考开关和 Masking 对照，注明 Week 4 V0.3 是组合配置。
-- [ ] 每题复核一组源码锚点或行号和一组归档证据。失败轨迹只摘录已脱敏的模型行为或聚合判定。
+- [x] 按学习指南第 6.2 节逐题回答八道必问题，补齐评测数据泄露和单因子归因两题。十题均包含核心结论、实测对照与失败归因、源码行号和追问话术。 [面试实证库](interview-prep-evidence.md)
+- [x] 对照 `a27ca05` 的 Git 对象检查全部源码范围与关键符号。缓存、沙箱、CI 与评分指标注明归档口径；另外复核万文件性能归档的六组输出摘要与正式实机审计的 6/6、零残留结果。
+- [x] Python 核验通过，覆盖 10 道题的四段结构、106 处相对链接、69 段 HEAD 源码范围及 101 个关键符号或注释标记。敏感格式扫描和人工复核通过。`git diff --check` 及新文件差异检查通过。Stage 2 仅涉及两份 Markdown，Ruff、mypy、pytest 不适用。两份文档保留在工作区，待 Review 后提交。
 
 ### Stage 3 · Day 5 · 看板高清截图与旗舰 README
 
@@ -126,9 +126,102 @@ git diff --no-index --check /dev/null docs/architecture-and-benchmark-report.md 
 git status --short
 ```
 
-敏感信息复核扫描两份新文档全文和 `plan.md` 新增行，包括代码块。检查真实 IPv4／IPv6、私钥头、服务商令牌格式和写成字面量的凭证赋值，对候选命中人工确认。回环地址、文档示例地址及 `<ECS_PUBLIC_IP>` 等占位符允许使用。检查现有工作区的未跟踪项与本阶段产物范围，Stage 1 留待 Review 后提交。
+敏感信息复核扫描两份新文档全文和 `plan.md` 新增行，包括代码块。检查真实 IPv4／IPv6、私钥头、服务商令牌格式和写成字面量的凭证赋值，对候选命中人工确认。回环地址、文档示例地址及 `<ECS_PUBLIC_IP>` 等占位符允许使用。检查现有工作区的未跟踪项与本阶段产物范围，Stage 1 已在本地提交。
 
-### Stage 2–3 · 证据覆盖及看板导出
+### Stage 2 · 证据链接、关键符号与边界
+
+在仓库根目录运行。实证库使用内联链接，每条源码链接在标签中标出路径、行号，以及用反引号括住的关键符号。脚本核对十题结构、全部相对链接、HEAD 中的行号及每个标注符号，并扫描实证库中的敏感格式。另以人工通读确认评测证据只涉及聚合数据、机制和脱敏行为。
+
+```bash
+python3 - <<'PYVERIFY'
+import ipaddress
+import re
+import subprocess
+from functools import lru_cache
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+root = Path.cwd().resolve()
+doc = root / "docs/interview-prep-evidence.md"
+body = doc.read_text(encoding="utf-8")
+links = re.compile(r"!?\[([^\[\]\n]+)\]\(([^()\s]+)\)")
+span = re.compile(r"L([1-9]\d*)-L([1-9]\d*)")
+relative = ranges = markers = 0
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=root, text=True)
+
+
+@lru_cache(maxsize=None)
+def head_lines(path):
+    return git("show", f"HEAD:{path}").splitlines()
+
+
+matches = list(links.finditer(body))
+assert len(matches) == body.count("]("), "Unparsed inline link"
+assert not re.search(r"(?m)^ {0,3}\[[^\]]+\]:|\]\[", body), "Use inline links"
+for match in matches:
+    label, destination = match.groups()
+    url = urlsplit(destination)
+    if url.scheme or url.netloc:
+        continue
+    assert not url.path.startswith("/"), destination
+    path = (doc.parent / unquote(url.path)).resolve() if url.path else doc
+    key = path.relative_to(root).as_posix()
+    assert path.is_file() and git("cat-file", "-t", f"HEAD:{key}").strip() == "blob", key
+    relative += 1
+    fragment = unquote(url.fragment)
+    if match_span := span.fullmatch(fragment):
+        assert key.startswith(("src/", "tests/", "scripts/")), destination
+        first, last = map(int, match_span.groups())
+        lines = head_lines(key)
+        assert 1 <= first <= last <= len(lines), destination
+        assert label.startswith(f"{key} L{first}–L{last} · "), label
+        named = re.findall(r"`([^`]+)`", label)
+        assert named, f"Missing verification marker in {label}"
+        excerpt = "\n".join(lines[first - 1:last])
+        for item in named:
+            assert item in excerpt, f"{item} is absent from {destination}"
+        ranges += 1
+        markers += len(named)
+    elif fragment:
+        assert key.startswith("docs/") or key == "fix.md", destination
+        assert any(f'id="{fragment}"' in line for line in head_lines(key)), destination
+
+questions = re.split(r"(?m)^## Q(\d+)[^\n]*\n", body)
+assert questions[1::2] == [str(n) for n in range(1, 11)]
+expected = [
+    "30 秒核心结论", "本项目实测数据与对比", "源码精准定位", "面试官常见追问与防御话术",
+]
+for section in questions[2::2]:
+    assert re.findall(r"(?m)^### (.+)$", section) == expected
+
+for value in re.findall(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])|[0-9a-fA-F:]*:[0-9a-fA-F:]+", body):
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        continue
+    raise AssertionError("IP address literal found")
+for pattern in (
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    r"\b(?:sk-[\w-]{16,}|gh[pousr]_[\w]{16,}|github_pat_[\w]{16,}|AKIA[A-Z0-9]{16}|xox[baprs]-[\w-]{12,})",
+    r"(?i)\bBearer\s+[A-Za-z0-9_.-]{12,}",
+    r"(?i)\b(?:api[_-]?key|token|secret|password)\s*[:=]\s*['\x22]?[A-Za-z0-9_./+-]{12,}",
+    r"(?m)^\s*(?:diff --git |@@ -\d|\+\+\+ b/|['\x22]?(?:FAIL_TO_PASS|PASS_TO_PASS|test_patch)['\x22]?\s*[:=])",
+):
+    assert not re.search(pattern, body), "Credential or benchmark-answer format found"
+
+print(f"10 questions, {relative} relative links, {ranges} HEAD ranges, {markers} markers checked")
+print("Sensitive format scan passed")
+PYVERIFY
+
+git diff --check
+git diff --no-index --check /dev/null docs/interview-prep-evidence.md || test "$?" -eq 1
+git status --short
+```
+
+### Stage 3 · 看板导出
 
 ```bash
 rg -n '^#{2,4} ' docs/interview-prep-evidence.md
