@@ -200,6 +200,7 @@ DOCKER_CONTEXT=win-docker .venv/bin/python scripts/run_security_stress.py \
 | [问题台账](fix.md) · [Week 3](docs/week3-fix.md) · [Week 4](docs/week4-fix.md) | 故障归因、修复与回归证据 |
 | [Week 1](docs/devlog-week1.md) · [Week 2–3](docs/devlog-week2-3.md) · [Week 4](docs/devlog-week4.md) | 基线、上下文与工具消融、扩到 50 题及横评 |
 | [Week 5](docs/devlog-week5.md) · [Week 6](docs/devlog-week6.md) · [Week 7](docs/devlog-week7.md) | 沙箱池与看板、真实 CI 自愈、安全与性能 |
+| [Week 8](docs/devlog-week8.md) | 白皮书、面试实证、最终回归与 `v1.0.0` 本地封板 |
 
 ## 八周演进路线
 
@@ -210,4 +211,4 @@ DOCKER_CONTEXT=win-docker .venv/bin/python scripts/run_security_stress.py \
 - [x] **Week 5** 交付异步沙箱池和交互式轨迹看板。
 - [x] **Week 6** 跑通 GitHub Actions 自愈与 Draft PR 复验。
 - [x] **Week 7** 完成实机安全审计、万文件性能对照与质量门禁。
-- [ ] **Week 8** 完成 Stage 4 全回归、收官同步和 `v1.0.0` 发布后勾选。
+- [x] **Week 8** 交付白皮书、8+2 面试实证和真实看板截图，完成最终回归、文档同步与 `v1.0.0` 本地封板。

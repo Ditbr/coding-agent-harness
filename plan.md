@@ -4,7 +4,7 @@
 >
 > 战略定位：**以最高工程完整度、最高评测严谨度与最高通过率为核心目标**（实测网关单价仅 ¥2/1M 未缓存输入与输出、¥0.2/1M 缓存输入，API 成本不再构成瓶颈，不做妥协式缩水）。
 >
-> 关联文档：[README.md](README.md) · [docs/progress.md](docs/progress.md) · [fix.md](fix.md) · [docs/week3-fix.md](docs/week3-fix.md) · [docs/week4-fix.md](docs/week4-fix.md) · [docs/week1-plan.md](docs/week1-plan.md) · [docs/week3-plan.md](docs/week3-plan.md) · [docs/week4-plan.md](docs/week4-plan.md) · [docs/week5-plan.md](docs/week5-plan.md) · [Week 7 计划](docs/week7-plan.md) · [Week 7 开发日志](docs/devlog-week7.md) · [Week 8 计划](docs/week8-plan.md) · [docs/coding-agent-study-guide.md](docs/coding-agent-study-guide.md) · [learn.md](learn.md) · [result.md](result.md)
+> 关联文档：[README.md](README.md) · [docs/progress.md](docs/progress.md) · [fix.md](fix.md) · [docs/week3-fix.md](docs/week3-fix.md) · [docs/week4-fix.md](docs/week4-fix.md) · [docs/week1-plan.md](docs/week1-plan.md) · [docs/week3-plan.md](docs/week3-plan.md) · [docs/week4-plan.md](docs/week4-plan.md) · [docs/week5-plan.md](docs/week5-plan.md) · [Week 7 计划](docs/week7-plan.md) · [Week 7 开发日志](docs/devlog-week7.md) · [Week 8 计划](docs/week8-plan.md) · [技术白皮书](docs/architecture-and-benchmark-report.md) · [面试实证库](docs/interview-prep-evidence.md) · [Week 8 开发日志](docs/devlog-week8.md) · [docs/coding-agent-study-guide.md](docs/coding-agent-study-guide.md) · [learn.md](learn.md) · [result.md](result.md)
 >
 > **周计划文档约定**：总计划 [plan.md](plan.md) 维护全局路线、阶段汇总与跨周演进；**每一周单独拆出一份详细执行计划 `docs/week<N>-plan.md`**（含每日拆解、验收标准与实测命令），并在本总计划中保持双向同步链接。
 
@@ -21,7 +21,7 @@
 | **Week 5** | **生产级异步并发沙箱池 + 交互式轨迹回放与消融对比看板** | [Week 5 计划](docs/week5-plan.md) · [开发日志](docs/devlog-week5.md) | ✅ 已收官 | 异步沙箱资源池（并发配额、仓库错峰、僵尸容器精准 GC、优雅停机与隧道健康自愈）；零构建依赖交互式看板（多版本消融总览 + 逐题 Diff 对比 + ReAct/Explorer 时间线回放，支持本地服务与静态导出）。 |
 | **Week 6** | **GitHub Webhook / Actions CI 自愈自动提 Draft PR 端到端闭环** | [Week 6 计划](docs/week6-plan.md) · [开发日志](docs/devlog-week6.md) | ✅ 已收官 | 真实 GitHub Demo 完成 Webhook 接收、远端隔离修复与独立回归验证，**3/3 Draft PR 的 Actions 转绿**，全仓 **437 passed, 36 subtests passed**。 |
 | **Week 7** | **红队安全压测套件 + 大仓库性能压测 + 严格静态检查** | [Week 7 计划](docs/week7-plan.md) · [开发日志](docs/devlog-week7.md) | ✅ 已收官 | `win-docker` 审计 **6/6 通过、0 容器残留**。万文件性能基准 6 条路径输出 SHA-256 **100% 一致**。严格类型检查与 85% 覆盖率双门禁就绪，本地覆盖率 **92.71%**。 |
-| **Week 8** | **旗舰版技术白皮书、演示录屏与面试 8 大深挖题实证沉淀** | [Week 8 计划](docs/week8-plan.md) | 🚧 进行中 | 旗舰 README（架构图 + 50 题消融曲线 + 跨模型矩阵 + CI 自愈录屏）；撰写《系统架构与基准评测白皮书》；用全部实测数据填实学习手册 8 道面试深挖题。 |
+| **Week 8** | **技术白皮书、面试实证、看板演示与本地封板** | [Week 8 计划](docs/week8-plan.md) · [白皮书](docs/architecture-and-benchmark-report.md) · [面试实证](docs/interview-prep-evidence.md) · [开发日志](docs/devlog-week8.md) | ✅ 已收官 | 七章白皮书、8+2 道面试实证题及两张真实看板截图已交付。最终回归覆盖率 **92.71%**，通过 85% 门禁，本地 `v1.0.0` 封板。 |
 
 ---
 
@@ -163,13 +163,9 @@
 
 ### Week 8 · 旗舰级交付收官、技术白皮书与面试深挖沉淀
 
-- **Day 1–3（技术白皮书与旗舰 README）**：
-  - 撰写 `docs/architecture-and-benchmark-report.md`：完整呈现系统架构、控制面/执行面异构解耦、ACI 与安全沙箱设计、**负收益踩坑与根因反转案例研究**（静态 RepoMap / 过严门禁 / 正则压缩 / 评测泄露排查 / 上下文失忆）、50 题 V0.1→V0.5 完整消融曲线、跨模型矩阵、人民币成本 ROI 分析；
-  - 升级根目录 `README.md`：嵌入核心架构图、关键消融成果表、看板截图、CI 自愈 Demo GIF 与一键复现指南。
-- **Day 4–5（面试深挖题库实证化）**：
-  - 产出 `docs/interview-prep-evidence.md`：用本项目真实数据、代码行号、失败轨迹与对比表逐题填实 [docs/coding-agent-study-guide.md](docs/coding-agent-study-guide.md) 第 6.2 节全部 8 道面试官高频深挖题（外加「如何防止 Benchmark Data Leakage」「如何做单因子消融归因」2 道加分题）。
-- **Day 6–7（最终封板发布）**：
-  - 打正式 Release Tag（`v1.0.0`），同步 GitHub 与 Gitee，清理所有临时分支与过期产物。
+- **Day 1–4 · 白皮书与面试实证**。七章白皮书汇总五个反转案例、50 题消融、跨模型对照与工程复验。8+2 道面试题逐题附实测、源码定位与适用边界。 [技术白皮书](docs/architecture-and-benchmark-report.md) · [面试实证库](docs/interview-prep-evidence.md)
+- **Day 5 · 看板与旗舰 README**。六组归档导出 **210** 份逐题详情及轨迹，交付两张 **1440×1080** 的真实截图。README 汇总架构、评测、看板回放和三组公开 CI 自愈记录。 [旗舰 README](README.md)
+- **Day 6–7 · 最终回归与本地封板**。Ruff 通过，mypy 严格检查 **44** 个源文件。全仓 **493 项通过、1 项跳过、36 个子测试通过**，覆盖率 **92.71%**，通过 85% 门禁。收官提交以本地 annotated tag `v1.0.0` 标记。 [Week 8 开发日志](docs/devlog-week8.md)
 
 ---
 

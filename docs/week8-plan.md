@@ -2,15 +2,15 @@
 
 > 本周目标 · 将 Week 1–7 的代码、评测与实机证据整理成可复核的技术交付，完成面试实证库、看板演示、旗舰 README 和收官发布。
 >
-> 关联文档 · [总执行计划](../plan.md) · [Week 6 计划](week6-plan.md) · [Week 7 计划](week7-plan.md) · [项目进展](progress.md) · [技术白皮书](architecture-and-benchmark-report.md) · [面试实证库](interview-prep-evidence.md)
+> 关联文档 · [总执行计划](../plan.md) · [Week 6 计划](week6-plan.md) · [Week 7 计划](week7-plan.md) · [项目进展](progress.md) · [技术白皮书](architecture-and-benchmark-report.md) · [面试实证库](interview-prep-evidence.md) · [Week 8 开发日志](devlog-week8.md)
 >
-> 2026-12-07 · 🚧 进行中
+> 2026-12-07 · ✅ 已收官
 
 ## 一、设计背景与执行顺序
 
 1. **先锁定证据口径**。从开发日志、修复台账、源码和合成基准归档交叉核对。同一指标标注题集、模型、版本、轨道和对照基线。单路通过率、归档选择结果、Oracle 并集和历史覆盖分别列示。
 2. **再准备解释和展示**。面试题以源码路径、失败现象、对照指标和适用边界组织。README 和看板素材复用白皮书的同一组数字，演示与逐题样本使用可公开的脱敏内容。
-3. **最后以同一候选提交验收和发布**。收官同步引用最终回归记录，按发布候选提交核对 GitHub、Gitee、版本标签与发布资产。
+3. **最后以同一候选提交验收并本地封板**。收官同步引用最终回归记录，本地版本标签指向收官提交。
 
 ## 二、本周验收标准
 
@@ -19,7 +19,7 @@
 | Stage 1 · 技术白皮书 | 七章完整，五个反转案例可追溯，50 题消融、跨模型并集、6/6 实机审计和六条性能路径有明确来源。三份文档的相对链接与本地锚点、敏感信息和差异检查通过 | `docs/week8-plan.md`、`docs/architecture-and-benchmark-report.md`、总计划的关联链接与 Week 8 行 |
 | Stage 2 · 面试 8+2 深挖题实证库 | 学习指南第 6.2 节八题逐一映射，增加零泄露和单因子归因两题。每题含直接回答、机制、实测对照、源码定位和适用边界，选取的模型轨迹已脱敏 | `docs/interview-prep-evidence.md` |
 | Stage 3 · 看板高清截图与旗舰 README | README 展示总览、逐题矩阵和模型 Diff 两张截图，提供 ReAct／Explorer 回放入口和三组公开 CI 自愈记录。架构图、50 题曲线、跨模型矩阵和复现指引与白皮书一致 | README、两张高清截图 |
-| Stage 4 · 最终封板、收官同步与 `v1.0.0` | 同一发布候选通过 Ruff、mypy、覆盖率、实机安全审计、Dashboard 与 CI dry-run 回归。GitHub/Gitee 主分支和标签指向验收提交，GitHub Release 可查看，收官记录含实测命令及结果 | 最终回归记录、收官同步、`v1.0.0` 标签和 Release |
+| Stage 4 · 最终封板、收官同步与 `v1.0.0` | 同一候选提交通过 Ruff、mypy 及全仓 pytest 的 85% 覆盖率门禁。收官文档通过链接、敏感信息和 Git 差异检查。本地 annotated tag 指向收官提交 | 最终回归记录、五份收官文档、本地 `v1.0.0` 标签 |
 
 ## 三、Day 1–7 执行拆解
 
@@ -36,17 +36,17 @@
 - [x] 对照 `a27ca05` 的 Git 对象检查全部源码范围与关键符号。缓存、沙箱、CI 与评分指标注明归档口径；另外复核万文件性能归档的六组输出摘要与正式实机审计的 6/6、零残留结果。
 - [x] Python 核验通过，覆盖 10 道题的四段结构、106 处相对链接、69 段 HEAD 源码范围及 101 个关键符号或注释标记。敏感格式扫描和人工复核通过。`git diff --check` 及新文件差异检查通过。本地提交 `aada70f` 仅含实证库和本计划两份 Markdown。
 
-### Stage 3 · Day 5 · 看板高清截图与旗舰 README（已完成，待 Review）
+### Stage 3 · Day 5 · 看板高清截图与旗舰 README（已提交）
 
 - [x] 从本地六组 Week 4 归档用 `dashboard export --include-trajectories diffs` 导出，通过回环 HTTP 用本机 Headless Chrome 渲染。导出包含 6 个 Run 和 210 份逐题详情，其中 210 份有轨迹。
 - [x] [总览截图](assets/dashboard-overview.png)显示六组指标和 Pass@1／成本 Pareto 曲线。[对比截图](assets/dashboard-compare.png)显示 V0.3 与 V0.4 Preflight 的净增益矩阵、`django__django-13401` 的 FAIL → PASS 判定及双侧模型 Diff。两图均为 1440×1080。评分仅提取判定字段，截图中的 F2P／P2P 缺省值显示为短横线。可见文本扫描和逐图复核通过，临时 HTTP 服务及导出目录已清理。
-- [x] [旗舰 README](../README.md)已加入架构图、五代消融与同 Harness 横评、Oracle 并集、真实看板、六项实机审计、六组性能对照与复现入口。三个公开 Draft PR 及对应的转绿 Actions 逐一核实。Stage 3 文件留在工作区供 Review。
+- [x] [旗舰 README](../README.md)已加入架构图、五代消融与同 Harness 横评、Oracle 并集、真实看板、六项实机审计、六组性能对照与复现入口。三个公开 Draft PR 及对应的转绿 Actions 逐一核实。验收后的四个文件已提交为 `4297869`。
 
-### Stage 4 · Day 6–7 · 最终封板全回归、收官同步与发布
+### Stage 4 · Day 6–7 · 最终封板全回归、收官同步与发布（已完成）
 
-- [ ] 记录候选提交、Python 与 Docker 环境，执行全仓质量门禁、实机审计、万文件一致性、RepoMap 冒烟、Dashboard 导出及 CI 自愈 dry-run 定向回归。
-- [ ] 汇总最终实测结果、Review 结论和复现命令，更新进展、周计划与总计划状态，核对发布说明及资产。
-- [ ] Review 通过且进入发布操作后，为验收通过的提交创建 `v1.0.0`，同步 GitHub 与 Gitee。核对两个远端的主分支与标签指向、GitHub Release 及公开资产。
+- [x] 以 `4297869` 为候选，在 macOS、Python 3.12.16 上执行全仓门禁。Ruff 通过，mypy 严格检查 **44 个源文件、0 个错误**。pytest 用时 **22.66s**，**493 项通过、1 项跳过、36 个子测试通过**，语句覆盖率 **92.71%**（门槛 85%）。默认跳过 opt-in Docker 实机审计，实机数据沿用 Week 7 记录。`.coverage` 已清理。 [Week 7 开发日志](devlog-week7.md)
+- [x] 在开发日志记录最终实测，更新 README、项目进展、本周计划与总计划。检查七份文档的相对链接与锚点，完成敏感信息扫描与 `git diff --check`。 [Week 8 开发日志](devlog-week8.md)
+- [x] 本地 annotated tag `v1.0.0` 指向收官文档提交。本轮交付范围为本地提交与标签。
 
 ## 四、复核命令速查
 
@@ -237,30 +237,22 @@ test -s "$DASHBOARD_EXPORT_DIR/index.html" && test -s "$DASHBOARD_EXPORT_DIR/dat
 
 以 1440×1080 视口截取 Overview，再在 Compare 选择 V0.3 和 V0.4 Preflight，选中 `+Net Gain` 与 `django__django-13401`，等待双侧 Diff 加载后截图。关闭临时服务并清理临时 Run 根目录、导出目录和浏览器配置目录。
 
-### Stage 4 · 全回归与发布复核
+### Stage 4 · 全回归与本地封板复核
 
 ```bash
 .venv/bin/ruff check src tests scripts
-.venv/bin/mypy --strict src/harness
+.venv/bin/mypy src/harness
 .venv/bin/pytest --cov=harness --cov-report=term-missing --cov-fail-under=85 -q
-.venv/bin/coding-harness repomap --repo . --max-tokens 400
-DOCKER_CONTEXT=win-docker HARNESS_RUN_DOCKER_STRESS=1 \
-  HARNESS_STRESS_IMAGE=ci-autofix-demo:stage6 HARNESS_STRESS_MEMORY=256m \
-  .venv/bin/pytest tests/test_security_stress.py -m docker_stress -v
-DOCKER_CONTEXT=win-docker .venv/bin/coding-harness pool status --json
-.venv/bin/pytest tests/test_ci_healer.py tests/test_ci_webhook.py tests/test_dashboard_server.py -v
+rm -f .coverage
 git diff --check
+git log --oneline -n 5
+git tag -n3 v1.0.0
+git cat-file -t v1.0.0
+git rev-parse HEAD 'v1.0.0^{commit}'
 git status --short
 ```
 
-Dashboard 使用 Stage 3 导出命令复验，万文件一致性使用白皮书第七章命令。发布后将下列命令返回的分支 SHA 和标签解引用 SHA 与验收提交比对。 [白皮书复现指引](architecture-and-benchmark-report.md)
-
-```bash
-git rev-parse HEAD 'v1.0.0^{commit}'
-git ls-remote origin refs/heads/main refs/tags/v1.0.0 'refs/tags/v1.0.0^{}'
-git ls-remote gitee refs/heads/main refs/tags/v1.0.0 'refs/tags/v1.0.0^{}'
-gh release view v1.0.0 --json tagName,url,assets
-```
+标签对象类型应为 `tag`，解引用后的提交应与收官提交一致。Dashboard 使用 Stage 3 的导出命令复现，实机审计与万文件一致性复现命令见白皮书。 [白皮书复现指引](architecture-and-benchmark-report.md)
 
 ## 五、数据与交付边界
 

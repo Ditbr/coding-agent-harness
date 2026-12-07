@@ -1,8 +1,8 @@
 # Coding Agent Harness 项目进展报告
 
-> 更新日期：2026-12-06
+> 更新日期：2026-12-07
 >
-> 相关文档：[学习手册](coding-agent-study-guide.md) · [Week 1 计划](week1-plan.md) · [Week 1 开发日志](devlog-week1.md) · [Week 4 计划](week4-plan.md) · [Week 4 开发日志](devlog-week4.md) · [Week 4 问题台账](week4-fix.md) · [Week 5 计划](week5-plan.md) · [Week 5 开发日志](devlog-week5.md) · [Week 6 计划](week6-plan.md) · [Week 6 开发日志](devlog-week6.md) · [Week 7 计划](week7-plan.md) · [Week 7 开发日志](devlog-week7.md) · [技术笔记](../learn.md) · [验证与踩坑](../result.md)
+> 相关文档：[学习手册](coding-agent-study-guide.md) · [Week 1 计划](week1-plan.md) · [Week 1 开发日志](devlog-week1.md) · [Week 4 计划](week4-plan.md) · [Week 4 开发日志](devlog-week4.md) · [Week 4 问题台账](week4-fix.md) · [Week 5 计划](week5-plan.md) · [Week 5 开发日志](devlog-week5.md) · [Week 6 计划](week6-plan.md) · [Week 6 开发日志](devlog-week6.md) · [Week 7 计划](week7-plan.md) · [Week 7 开发日志](devlog-week7.md) · [Week 8 计划](week8-plan.md) · [技术白皮书](architecture-and-benchmark-report.md) · [面试实证库](interview-prep-evidence.md) · [Week 8 开发日志](devlog-week8.md) · [技术笔记](../learn.md) · [验证与踩坑](../result.md)
 
 ---
 
@@ -24,6 +24,7 @@
 | **Week 5** | ✅ 已收官 | 并发沙箱池、托管容器 GC、隧道熔断与优雅停机完成。看板扫描 **105** 个真实 Run，验收四类样本和五组静态导出。全仓 **253 passed, 36 subtests passed**。[Week 5 开发日志](devlog-week5.md) |
 | **Week 6** | ✅ 已收官 | 真实 GitHub Webhook → 隔离修复与验证 → **3/3 Draft PR 转绿**，合计 **¥0.0579**，远端受管容器 **0** 残留。全仓 **437 passed, 36 subtests passed**。[Week 6 开发日志](devlog-week6.md) |
 | **Week 7** | ✅ 已收官 | `win-docker` 实机审计 **6/6 通过、0 容器残留**。万文件性能基准 6 条路径的输出 SHA-256 **100% 一致**。严格类型检查 44 个源文件，覆盖率 **92.71%**，全仓 **493 项通过、1 项跳过、36 个子测试通过**。 [Week 7 开发日志](devlog-week7.md) |
+| **Week 8** | ✅ 已收官 | 交付七章白皮书、8+2 道面试实证题、两张真实看板截图及旗舰 README。Ruff 和严格 mypy 均通过，全仓 **493 项通过、1 项跳过、36 个子测试通过**，覆盖率 **92.71%**。本地 annotated tag `v1.0.0` 标记收官提交。 [Week 8 开发日志](devlog-week8.md) |
 
 ---
 
