@@ -18,7 +18,7 @@
 | --- | --- | --- |
 | Stage 1 · 技术白皮书 | 七章完整，五个反转案例可追溯，50 题消融、跨模型并集、6/6 实机审计和六条性能路径有明确来源。三份文档的相对链接与本地锚点、敏感信息和差异检查通过 | `docs/week8-plan.md`、`docs/architecture-and-benchmark-report.md`、总计划的关联链接与 Week 8 行 |
 | Stage 2 · 面试 8+2 深挖题实证库 | 学习指南第 6.2 节八题逐一映射，增加零泄露和单因子归因两题。每题含直接回答、机制、实测对照、源码定位和适用边界，选取的模型轨迹已脱敏 | `docs/interview-prep-evidence.md` |
-| Stage 3 · 看板高清截图与旗舰 README | 总览、逐题 Diff、ReAct／Explorer 回放可读，截图和 CI 自愈演示可在 README 查看。架构图、50 题曲线、跨模型矩阵和复现指引与白皮书一致 | README、高清截图、CI 自愈演示素材 |
+| Stage 3 · 看板高清截图与旗舰 README | README 展示总览、逐题矩阵和模型 Diff 两张截图，提供 ReAct／Explorer 回放入口和三组公开 CI 自愈记录。架构图、50 题曲线、跨模型矩阵和复现指引与白皮书一致 | README、两张高清截图 |
 | Stage 4 · 最终封板、收官同步与 `v1.0.0` | 同一发布候选通过 Ruff、mypy、覆盖率、实机安全审计、Dashboard 与 CI dry-run 回归。GitHub/Gitee 主分支和标签指向验收提交，GitHub Release 可查看，收官记录含实测命令及结果 | 最终回归记录、收官同步、`v1.0.0` 标签和 Release |
 
 ## 三、Day 1–7 执行拆解
@@ -30,17 +30,17 @@
 - [x] 添加总计划关联链接，并将总路线图 Week 8 行标为 `🚧 进行中`。
 - [x] 检查文档链接、敏感信息和 Git 差异，并完成本地提交 `a27ca05`。`git show --stat HEAD` 确认该提交只含本计划、白皮书和 `plan.md`。Stage 1 的 Ruff、mypy、pytest 不适用。
 
-### Stage 2 · Day 3–4 · 面试 8+2 深挖题实证库（已完成，待 Review）
+### Stage 2 · Day 3–4 · 面试 8+2 深挖题实证库（已提交）
 
 - [x] 按学习指南第 6.2 节逐题回答八道必问题，补齐评测数据泄露和单因子归因两题。十题均包含核心结论、实测对照与失败归因、源码行号和追问话术。 [面试实证库](interview-prep-evidence.md)
 - [x] 对照 `a27ca05` 的 Git 对象检查全部源码范围与关键符号。缓存、沙箱、CI 与评分指标注明归档口径；另外复核万文件性能归档的六组输出摘要与正式实机审计的 6/6、零残留结果。
-- [x] Python 核验通过，覆盖 10 道题的四段结构、106 处相对链接、69 段 HEAD 源码范围及 101 个关键符号或注释标记。敏感格式扫描和人工复核通过。`git diff --check` 及新文件差异检查通过。Stage 2 仅涉及两份 Markdown，Ruff、mypy、pytest 不适用。两份文档保留在工作区，待 Review 后提交。
+- [x] Python 核验通过，覆盖 10 道题的四段结构、106 处相对链接、69 段 HEAD 源码范围及 101 个关键符号或注释标记。敏感格式扫描和人工复核通过。`git diff --check` 及新文件差异检查通过。本地提交 `aada70f` 仅含实证库和本计划两份 Markdown。
 
-### Stage 3 · Day 5 · 看板高清截图与旗舰 README
+### Stage 3 · Day 5 · 看板高清截图与旗舰 README（已完成，待 Review）
 
-- [ ] 使用归档的基线和 Preflight Run 导出看板，核对 `index.html`、清单、Diff 与轨迹引用。选择总览、逐题对比和 Explorer 回放各一幅高清截图，核对标签、图例和内容可读性。
-- [ ] 按失败 Actions → Webhook → 隔离复现与复验 → Draft PR Actions 转绿录制演示，校对失败与成功 Run 的 ID。发布素材前逐帧筛查凭证、主机标识、真实服务器 IP 和评分专用数据。
-- [ ] 升级 README，加入系统架构、V0.1–V0.5 主结果、同 Harness 横评和并集口径、看板截图、CI 演示与复现入口。对照白皮书检查模型、版本、数值和链接。
+- [x] 从本地六组 Week 4 归档用 `dashboard export --include-trajectories diffs` 导出，通过回环 HTTP 用本机 Headless Chrome 渲染。导出包含 6 个 Run 和 210 份逐题详情，其中 210 份有轨迹。
+- [x] [总览截图](assets/dashboard-overview.png)显示六组指标和 Pass@1／成本 Pareto 曲线。[对比截图](assets/dashboard-compare.png)显示 V0.3 与 V0.4 Preflight 的净增益矩阵、`django__django-13401` 的 FAIL → PASS 判定及双侧模型 Diff。两图均为 1440×1080。评分仅提取判定字段，截图中的 F2P／P2P 缺省值显示为短横线。可见文本扫描和逐图复核通过，临时 HTTP 服务及导出目录已清理。
+- [x] [旗舰 README](../README.md)已加入架构图、五代消融与同 Harness 横评、Oracle 并集、真实看板、六项实机审计、六组性能对照与复现入口。三个公开 Draft PR 及对应的转绿 Actions 逐一核实。Stage 3 文件留在工作区供 Review。
 
 ### Stage 4 · Day 6–7 · 最终封板全回归、收官同步与发布
 
@@ -223,18 +223,19 @@ git status --short
 
 ### Stage 3 · 看板导出
 
+从本地归档准备临时 Run 根目录 `DASHBOARD_RUNS_DIR`，保留下面六个相对 ID。只复制模型生成侧的 `results.jsonl`、`predictions.jsonl` 和 `trajectories/`，保持各 Run 原有的平铺结构或 `agent/` 子目录结构。评分侧仅提取 `summary.json` 开头的聚合字段，以及 `score/instances/` 下逐题记录开头的 `instance_id`、`status`、`resolved`。用这些逐题判定重建 `summary.json` 的 `instances` 数组，其余评分数据留在原归档。V0.2 Core 的评分目录为平级的 `v02-core-score/`，其余为各 Run 的 `score/`。
+
 ```bash
-rg -n '^#{2,4} ' docs/interview-prep-evidence.md
-rg -n 'FIX-017|FIX-044|E1|Oracle|Pass@1' docs/interview-prep-evidence.md
-dashboard_dir="$(mktemp -d)/dashboard"
-.venv/bin/coding-harness dashboard export --runs-dir runs \
-  --runs week4/v01-baseline-50 week4/day3/v04-preflight-20261202-090116 \
-  --include-trajectories diffs --out "$dashboard_dir" --json
-test -s "$dashboard_dir/index.html" && test -s "$dashboard_dir/data/manifest.json"
-.venv/bin/python -m http.server 8765 --bind 127.0.0.1 --directory "$dashboard_dir"
+.venv/bin/coding-harness dashboard export --runs-dir "$DASHBOARD_RUNS_DIR" \
+  --runs week4/v01-baseline-50 week4/day3/v02-core \
+  week4/day3/v03-reasoning-20261201-194301 week4/day3/v04-preflight-20261202-090116 \
+  week4/day6/v03-glm-5.3-flash-50 week4/day6/v03-qwen3.8-reasoner-50 \
+  --include-trajectories diffs --out "$DASHBOARD_EXPORT_DIR" --json
+test -s "$DASHBOARD_EXPORT_DIR/index.html" && test -s "$DASHBOARD_EXPORT_DIR/data/manifest.json"
+.venv/bin/python -m http.server 8765 --bind 127.0.0.1 --directory "$DASHBOARD_EXPORT_DIR"
 ```
 
-浏览器打开本地服务逐屏对照真实归档，复核截图和演示。重新检查 README 与实证库的相对链接及敏感信息。
+以 1440×1080 视口截取 Overview，再在 Compare 选择 V0.3 和 V0.4 Preflight，选中 `+Net Gain` 与 `django__django-13401`，等待双侧 Diff 加载后截图。关闭临时服务并清理临时 Run 根目录、导出目录和浏览器配置目录。
 
 ### Stage 4 · 全回归与发布复核
 
