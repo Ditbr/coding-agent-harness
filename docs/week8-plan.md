@@ -1,0 +1,175 @@
+# Week 8（第八阶段）执行计划 · 技术白皮书、面试实证、演示与 v1.0.0
+
+> 本周目标 · 将 Week 1–7 的代码、评测与实机证据整理成可复核的技术交付，完成面试实证库、看板演示、旗舰 README 和收官发布。
+>
+> 关联文档 · [总执行计划](../plan.md) · [Week 6 计划](week6-plan.md) · [Week 7 计划](week7-plan.md) · [项目进展](progress.md) · [技术白皮书](architecture-and-benchmark-report.md)
+>
+> 2026-12-07 · 🚧 进行中
+
+## 一、设计背景与执行顺序
+
+1. **先锁定证据口径**。从开发日志、修复台账、源码和合成基准归档交叉核对。同一指标标注题集、模型、版本、轨道和对照基线。单路通过率、归档选择结果、Oracle 并集和历史覆盖分别列示。
+2. **再准备解释和展示**。面试题以源码路径、失败现象、对照指标和适用边界组织。README 和看板素材复用白皮书的同一组数字，演示与逐题样本使用可公开的脱敏内容。
+3. **最后以同一候选提交验收和发布**。收官同步引用最终回归记录，按发布候选提交核对 GitHub、Gitee、版本标签与发布资产。
+
+## 二、本周验收标准
+
+| 阶段 | 验收条件 | 产物 |
+| --- | --- | --- |
+| Stage 1 · 技术白皮书 | 七章完整，五个反转案例可追溯，50 题消融、跨模型并集、6/6 实机审计和六条性能路径有明确来源。三份文档的相对链接与本地锚点、敏感信息和差异检查通过 | `docs/week8-plan.md`、`docs/architecture-and-benchmark-report.md`、总计划的关联链接与 Week 8 行 |
+| Stage 2 · 面试 8+2 深挖题实证库 | 学习指南第 6.2 节八题逐一映射，增加零泄露和单因子归因两题。每题含直接回答、机制、实测对照、源码定位和适用边界，选取的模型轨迹已脱敏 | `docs/interview-prep-evidence.md` |
+| Stage 3 · 看板高清截图与旗舰 README | 总览、逐题 Diff、ReAct／Explorer 回放可读，截图和 CI 自愈演示可在 README 查看。架构图、50 题曲线、跨模型矩阵和复现指引与白皮书一致 | README、高清截图、CI 自愈演示素材 |
+| Stage 4 · 最终封板、收官同步与 `v1.0.0` | 同一发布候选通过 Ruff、mypy、覆盖率、实机安全审计、Dashboard 与 CI dry-run 回归。GitHub/Gitee 主分支和标签指向验收提交，GitHub Release 可查看，收官记录含实测命令及结果 | 最终回归记录、收官同步、`v1.0.0` 标签和 Release |
+
+## 三、Day 1–7 执行拆解
+
+### Stage 1 · Day 1–2 · 技术白皮书
+
+- [x] 对照 Week 1–7 的日志与修复台账，检查当前 ACI、上下文、评测投影、筛选、沙箱调度、Dashboard 与 CI 源码。Week 2 和 Week 3 使用合卷开发日志。
+- [x] 编写七章正文，纳入架构 Mermaid 图、五个反转案例、五代消融和 E1–E6 归因、三模型同配置对比及端到端实战表。
+- [x] 添加总计划关联链接，并将总路线图 Week 8 行标为 `🚧 进行中`。
+- [x] 检查文档链接、敏感信息和 Git 差异，供 Review。Stage 1 的 Ruff、mypy、pytest 不适用。
+
+### Stage 2 · Day 3–4 · 面试 8+2 深挖题实证库
+
+- [ ] 按学习指南第 6.2 节顺序回答 RepoMap、结构化 ACI、ReAct 与固定流水线、长上下文、Prompt Cache、单写多读、沙箱隔离、实验归因八题。长上下文题以当前默认全前缀和可选 65K 安全阀为准，并交代早期滑动遮蔽的反例。 [学习指南](coding-agent-study-guide.md)
+- [ ] 为 Benchmark Data Leakage 与单因子消融各增一题。泄露用 `FIX-017`／`FIX-044` 和合成回归证据，归因用 Week 3 思考开关和 Masking 对照，注明 Week 4 V0.3 是组合配置。
+- [ ] 每题复核一组源码锚点或行号和一组归档证据。失败轨迹只摘录已脱敏的模型行为或聚合判定。
+
+### Stage 3 · Day 5 · 看板高清截图与旗舰 README
+
+- [ ] 使用归档的基线和 Preflight Run 导出看板，核对 `index.html`、清单、Diff 与轨迹引用。选择总览、逐题对比和 Explorer 回放各一幅高清截图，核对标签、图例和内容可读性。
+- [ ] 按失败 Actions → Webhook → 隔离复现与复验 → Draft PR Actions 转绿录制演示，校对失败与成功 Run 的 ID。发布素材前逐帧筛查凭证、主机标识、真实服务器 IP 和评分专用数据。
+- [ ] 升级 README，加入系统架构、V0.1–V0.5 主结果、同 Harness 横评和并集口径、看板截图、CI 演示与复现入口。对照白皮书检查模型、版本、数值和链接。
+
+### Stage 4 · Day 6–7 · 最终封板全回归、收官同步与发布
+
+- [ ] 记录候选提交、Python 与 Docker 环境，执行全仓质量门禁、实机审计、万文件一致性、RepoMap 冒烟、Dashboard 导出及 CI 自愈 dry-run 定向回归。
+- [ ] 汇总最终实测结果、Review 结论和复现命令，更新进展、周计划与总计划状态，核对发布说明及资产。
+- [ ] Review 通过且进入发布操作后，为验收通过的提交创建 `v1.0.0`，同步 GitHub 与 Gitee。核对两个远端的主分支与标签指向、GitHub Release 及公开资产。
+
+## 四、复核命令速查
+
+### Stage 1 · 三份文档链接、敏感信息与工作区
+
+在仓库根目录执行。脚本跳过围栏代码，检查相对 Markdown 链接和图片、引用式链接定义，以及 Markdown 目标的显式 ID 或标题锚点。
+
+```bash
+python3 - <<'PY'
+import re
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+docs = [Path(name) for name in (
+    "docs/architecture-and-benchmark-report.md", "docs/week8-plan.md", "plan.md"
+)]
+destination = r'<([^>]+)>|((?:[^()\s]|\([^()\s]*\))+)'
+links = re.compile(r'(?<!\\)\]\(\s*(?:' + destination + r')')
+references = re.compile(r'^ {0,3}\[[^]]+\]:\s*(?:' + destination + r')')
+
+
+def markdown_lines(path):
+    fence = None
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if marker:
+            run, rest = marker.groups()
+            if fence is None:
+                fence = run
+            elif run.startswith(fence) and not rest.strip():
+                fence = None
+            continue
+        if fence is None:
+            yield number, line
+
+
+def markdown_ids(path):
+    ids = set()
+    counts = {}
+    for _, line in markdown_lines(path):
+        ids.update(re.findall(r'\bid=["\x27]([^"\x27]+)["\x27]', line))
+        heading = re.match(r"^ {0,3}#{1,6}\s+(.+?)\s*#*\s*$", line)
+        if heading:
+            label = re.sub(r"<[^>]+>", "", heading[1]).casefold()
+            slug = re.sub(r"[^\w -]", "", label).strip().replace(" ", "-")
+            count = counts.get(slug, 0)
+            ids.add(f"{slug}-{count}" if count else slug)
+            counts[slug] = count + 1
+    return ids
+
+
+errors = []
+checked = 0
+for doc in docs:
+    for number, line in markdown_lines(doc):
+        for match in [*links.finditer(line), *references.finditer(line)]:
+            dest = match[1] or match[2]
+            url = urlsplit(dest)
+            if url.scheme or url.netloc or url.path.startswith("/"):
+                continue
+            target = doc.parent / unquote(url.path) if url.path else doc
+            fragment = unquote(url.fragment)
+            checked += 1
+            if not target.exists() or (
+                fragment and target.suffix.lower() == ".md"
+                and fragment not in markdown_ids(target)
+            ):
+                errors.append(f"{doc}:{number}: {dest}")
+if errors:
+    raise SystemExit("\n".join(errors))
+print(f"{checked} relative Markdown links checked")
+PY
+
+git diff --check
+git diff --no-index --check /dev/null docs/week8-plan.md || test "$?" -eq 1
+git diff --no-index --check /dev/null docs/architecture-and-benchmark-report.md || test "$?" -eq 1
+git status --short
+```
+
+敏感信息复核扫描两份新文档全文和 `plan.md` 新增行，包括代码块。检查真实 IPv4／IPv6、私钥头、服务商令牌格式和写成字面量的凭证赋值，对候选命中人工确认。回环地址、文档示例地址及 `<ECS_PUBLIC_IP>` 等占位符允许使用。检查现有工作区的未跟踪项与本阶段产物范围，Stage 1 留待 Review 后提交。
+
+### Stage 2–3 · 证据覆盖及看板导出
+
+```bash
+rg -n '^#{2,4} ' docs/interview-prep-evidence.md
+rg -n 'FIX-017|FIX-044|E1|Oracle|Pass@1' docs/interview-prep-evidence.md
+dashboard_dir="$(mktemp -d)/dashboard"
+.venv/bin/coding-harness dashboard export --runs-dir runs \
+  --runs week4/v01-baseline-50 week4/day3/v04-preflight-20261202-090116 \
+  --include-trajectories diffs --out "$dashboard_dir" --json
+test -s "$dashboard_dir/index.html" && test -s "$dashboard_dir/data/manifest.json"
+.venv/bin/python -m http.server 8765 --bind 127.0.0.1 --directory "$dashboard_dir"
+```
+
+浏览器打开本地服务逐屏对照真实归档，复核截图和演示。重新检查 README 与实证库的相对链接及敏感信息。
+
+### Stage 4 · 全回归与发布复核
+
+```bash
+.venv/bin/ruff check src tests scripts
+.venv/bin/mypy --strict src/harness
+.venv/bin/pytest --cov=harness --cov-report=term-missing --cov-fail-under=85 -q
+.venv/bin/coding-harness repomap --repo . --max-tokens 400
+DOCKER_CONTEXT=win-docker HARNESS_RUN_DOCKER_STRESS=1 \
+  HARNESS_STRESS_IMAGE=ci-autofix-demo:stage6 HARNESS_STRESS_MEMORY=256m \
+  .venv/bin/pytest tests/test_security_stress.py -m docker_stress -v
+DOCKER_CONTEXT=win-docker .venv/bin/coding-harness pool status --json
+.venv/bin/pytest tests/test_ci_healer.py tests/test_ci_webhook.py tests/test_dashboard_server.py -v
+git diff --check
+git status --short
+```
+
+Dashboard 使用 Stage 3 导出命令复验，万文件一致性使用白皮书第七章命令。发布后将下列命令返回的分支 SHA 和标签解引用 SHA 与验收提交比对。 [白皮书复现指引](architecture-and-benchmark-report.md)
+
+```bash
+git rev-parse HEAD 'v1.0.0^{commit}'
+git ls-remote origin refs/heads/main refs/tags/v1.0.0 'refs/tags/v1.0.0^{}'
+git ls-remote gitee refs/heads/main refs/tags/v1.0.0 'refs/tags/v1.0.0^{}'
+gh release view v1.0.0 --json tagName,url,assets
+```
+
+## 五、数据与交付边界
+
+- SWE-bench 证据限已公开记录的聚合指标与方法，禁止读取或引用官方参考补丁、官方评分测试清单及任何具体题目的官方补丁和测试细节。
+- 文档、截图、录屏、轨迹摘录均须剔除密钥、令牌和真实服务器 IP。
+- Stage 1 改动范围仅为本计划、白皮书和 `plan.md` 的两处指定内容。后续阶段的产物与命令按阶段执行。
