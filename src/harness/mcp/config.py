@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -25,7 +26,9 @@ def _strings(value: Any, field_name: str) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _expand_mapping(value: Any, field_name: str, secrets: set[str]) -> dict[str, str]:
+def _validate_mapping(
+    value: Any, field_name: str, secrets: set[str], *, expand_env: bool,
+) -> dict[str, str]:
     if not isinstance(value, dict):
         raise TypeError(f"{field_name} must map names to strings")
 
@@ -38,21 +41,21 @@ def _expand_mapping(value: Any, field_name: str, secrets: set[str]) -> dict[str,
             secrets.add(replacement)
         return replacement
 
-    expanded = {}
+    validated = {}
     for key, raw in value.items():
         if not isinstance(key, str) or not key or any(char in key for char in "\0="):
             raise ValueError(f"Invalid {field_name} name")
         if not isinstance(raw, str):
             raise TypeError(f"{field_name} values must be strings")
-        rendered = _ENV_REFERENCE.sub(expand, raw)
+        rendered = _ENV_REFERENCE.sub(expand, raw) if expand_env else raw
         if "\0" in rendered or (field_name == "headers" and (
             not _HEADER_NAME.fullmatch(key)
             or any(char != "\t" and (ord(char) < 32 or ord(char) == 127 or ord(char) > 255)
                    for char in rendered)
         )):
             raise ValueError(f"Invalid {field_name} entry")
-        expanded[key] = rendered
-    return expanded
+        validated[key] = rendered
+    return validated
 
 
 def _validate_url(url: str) -> None:
@@ -116,8 +119,8 @@ class MCPServerConfig:
         object.__setattr__(self, "denied_tools", _strings(self.denied_tools, "denied_tools"))
         if self.allowed_tools is not None:
             object.__setattr__(self, "allowed_tools", _strings(self.allowed_tools, "allowed_tools"))
-        object.__setattr__(self, "env", _expand_mapping(self.env, "env", secrets))
-        object.__setattr__(self, "headers", _expand_mapping(self.headers, "headers", secrets))
+        object.__setattr__(self, "env", _validate_mapping(self.env, "env", secrets, expand_env=self.enabled))
+        object.__setattr__(self, "headers", _validate_mapping(self.headers, "headers", secrets, expand_env=self.enabled))
         object.__setattr__(self, "_expanded_secrets", tuple(sorted(secrets)))
 
     def secret_values(self) -> tuple[str, ...]:
@@ -160,3 +163,13 @@ def render_client_config(
     if allow_write:
         args.append("--allow-write")
     return {"mcpServers": {"harness": {"command": executable, "args": args}}}
+
+
+def render_codex_toml_config(
+    repo: str | Path, *, allow_write: bool = False, executable: str = "coding-harness",
+) -> str:
+    entry = render_client_config(repo, allow_write=allow_write, executable=executable)["mcpServers"]["harness"]
+    # JSON basic string and array syntax also works in TOML once DEL is escaped.
+    command = json.dumps(entry["command"], ensure_ascii=False).replace("\x7f", r"\u007f")
+    args = json.dumps(entry["args"], ensure_ascii=False).replace("\x7f", r"\u007f")
+    return f"[mcp_servers.coding_harness]\ncommand = {command}\nargs = {args}\n"

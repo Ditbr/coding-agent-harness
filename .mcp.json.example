@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "coding_harness": {
+      "transport": "stdio",
+      "command": ".venv/bin/coding-harness",
+      "args": ["mcp", "serve", "--repo", "."]
+    },
+    "remote_example": {
+      "enabled": false,
+      "transport": "http",
+      "url": "https://mcp.example.invalid/mcp",
+      "headers": {"Authorization": "Bearer ${MCP_AUTH_TOKEN}"}
+    }
+  }
+}

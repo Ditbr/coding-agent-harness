@@ -2,6 +2,8 @@
 
 import json
 import subprocess
+import sys
+import tomllib
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -10,6 +12,7 @@ import pytest
 from harness import __main__ as cli
 from harness.agent.controller import AgentRunResult
 from harness.ci import HealReport
+from harness.mcp import StdioMCPClient
 
 
 def _init_repo(tmp_path):
@@ -132,6 +135,128 @@ def test_cli_solve_requires_repo_or_image_per_backend():
         cli.main(["solve", "--backend", "local", "--task", "x"])
     with pytest.raises(SystemExit):
         cli.main(["solve", "--backend", "docker", "--task", "x"])
+
+
+@pytest.mark.parametrize("format_name", ["json", "codex-toml"])
+@pytest.mark.parametrize("allow_write", [False, True])
+def test_cli_mcp_config_example(tmp_path, monkeypatch, capsys, format_name, allow_write):
+    monkeypatch.chdir(tmp_path)
+    repo = Path('测试 repo "😀"') if allow_write else Path(".")
+    args = ["mcp", "config-example"]
+    if allow_write:
+        args += ["--repo", str(repo), "--allow-write"]
+    if format_name == "codex-toml":
+        args += ["--format", format_name]
+    assert cli.main(args) == 0
+    out = capsys.readouterr().out
+    if format_name == "json":
+        entry = json.loads(out)["mcpServers"]["harness"]
+    else:
+        entry = tomllib.loads(out)["mcp_servers"]["coding_harness"]
+    expected = ["mcp", "serve", "--repo", str(repo.resolve())]
+    if allow_write:
+        expected.append("--allow-write")
+    assert entry == {"command": "coding-harness", "args": expected}
+
+
+@pytest.fixture
+def mcp_cli_config(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path / "repo")
+    executable = Path(sys.executable).with_name("coding-harness")
+    if not executable.is_file():
+        executable = executable.with_suffix(".exe")
+    assert executable.is_file(), "Install the project in the test environment to exercise the console script"
+    servers = {
+        "coding_harness": {
+            "command": str(executable),
+            "args": ["mcp", "serve", "--repo", str(repo)],
+        },
+    }
+    path = tmp_path / ".mcp.json"
+    processes = []
+    open_client = StdioMCPClient._open
+
+    def record_process(client):
+        open_client(client)
+        processes.append(client._process)
+
+    monkeypatch.setattr(StdioMCPClient, "_open", record_process)
+    return repo, path, servers, processes
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_cli_mcp_list_json(mcp_cli_config, tmp_path, capsys, strict):
+    _, path, servers, processes = mcp_cli_config
+    servers["off"] = {"command": str(tmp_path / "missing"), "enabled": False}
+    servers["z_offline"] = {"command": str(tmp_path / "missing")}
+    path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+
+    args = ["mcp", "list", "--mcp-config", str(path), "--json"]
+    if strict:
+        args.append("--strict")
+    assert cli.main(args) == (2 if strict else 0)
+    payload = json.loads(capsys.readouterr().out)
+    expected = ["get_repo_map", "git_status_diff", "list_files", "search_code", "view_file"]
+    assert payload["tools"] == ([] if strict else [f"mcp__coding_harness__{name}" for name in expected])
+    assert payload["errors"] == {"z_offline": "Could not launch MCP stdio server"}
+    assert len(processes) == 1 and processes[0].poll() is not None
+
+
+def test_cli_mcp_list_text_with_write_access(mcp_cli_config, capsys):
+    _, path, servers, processes = mcp_cli_config
+    servers["coding_harness"]["args"].append("--allow-write")
+    path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+
+    assert cli.main(["mcp", "list", "--mcp-config", str(path)]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "mcp__coding_harness__edit_file" in captured.out.splitlines()
+    assert len(captured.out.splitlines()) == 6
+    assert len(processes) == 1 and processes[0].poll() is not None
+
+
+@pytest.mark.parametrize("failure", [None, "controller", "connection"])
+def test_cli_solve_mounts_and_closes_external_mcp_tools(mcp_cli_config, monkeypatch, tmp_path, capsys, failure):
+    repo, path, servers, processes = mcp_cli_config
+    servers["coding_harness"]["allowed_tools"] = ["view_file", "list_files"]
+    servers["coding_harness"]["denied_tools"] = ["mcp__coding_harness__list_files"]
+    if failure == "connection":
+        servers["z_offline"] = {"command": str(tmp_path / "missing")}
+    path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+    monkeypatch.setenv("LLM_API_KEY", "synthetic-cli-test-key")
+    monkeypatch.setenv("LLM_API_KEYS", "")
+    monkeypatch.setenv("HARNESS_TRAJECTORIES_DIR", str(tmp_path / "traj"))
+    monkeypatch.setattr(cli, "OpenAICompatibleClient", Mock())
+
+    def fake_controller(tools, **kwargs):
+        names = [schema["function"]["name"] for schema in tools.schemas()]
+        assert names[0] == "view_file"
+        assert [name for name in names if name.startswith("mcp__")] == ["mcp__coding_harness__view_file"]
+        assert len(processes) == 1 and processes[0].poll() is None
+        obs = tools.execute("mcp__coding_harness__view_file", {"path": "app.py"})
+        assert obs.status == "ok" and "def greet" in obs.content
+        if failure == "controller":
+            return Mock(run=Mock(side_effect=RuntimeError("test controller failure")))
+        return Mock(run=Mock(return_value=AgentRunResult(
+            run_id="test", instance_id="local", status="finished", summary="test",
+            steps=1, total_cost_usd=0, total_prompt_tokens=0, total_cached_tokens=0,
+            total_completion_tokens=0, patch="",
+        )))
+
+    controller = Mock(side_effect=fake_controller)
+    monkeypatch.setattr(cli, "AgentController", controller)
+    args = ["solve", "--repo", str(repo), "--task", "read a file", "--mcp-config", str(path), "--mcp-strict"]
+    if failure == "controller":
+        with pytest.raises(RuntimeError, match="test controller failure"):
+            cli.main(args)
+    elif failure == "connection":
+        assert cli.main(args) == 2
+        assert "MCP server z_offline failed" in capsys.readouterr().err
+        controller.assert_not_called()
+    else:
+        assert cli.main(args) == 0
+        controller.assert_called_once()
+    assert len(processes) == 1 and processes[0].poll() is not None
 
 
 def test_local_best_of_preserves_user_changes_and_exports_new_source(monkeypatch, tmp_path):

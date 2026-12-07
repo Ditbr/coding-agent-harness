@@ -142,7 +142,7 @@ def test_config_load_and_render(tmp_path, monkeypatch):
     assert stdio.transport == "stdio"
     assert stdio.command == stdio.cwd == "${SYNTHETIC_NOT_EXPANDED}"
     assert stdio.args == ("${SYNTHETIC_NOT_EXPANDED}",)
-    assert stdio.env == {"SERVICE_KEY": f"prefix-{SECRET}"}
+    assert stdio.env == {"SERVICE_KEY": "prefix-${SYNTHETIC_MCP_SECRET}"}
     assert stdio.allowed_tools == ()
     assert stdio.timeout_seconds == 30 and not stdio.enabled
     assert http.transport == "http" and http.enabled and http.timeout_seconds == 1.5
@@ -158,6 +158,38 @@ def test_config_load_and_render(tmp_path, monkeypatch):
     writable = parse_mcp_config(render_client_config(tmp_path, allow_write=True, executable="demo"))
     assert writable["harness"].command == "demo"
     assert writable["harness"].args[-1] == "--allow-write"
+
+
+@pytest.mark.parametrize(("settings", "field", "mapping"), [
+    ({"command": "demo"}, "env", {"SERVICE_KEY": "${SYNTHETIC_MCP_UNSET}"}),
+    ({"url": "https://example.invalid/mcp"}, "headers", {"Authorization": "Bearer ${SYNTHETIC_MCP_UNSET}"}),
+])
+def test_disabled_config_preserves_missing_env_reference(tmp_path, monkeypatch, settings, field, mapping):
+    monkeypatch.delenv("SYNTHETIC_MCP_UNSET", raising=False)
+    config_file = tmp_path / ".mcp.json"
+    server = {**settings, field: mapping, "enabled": False}
+    data = {"mcpServers": {"demo": server}}
+    config_file.write_text(json.dumps(data), encoding="utf-8")
+    config = load_mcp_config(config_file)["demo"]
+    assert not config.enabled
+    assert getattr(config, field) == mapping
+
+    server["enabled"] = True
+    config_file.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="Environment variable SYNTHETIC_MCP_UNSET is not set"):
+        load_mcp_config(config_file)
+
+
+@pytest.mark.parametrize(("settings", "error"), [
+    ({"url": "file:///example"}, "url must be"),
+    ({"command": "demo", "env": {"SERVICE_KEY": 42}}, "env values must be strings"),
+    ({"command": "demo", "env": {"SERVICE_KEY": "x\0"}}, "Invalid env entry"),
+    ({"url": "https://example.invalid", "headers": {"Bad Header": "x"}}, "Invalid headers entry"),
+    ({"url": "https://example.invalid", "headers": {"X-Test": "x\r\n"}}, "Invalid headers entry"),
+])
+def test_disabled_config_still_validates_settings(settings, error):
+    with pytest.raises((TypeError, ValueError), match=error):
+        parse_mcp_config({"mcpServers": {"demo": {**settings, "enabled": False}}})
 
 
 @pytest.mark.parametrize(("name", "settings"), [

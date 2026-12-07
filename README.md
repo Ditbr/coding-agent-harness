@@ -208,10 +208,23 @@ DOCKER_CONTEXT=win-docker .venv/bin/python scripts/run_security_stress.py \
 
 50 题单路生成、三路候选回放、256m 审计复跑与 SHA-256 复核命令见技术白皮书。 [完整复现指引](docs/architecture-and-benchmark-report.md)
 
+## MCP 双向支持（Client & Server）
+
+Harness 可通过 stdio 将仓库工具提供给 Claude Desktop、Cursor、Antigravity 和 Codex CLI，也可在 `solve` 中挂载外部 MCP 工具。服务端默认开放五个只读工具，可用 `--allow-write` 开放 `edit_file`。
+
+```bash
+.venv/bin/coding-harness mcp serve --repo .
+.venv/bin/coding-harness mcp list --mcp-config .mcp.json.example --strict --json
+.venv/bin/coding-harness solve --repo "$TARGET_REPO" --task "$PUBLIC_ISSUE" --mcp-config .mcp.json
+```
+
+用 `mcp config-example` 生成客户端配置，或基于 `.mcp.json.example` 编写供 Harness 加载的 `.mcp.json`。
+
 ## 文档导航
 
 | 文档 | 内容 |
 | --- | --- |
+| [MCP 配置指南](docs/mcp-guide.md) | 客户端接入、外部工具挂载、安全边界与实跑命令 |
 | [技术白皮书](docs/architecture-and-benchmark-report.md) | 系统架构、五个反转案例、离线评测、性能与 CI 复现 |
 | [面试 8+2 深挖实证库](docs/interview-prep-evidence.md) | 十题的设计取舍、实测对照、源码定位与追问 |
 | [总计划](plan.md) · [Week 8 执行计划](docs/week8-plan.md) | 八周路线与收官验收 |

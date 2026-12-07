@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -21,12 +22,21 @@ from harness.dashboard import export_dashboard, serve_dashboard
 from harness.eval.selector import source_candidate
 from harness.events.stream import EventStream, JsonlTrajectoryLogger
 from harness.llm.client import OpenAICompatibleClient
+from harness.mcp import (
+    HarnessMCPServer,
+    MCPProtocolError,
+    MCPToolManager,
+    MCPTransportError,
+    load_mcp_config,
+)
+from harness.mcp.config import render_client_config, render_codex_toml_config
 from harness.repomap.mapper import RepoMapper
 from harness.runtime.docker import DockerSandboxRuntime
 from harness.runtime.health import TunnelHealthMonitor, ZombieReaper
 from harness.runtime.local import LocalWorkspaceRuntime
 from harness.runtime.pool import SandboxPool, SandboxPoolConfig, parse_memory_mb
 from harness.tools.aci import build_default_tool_registry
+from harness.tools.registry import ToolRegistry
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -63,6 +73,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_solve.add_argument("--compaction-tokens", type=int, default=None)
     p_solve.add_argument("--best-of", type=int, default=1, help="Run K independent attempts and select the best patch")
     p_solve.add_argument("--output-patch", type=Path, default=None, help="Optional file path to write final git diff")
+    p_solve.add_argument("--mcp-config", type=Path, help="Mount tools from an mcpServers JSON config")
+    p_solve.add_argument("--mcp-strict", action="store_true", help="Abort if an enabled MCP server fails")
+
+    mcp = sub.add_parser("mcp", help="Serve repository tools or discover external MCP tools")
+    mcp_sub = mcp.add_subparsers(dest="mcp_command", required=True)
+    p_mcp_serve = mcp_sub.add_parser("serve", help="Serve repository tools over stdio")
+    p_mcp_serve.add_argument("--repo", type=Path, required=True)
+    p_mcp_serve.add_argument("--allow-write", action="store_true", help="Expose edit_file")
+    p_mcp_list = mcp_sub.add_parser("list", help="List mounted tools and connection errors")
+    p_mcp_list.add_argument("--mcp-config", type=Path, required=True)
+    p_mcp_list.add_argument("--strict", action="store_true", help="Abort if an enabled MCP server fails")
+    p_mcp_list.add_argument("--json", action="store_true", help="Output JSON")
+    p_mcp_example = mcp_sub.add_parser("config-example", help="Print a client configuration for this server")
+    p_mcp_example.add_argument("--repo", type=Path, default=Path("."))
+    p_mcp_example.add_argument("--allow-write", action="store_true", help="Expose edit_file")
+    p_mcp_example.add_argument("--format", choices=("json", "codex-toml"), default="json")
 
     p_pool = sub.add_parser("pool", help="Inspect and clean up managed Docker sandboxes")
     pool_sub = p_pool.add_subparsers(dest="pool_command", required=True)
@@ -166,6 +192,50 @@ def _run_repomap(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_mcp(args: argparse.Namespace) -> int:
+    if args.mcp_command == "serve":
+        try:
+            HarnessMCPServer(args.repo, allow_write=args.allow_write).serve_stdio()
+        except (OSError, ValueError) as exc:
+            print(f"MCP serve error: {exc}", file=sys.stderr)
+            return 2
+        return 0
+    if args.mcp_command == "config-example":
+        entry = Path(sys.argv[0])
+        executable = "coding-harness"
+        if entry.name in {"coding-harness", "coding-harness.exe"} and entry.is_file():
+            executable = str(entry.absolute())
+        if args.format == "codex-toml":
+            print(render_codex_toml_config(args.repo, allow_write=args.allow_write, executable=executable), end="")
+        else:
+            config = render_client_config(args.repo, allow_write=args.allow_write, executable=executable)
+            print(json.dumps(config, ensure_ascii=False, indent=2))
+        return 0
+
+    try:
+        configs = load_mcp_config(args.mcp_config)
+    except (OSError, ValueError, TypeError, MCPProtocolError, MCPTransportError) as exc:
+        print(f"MCP config error: {exc}", file=sys.stderr)
+        return 2
+    registry = ToolRegistry()
+    manager = MCPToolManager(registry, configs, strict=args.strict)
+    exit_code = 0
+    try:
+        with manager:
+            names = [schema["function"]["name"] for schema in registry.schemas()]
+    except MCPTransportError:
+        names = []
+        exit_code = 2
+    if args.json:
+        print(json.dumps({"tools": names, "errors": manager.errors}, ensure_ascii=False, indent=2))
+    else:
+        for name in names:
+            print(name)
+        for server, error in manager.errors.items():
+            print(f"MCP server {server}: {error}", file=sys.stderr)
+    return exit_code
+
+
 def _run_solve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.backend == "local" and not args.repo:
         parser.error("--repo is required when --backend=local")
@@ -177,6 +247,11 @@ def _run_solve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
         parser.error("--max-steps must be positive")
     if args.max_cost is not None and args.max_cost <= 0:
         parser.error("--max-cost must be positive")
+    try:
+        configs = load_mcp_config(args.mcp_config) if args.mcp_config is not None else None
+    except (OSError, ValueError, TypeError, MCPProtocolError, MCPTransportError) as exc:
+        print(f"MCP config error: {exc}", file=sys.stderr)
+        return 2
 
     cfg = HarnessConfig.from_env()
     if not cfg.llm.api_key:
@@ -232,17 +307,30 @@ def _run_solve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
                         )
                     except RuntimeError:
                         repo_map = mapper.build_map(max_tokens=attempt_cfg.context.repo_map_max_tokens)
-                controller = AgentController(
-                    llm=llm,
-                    runtime=rt,
-                    tools=tools,
-                    event_stream=stream,
-                    config=attempt_cfg,
-                    explorer_mode=explorer_mode,
+                mcp: MCPToolManager | nullcontext[None] = (
+                    MCPToolManager(
+                        tools, configs, strict=args.mcp_strict,
+                        max_output_chars=attempt_cfg.sandbox.max_output_chars,
+                        secrets=attempt_cfg.llm.resolved_api_keys(),
+                    ) if configs is not None else nullcontext()
                 )
-                result = controller.run(task_prompt=args.task, instance_id=attempt_id, repo_map=repo_map)
+                with mcp:
+                    controller = AgentController(
+                        llm=llm,
+                        runtime=rt,
+                        tools=tools,
+                        event_stream=stream,
+                        config=attempt_cfg,
+                        explorer_mode=explorer_mode,
+                    )
+                    result = controller.run(task_prompt=args.task, instance_id=attempt_id, repo_map=repo_map)
                 cleaned_patch, _ = source_candidate(result.patch)
                 attempts.append((attempt, result, cleaned_patch))
+            except MCPTransportError as exc:
+                if configs is None:
+                    raise
+                print(f"MCP error: {exc}", file=sys.stderr)
+                return 2
             finally:
                 if checkpoint_label is not None:
                     rt.rollback(checkpoint_label)
@@ -460,6 +548,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_repomap(args)
     if args.command == "solve":
         return _run_solve(args, parser)
+    if args.command == "mcp":
+        return _run_mcp(args)
     if args.command == "pool":
         if args.pool_command == "status":
             return _run_pool_status(args)
