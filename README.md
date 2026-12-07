@@ -6,6 +6,7 @@
 | --- | --- |
 | 运行时 | **Python 3.11+** · **0** 个必选运行时依赖 |
 | SWE-bench Verified 50 题 | 单路 **44/50 = 88.0%** · 异构 Oracle **47/50 = 94.0%** |
+| Held-out 50 零调参盲测 | **42/50 = 84.0%** · 100 题累计 **86/100** · **0** 代码/Prompt 改动 |
 | 输入缓存 | 高通过配置 **95.3%–97.68%**，分别来自 50 题 V0.4 与 30 题全前缀单路 |
 | GitHub Actions 自愈 | **3/3** Draft PR 转绿 · 合计 **¥0.0579** · 受管容器 **0** 残留 |
 | 运行时安全与性能 | `win-docker` 两档各 **6/6**、**0** 残留 · 万文件仓库最高 **10.67×** P50 加速 |
@@ -65,6 +66,20 @@ flowchart TB
 
 V0.4 每通过一题花费 **¥0.365**，是本组通过数最高的单路。V0.5 的三路选择实验最多追平 V0.4。 [消融口径与失败归因](docs/architecture-and-benchmark-report.md)
 
+### Held-out 50 零调参盲测（OOD 泛化验证）
+
+沿用冻结的 V0.4 Preflight 配置，代码和 Prompt 均无改动。盲测题目 ID 与历史 30 题、开发集 50 题均零重叠。 [盲测口径与证据](docs/architecture-and-benchmark-report.md#held-out-50-零调参盲测泛化验证)
+
+| V0.4 单路评测 | 通过 |
+| --- | ---: |
+| 开发集 50 题 | 44/50 = 88.0% |
+| 零重叠盲测 50 题 | **42/50 = 84.0%** |
+| 两集合计 | **86/100** |
+
+盲测 Gold 对照 **50/50**，Empty 对照 **0/50**。已有 8 仓 **37/43 = 86.0%**，全新 3 仓 `flask`、`seaborn`、`pylint` 合计 **5/7 = 71.4%**。`<1h` 题 **40/43 = 93.0%**，`1-4h` 难题 **2/7 = 28.6%**。
+
+输入缓存 **94.79%**，均步 **26.90**，模型采样费 **¥14.49**，每通过一题 **¥0.345**，受管容器残留 **0**。
+
 ### 跨模型横向对比
 
 | 模型与 Harness | 通过 | 输入缓存 | 采样费 |
@@ -91,6 +106,10 @@ Oracle 在离线评分后合并通过集合，刻画候选互补性。实际选�
 **逐题对比。** DeepSeek V0.3 与 V0.4 Preflight 的净增益矩阵，以及 `django__django-13401` 从 FAIL 到 PASS 的双侧模型 Diff。交互看板可从单题详情进入 ReAct 和 Explorer 回放。
 
 ![Harness Dashboard 逐题判定矩阵与两版模型补丁 Diff](docs/assets/dashboard-compare.png)
+
+**轨迹回放。** Week 4 V0.4 Preflight 通过样本 `django__django-13794` 的 ReAct 步骤时间线、逐步指标和 Explorer 子轨迹摘要。
+
+![Harness Dashboard Replay 中通过样本的 ReAct 时间线与 Explorer 子轨迹摘要](docs/assets/dashboard-replay.png)
 
 ## 真实 GitHub Actions 自愈
 
@@ -212,3 +231,7 @@ DOCKER_CONTEXT=win-docker .venv/bin/python scripts/run_security_stress.py \
 - [x] **Week 6** 跑通 GitHub Actions 自愈与 Draft PR 复验。
 - [x] **Week 7** 完成实机安全审计、万文件性能对照与质量门禁。
 - [x] **Week 8** 交付白皮书、8+2 面试实证和真实看板截图，完成最终回归、文档同步与 `v1.0.0` 本地封板。
+
+## License
+
+本项目采用 MIT 许可证。 [LICENSE](LICENSE)

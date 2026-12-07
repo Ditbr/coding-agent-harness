@@ -25,6 +25,7 @@
 | **Week 6** | ✅ 已收官 | 真实 GitHub Webhook → 隔离修复与验证 → **3/3 Draft PR 转绿**，合计 **¥0.0579**，远端受管容器 **0** 残留。全仓 **437 passed, 36 subtests passed**。[Week 6 开发日志](devlog-week6.md) |
 | **Week 7** | ✅ 已收官 | `win-docker` 实机审计 **6/6 通过、0 容器残留**。万文件性能基准 6 条路径的输出 SHA-256 **100% 一致**。严格类型检查 44 个源文件，覆盖率 **92.71%**，全仓 **493 项通过、1 项跳过、36 个子测试通过**。 [Week 7 开发日志](devlog-week7.md) |
 | **Week 8** | ✅ 已收官 | 交付七章白皮书、8+2 道面试实证题、两张真实看板截图及旗舰 README。Ruff 和严格 mypy 均通过，全仓 **493 项通过、1 项跳过、36 个子测试通过**，覆盖率 **92.71%**。本地 annotated tag `v1.0.0` 标记收官提交。 [Week 8 开发日志](devlog-week8.md) |
+| **Post-v1.0.0 盲测验证** | ✅ 已完成 | V0.4 Preflight 在零重叠 Held-out 50 上零调参单路通过 **42/50（84.0%）**，与开发集 50 题累计 **86/100**。 [盲测口径与证据](architecture-and-benchmark-report.md#held-out-50-零调参盲测泛化验证) |
 
 ---
 
