@@ -178,6 +178,124 @@ test("all HTML localization attributes resolve offline and switch in place", asy
   assert.equal(i18nContext(source, "en-US", storage).i18n.getLang(), "zh-CN");
 });
 
+test("Solve process controls and Dashboard language sync work offline", async () => {
+  const [source, renderer] = await Promise.all([read("renderer/i18n.js"), read("renderer/app.js")]);
+  const { i18n } = i18nContext(source, "zh-CN");
+  const nodes = new Map();
+  const posts = [];
+  const element = (tag = "") => ({
+    tag,
+    children: [],
+    dataset: {},
+    attributes: new Map(),
+    classList: { toggle() {} },
+    listeners: new Map(),
+    open: false,
+    hidden: false,
+    append(...children) { this.children.push(...children); },
+    replaceChildren(...children) { this.children = children; },
+    addEventListener(type, listener) { this.listeners.set(type, listener); },
+    setAttribute(name, value) { this.attributes.set(name, value); },
+    querySelector(tag) { return this.children.find(child => child.tag === tag); },
+    querySelectorAll() { return []; },
+    focus() {},
+  });
+  const byId = id => {
+    if (!nodes.has(id)) nodes.set(id, element());
+    return nodes.get(id);
+  };
+  const frame = byId("dashboard-frame");
+  frame.contentWindow = { postMessage: (data, origin) => posts.push({ ...data, origin }) };
+  const context = {
+    window: { HarnessI18n: i18n },
+    document: {
+      getElementById: byId, querySelectorAll: () => [], createElement: tag => element(tag),
+      createTextNode: text => ({ textContent: text }),
+    },
+    AbortController, URL, URLSearchParams, clearTimeout,
+  };
+  // Exercise the renderer without issuing startup API requests or mounting unrelated panels.
+  const fixture = runInNewContext(renderer.slice(0, renderer.indexOf("\nbuildSettings();")) + `
+    renderWorkspace = renderThreadHeader = renderHistory = renderKeyHints = renderProbe =
+      updateGateway = syncComposer = renderPool = renderGc = selectTab = setPatch =
+      scheduleSnapshot = followThread = () => {};
+    bindStepControls();
+    session = { apiBaseUrl: "http://127.0.0.1:49152" };
+    ({
+      changeLanguage, openDashboard, syncDashboardLanguage,
+      selectThread: job_id => selectThread({job_id, status: "success"}),
+      append: event => appendEvent(thread, event),
+    });
+  `, context);
+
+  fixture.selectThread("fixture-first");
+  fixture.append({ step: 1, event_type: "action", payload: { tool: "fixture_read", call_id: "fixture-call" } });
+  fixture.append({ step: 2, event_type: "llm_response", payload: { content: "synthetic reasoning" } });
+  const log = byId("events");
+  const [first, second] = log.children.slice(1);
+  assert.equal(byId("steps-count").textContent, "执行过程 · 2 步");
+  assert.equal(first.open, false);
+  assert.equal(second.open, false);
+  const hide = first.querySelector("summary").querySelector("button");
+  assert.equal(hide.attributes.get("aria-label"), "隐藏此步");
+  assert.equal(hide.title, "隐藏此步");
+  const click = id => byId(id).listeners.get("click")();
+  click("toggle-steps-expand");
+  assert.ok(first.open && second.open);
+  click("toggle-steps-expand");
+  assert.ok(!first.open && !second.open);
+
+  const handled = [];
+  hide.listeners.get("click")({
+    preventDefault: () => handled.push("default"),
+    stopPropagation: () => handled.push("propagation"),
+  });
+  assert.deepEqual(handled, ["default", "propagation"]);
+  fixture.append({ step: 1, event_type: "observation", payload: {
+    tool: "fixture_read", call_id: "fixture-call", status: "error", content: "synthetic output",
+  } });
+  assert.equal(first.hidden, true);
+  assert.equal(first.open, false);
+  assert.equal(first.dataset.tone, "bad");
+  assert.equal(Boolean(second.hidden), false);
+  assert.equal(byId("hidden-steps-count").textContent, "已隐藏 1 步");
+  assert.equal(byId("restore-hidden-steps").hidden, false);
+  click("toggle-steps-visibility");
+  assert.equal(log.hidden, true);
+  assert.equal(byId("thread-summary").hidden, false);
+  assert.equal(byId("toggle-steps-visibility").textContent, "展开过程");
+  click("toggle-steps-visibility");
+  assert.equal(log.hidden, false);
+  assert.equal(first.hidden, true);
+
+  fixture.openDashboard();
+  const url = new URL(frame.src);
+  assert.equal(url.pathname, "/dashboard");
+  assert.equal(url.searchParams.get("lang"), "zh-CN");
+  assert.equal(url.searchParams.get("theme"), "dark");
+  fixture.changeLanguage("en");
+  assert.equal(byId("steps-count").textContent, "Execution steps · 2");
+  assert.equal(byId("hidden-steps-count").textContent, "Hidden steps · 1");
+  assert.equal(frame.src, url.href);
+  assert.deepEqual(posts, [{ type: "harness:set-lang", lang: "en", origin: url.origin }]);
+  fixture.syncDashboardLanguage();
+  assert.deepEqual(posts.at(-1), posts[0]);
+  fixture.openDashboard();
+  assert.equal(frame.src, url.href);
+  fixture.openDashboard(true);
+  assert.equal(new URL(frame.src).searchParams.get("lang"), "en");
+
+  click("restore-hidden-steps");
+  assert.equal(first.hidden, false);
+  assert.equal(byId("restore-hidden-steps").hidden, true);
+  hide.listeners.get("click")({ preventDefault() {}, stopPropagation() {} });
+  click("toggle-steps-visibility");
+  fixture.selectThread("fixture-second");
+  assert.equal(log.hidden, false);
+  assert.equal(byId("steps-count").textContent, "Execution steps · 0");
+  assert.equal(byId("hidden-steps-count").hidden, true);
+});
+
 test("Studio proxy allows only declared APIs and serves translations alongside the renderer", async () => {
   const main = await read("main.js");
   const literal = main.match(/^const studioRoute = (\/.*\/);$/m)?.[1];

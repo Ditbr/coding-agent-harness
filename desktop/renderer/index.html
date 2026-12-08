@@ -69,6 +69,17 @@
             </div>
             <div id="thread" class="thread" hidden>
               <article class="user-message"><h2 data-i18n="you"></h2><p id="thread-task"></p></article>
+              <div class="steps-bar">
+                <div class="steps-info" role="status">
+                  <strong id="steps-count"></strong>
+                  <span id="hidden-steps-count" class="muted" hidden></span>
+                </div>
+                <button id="restore-hidden-steps" type="button" aria-controls="events" data-i18n="restoreHiddenSteps" data-i18n-aria="showHiddenSteps" data-i18n-title="showHiddenSteps" hidden></button>
+                <div class="steps-actions">
+                  <button id="toggle-steps-visibility" type="button" aria-controls="events" aria-expanded="true" data-i18n="hideProcess"></button>
+                  <button id="toggle-steps-expand" type="button" aria-controls="events" data-i18n="expandAllSteps"></button>
+                </div>
+              </div>
               <div id="events" class="events" role="log" data-i18n-aria="eventLog"></div>
               <article id="thread-summary" class="thread-summary" hidden><h2 data-i18n="runSummary"></h2><p id="summary-text"></p><pre id="summary-errors" hidden></pre></article>
             </div>

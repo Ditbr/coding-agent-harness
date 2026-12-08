@@ -136,10 +136,29 @@ body[data-platform=darwin] .sidebar { padding-top: 40px; }
 .user-message h2, .thread-summary h2 { color: var(--amber); font-size: 12px; margin-bottom: 5px; }
 .user-message p, .thread-summary p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .thread-summary pre { margin-top: 8px; color: var(--red); }
+.steps-bar, .steps-info, .steps-actions {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px;
+}
+.steps-bar {
+  padding: 7px 10px; border: 1px solid var(--line); border-radius: 9px;
+  background: var(--surface); font-size: 12px;
+}
+.steps-info strong { font-weight: 650; }
+.steps-actions { margin-inline-start: auto; }
+.steps-bar button, .hide-step { min-height: 26px; padding: 2px 8px; font-size: 12px; }
+#restore-hidden-steps { color: var(--amber); }
 .events { display: grid; gap: 7px; min-width: 0; }
 .event { border: 1px solid var(--line); border-radius: 9px; background: var(--surface); min-width: 0; }
 .event summary { cursor: pointer; color: var(--muted); padding: 7px 10px; border-radius: 8px; overflow-wrap: anywhere; }
-.event summary::marker { color: var(--amber); }
+.event summary {
+  display: flex; align-items: center; gap: 7px 9px; list-style: none;
+}
+.event summary::-webkit-details-marker { display: none; }
+.event summary::before { content: "▸"; color: var(--amber); }
+.event[open] summary::before { content: "▾"; }
+.event-label { flex: 1; min-width: 0; }
+.event summary .badge, .hide-step { flex: none; }
+.hide-step { color: var(--muted); background: transparent; }
 .event[data-tone=bad] { border-color: rgb(255 115 99 / 30%); }
 .event[data-tone=bad] summary { color: var(--red); }
 .event[data-kind=explorer] summary { color: var(--violet); }

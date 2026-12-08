@@ -138,6 +138,28 @@ def test_http_routes_are_read_only_and_lazy(runs, monkeypatch):
         assert calls == [(B, GAIN)] * len(targets)
 
 
+def test_dashboard_is_bilingual_and_self_contained(runs):
+    with running_server(runs) as port:
+        code, _, body = request(port, "/?lang=zh-CN&theme=dark")
+    assert code == 200
+    html = body.decode("utf-8")
+    dictionaries = re.search(r'const I18N = \{\s*"zh-CN": \{(.*?)\},\s*en: \{(.*?)\n  \}', html, re.DOTALL)
+    assert dictionaries is not None
+    chinese, english = dictionaries.groups()
+    for language, labels in (
+        (chinese, ("消融实验总览", "实例差异与判定矩阵", "轨迹回放")),
+        (english, ("Ablation Overview", "Instance Diff & Verdict Matrix", "Trajectory Replay")),
+    ):
+        for label in labels:
+            assert label in language
+    keys = [re.findall(r"^    (\w+):", dictionary, re.MULTILINE) for dictionary in (chinese, english)]
+    assert len(keys[0]) == len(set(keys[0]))
+    assert sorted(keys[0]) == sorted(keys[1])
+    assert all(key in keys[0] for key in re.findall(r'data-i18n(?:-[a-z-]+)?="(\w+)"', html))
+    assert "innerHTML" not in html
+    assert not re.search(r"\b(?:src|href)\s*=|@import|\burl\s*\(", html, re.IGNORECASE)
+
+
 def test_http_rejects_unsafe_routes_and_non_read_methods(runs):
     cases = {
         "/api/runs/../instances/i": 400,

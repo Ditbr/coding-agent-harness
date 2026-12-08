@@ -245,9 +245,49 @@ const recentLog = () => byId("thread-scroll");
 const nearBottom = node => node.scrollHeight - node.scrollTop - node.clientHeight < 55;
 const followBottom = node => { node.scrollTop = node.scrollHeight; };
 
+function renderStepsBar() {
+  const cards = thread?.cards ?? [];
+  const hidden = cards.filter(card => card.hidden).length;
+  const collapsed = Boolean(thread?.processHidden);
+  byId("events").hidden = collapsed;
+  byId("steps-count").textContent = t("stepsCount", { count: cards.length });
+  byId("hidden-steps-count").textContent = t("hiddenStepsCount", { count: hidden });
+  byId("hidden-steps-count").hidden = hidden === 0;
+  byId("restore-hidden-steps").hidden = hidden === 0;
+  const visibility = byId("toggle-steps-visibility");
+  visibility.textContent = t(collapsed ? "showProcess" : "hideProcess");
+  visibility.setAttribute("aria-expanded", String(!collapsed));
+  const expand = byId("toggle-steps-expand");
+  expand.disabled = collapsed || cards.length === hidden;
+  expand.textContent = t(cards.some(card => !card.hidden && card.open) ? "collapseAllSteps" : "expandAllSteps");
+}
+
+function bindStepControls() {
+  byId("toggle-steps-visibility").addEventListener("click", () => {
+    if (!thread) return;
+    thread.processHidden = !thread.processHidden;
+    renderStepsBar();
+  });
+  byId("toggle-steps-expand").addEventListener("click", () => {
+    if (!thread) return;
+    const visible = thread.cards.filter(card => !card.hidden);
+    const open = !visible.some(card => card.open);
+    for (const card of visible) card.open = open;
+    renderStepsBar();
+  });
+  byId("restore-hidden-steps").addEventListener("click", () => {
+    if (!thread) return;
+    const firstHidden = thread.cards.find(card => card.hidden);
+    for (const card of thread.cards) card.hidden = false;
+    thread.processHidden = false;
+    renderStepsBar();
+    firstHidden?.querySelector("summary").focus();
+  });
+}
+
 function appendEvent(view, event) {
   const type = event.event_type;
-  if (type === "task_started" || type === "task_finished") return;
+  if (thread !== view || type === "task_started" || type === "task_finished") return;
   const scope = type.startsWith("explorer_");
   const kind = type.replace(/^explorer_(?=llm_response|action|observation)/, "");
   const data = event.payload ?? {};
@@ -266,16 +306,33 @@ function appendEvent(view, event) {
     const summary = element("summary");
     const step = element("span", t("stepNumber", { step: event.step }), "event-step");
     step.dataset.step = event.step;
-    summary.append(step);
+    const label = element("span", null, "event-label");
+    label.append(step);
     if (scope && ["action", "observation", "llm_response"].includes(kind)) {
-      summary.append(translated("span", "explorer"), document.createTextNode(" · "));
+      label.append(translated("span", "explorer"), document.createTextNode(" · "));
     }
-    summary.append(translated("span", Object.hasOwn(eventKeys, kind) ? eventKeys[kind] : "eventOther"));
-    if (data.tool) summary.append(document.createTextNode(" · "), element("strong", data.tool));
+    label.append(translated("span", Object.hasOwn(eventKeys, kind) ? eventKeys[kind] : "eventOther"));
+    if (data.tool) label.append(document.createTextNode(" · "), element("strong", data.tool));
+    const status = element("span", null, "badge");
+    const hide = translated("button", "hideStep", "hide-step");
+    hide.type = "button";
+    hide.dataset.i18nAria = "hideStep";
+    hide.dataset.i18nTitle = "hideStep";
+    hide.setAttribute("aria-label", t("hideStep"));
+    hide.title = t("hideStep");
+    hide.addEventListener("click", event => {
+      event.preventDefault();
+      event.stopPropagation();
+      node.hidden = true;
+      renderStepsBar();
+      byId("restore-hidden-steps").focus();
+    });
+    summary.append(label, status, hide);
     const body = element("div", null, "event-body");
     node.append(summary, body);
-    card = { node, body, pinned: false };
-    summary.addEventListener("click", () => { card.pinned = true; });
+    card = { node, body, status };
+    node.addEventListener("toggle", () => { if (thread === view) renderStepsBar(); });
+    view.cards.push(node);
     log.append(node);
     if (callKey) view.calls.set(callKey, card);
   }
@@ -306,12 +363,12 @@ function appendEvent(view, event) {
     card.body.append(element("pre", data.message ?? data.summary ?? JSON.stringify(data, null, 2)));
   }
   if (isError) card.node.dataset.tone = "bad";
-  const previous = view.latest;
-  if (previous && previous !== card && !previous.pinned && previous.node.dataset.tone !== "bad") {
-    previous.node.open = false;
-  }
-  if (!card.pinned || isError) card.node.open = true;
-  view.latest = card;
+  const key = card.node.dataset.tone === "bad" ? "resultError"
+    : kind === "action" ? "toolPending" : kind === "observation" ? "resultOk" : "eventRecorded";
+  card.status.dataset.i18n = key;
+  card.status.dataset.tone = { resultError: "bad", resultOk: "good", toolPending: "warm" }[key] ?? "";
+  card.status.textContent = t(key);
+  renderStepsBar();
   if (follow) followBottom(scroll);
   if (active(view.snapshot)) scheduleSnapshot(view);
 }
@@ -366,7 +423,7 @@ async function followThread(view) {
         view.done = true;
         clearTimeout(view.snapshotTimer);
         updateSnapshot(view, final);
-        if (!view.latest) byId("events").replaceChildren(translated("p", "noEvents", "empty"));
+        if (!view.cards.length) byId("events").replaceChildren(translated("p", "noEvents", "empty"));
         if (runningJob?.job_id === final.job_id) runningJob = null;
         updateControls();
         if (follow) followBottom(recentLog());
@@ -411,7 +468,7 @@ function selectThread(job) {
   message("diff-message");
   setPatch(job.patch);
   if (job) {
-    thread = { snapshot: job, abort: new AbortController(), calls: new Map(), cursor: "0" };
+    thread = { snapshot: job, abort: new AbortController(), calls: new Map(), cards: [], cursor: "0" };
     byId("events").replaceChildren(translated("p", "waitingEvents", "empty"));
     scheduleSnapshot(thread, 0);
     void followThread(thread);
@@ -420,6 +477,7 @@ function selectThread(job) {
   renderHistory();
   byId("welcome").hidden = Boolean(thread);
   byId("thread").hidden = !thread;
+  renderStepsBar();
   recentLog().scrollTop = 0;
 }
 
@@ -429,6 +487,7 @@ function newThread({ preservePanel = false } = {}) {
   byId("welcome").hidden = false;
   byId("thread").hidden = true;
   byId("events").replaceChildren();
+  renderStepsBar();
   byId("solve-form").reset();
   syncComposer(false);
   setPatch();
@@ -772,12 +831,22 @@ let configRequest = 0;
 
 function openDashboard(force = false) {
   const frame = byId("dashboard-frame");
-  const url = session?.apiBaseUrl;
-  frame.hidden = !url;
-  message("dashboard-message", url ? null : "workspaceNeeded");
-  if (url && (force || url !== dashboardOrigin)) {
-    frame.src = url + "/dashboard";
-    dashboardOrigin = url;
+  const base = session?.apiBaseUrl;
+  frame.hidden = !base;
+  message("dashboard-message", base ? null : "workspaceNeeded");
+  if (!base) return;
+  const url = new URL("/dashboard", base);
+  if (force || url.origin !== dashboardOrigin) {
+    url.search = new URLSearchParams({ lang: getLang(), theme: "dark" });
+    dashboardOrigin = url.origin;
+    frame.src = url.href;
+  }
+}
+
+function syncDashboardLanguage() {
+  const frame = byId("dashboard-frame");
+  if (dashboardOrigin && frame.src) {
+    frame.contentWindow?.postMessage({ type: "harness:set-lang", lang: getLang() }, dashboardOrigin);
   }
 }
 
@@ -1151,6 +1220,8 @@ async function stopSolve() {
 function changeLanguage(lang) {
   setLang(lang);
   applyDomTranslations();
+  renderStepsBar();
+  syncDashboardLanguage();
   byId("lang-zh").setAttribute("aria-pressed", String(getLang() === "zh-CN"));
   byId("lang-en").setAttribute("aria-pressed", String(getLang() === "en"));
   renderWorkspace();
@@ -1220,6 +1291,8 @@ for (const [button, input, target] of [
     }
   });
 }
+bindStepControls();
+byId("dashboard-frame").addEventListener("load", syncDashboardLanguage);
 byId("refresh-dashboard").addEventListener("click", () => openDashboard(true));
 byId("discover-form").addEventListener("submit", discover);
 for (const id of ["client-access", "client-format"]) byId(id).addEventListener("change", generateConfig);
