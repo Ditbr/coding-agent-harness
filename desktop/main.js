@@ -19,9 +19,10 @@ const cliName = windows ? "coding-harness.exe" : "coding-harness";
 const files = new Map([
   ["/index.html", "text/html; charset=utf-8"],
   ["/styles.css", "text/css; charset=utf-8"],
+  ["/i18n.js", "text/javascript; charset=utf-8"],
   ["/app.js", "text/javascript; charset=utf-8"],
 ]);
-const studioRoute = /^\/api\/studio\/(?:status|solve\/(?:start|jobs\/[a-f0-9]{32}(?:\/(?:events|cancel))?)|mcp\/(?:discover|config-example)|pool\/(?:status|gc))$/;
+const studioRoute = /^\/api\/studio\/(?:status|settings(?:\/test)?|solve\/(?:start|jobs(?:\/[a-f0-9]{32}(?:\/(?:events|cancel))?)?)|mcp\/(?:discover|config-example)|pool\/(?:status|gc))$/;
 protocol.registerSchemesAsPrivileged([{
   scheme,
   privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
@@ -169,6 +170,7 @@ async function launchBackend(workspaceDir, executable) {
   const child = spawn(executable, [
     "desktop", "serve", "--host", "127.0.0.1", "--port", "0",
     "--runs-dir", path.join(workspaceDir, "runs"), "--repo", workspaceDir,
+    "--settings-file", path.join(app.getPath("userData"), "harness-config.json"),
     "--token-env", "HARNESS_DESKTOP_TOKEN", "--print-ready-json",
   ], { cwd: workspaceDir, env, detached: true, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
   const instance = { child, token, workspaceDir, executable };
@@ -262,6 +264,7 @@ function currentSession() {
     apiBaseUrl: backend?.apiBaseUrl ?? null,
     token: backend?.token ?? null,
     workspaceDir: backend?.workspaceDir ?? null,
+    platform: process.platform,
   };
 }
 
@@ -298,7 +301,7 @@ async function setWorkspace(directory, previousExecutable, persist) {
 }
 
 async function chooseDirectory(owner) {
-  const options = { title: "选择 Harness 工作区", properties: ["openDirectory"] };
+  const options = { properties: ["openDirectory"] };
   if (backend) options.defaultPath = backend.workspaceDir;
   const result = owner ? await dialog.showOpenDialog(owner, options) : await dialog.showOpenDialog(options);
   return result.canceled ? null : result.filePaths[0];
@@ -428,7 +431,11 @@ function createWindow() {
     height: 920,
     minWidth: 760,
     minHeight: 600,
-    backgroundColor: "#10161c",
+    backgroundColor: "#0d0f12",
+    ...(process.platform === "darwin" ? {
+      titleBarStyle: "hiddenInset",
+      trafficLightPosition: { x: 16, y: 15 },
+    } : {}),
     icon: path.join(__dirname, "build", "icon.png"),
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
@@ -463,7 +470,7 @@ function registerIpc() {
     "pick-directory": () => chooseDirectory(window),
     "pick-file": async () => {
       const result = await dialog.showOpenDialog(window, {
-        title: "选择 .mcp.json", properties: ["openFile"],
+        properties: ["openFile"],
         filters: [{ name: "MCP JSON", extensions: ["json"] }],
       });
       return result.canceled ? null : result.filePaths[0];

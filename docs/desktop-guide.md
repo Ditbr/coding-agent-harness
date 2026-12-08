@@ -1,4 +1,4 @@
-# 独立桌面工作台
+# 独立桌面工作台 v1.3.0
 
 Coding Agent Harness 桌面应用使用 Electron 提供图形界面，并自动启动所选工作区的 Python 后端。安装 `.app`、NSIS 安装包或 AppImage 后，工作区仍需有可用的 `coding-harness` CLI。
 
@@ -15,7 +15,13 @@ python3 -m venv .venv
 
 打包版首次启动时，在目录选择器中选择信任的工作区。应用优先使用 `HARNESS_BIN` 指定的 CLI，其次查找工作区内的 `.venv/bin/coding-harness`（Windows 为 `.venv\Scripts\coding-harness.exe`）和启动环境的 `PATH`，也可沿用已保存的 CLI 路径。CLI 安装在其他位置时，从终端设置 `HARNESS_BIN` 为其绝对路径后启动应用。设置 `HARNESS_REPO` 可预选工作区。界面中可通过 Solve Studio 的「选择目录」和「切换工作区」更换目录，成功后应用会记住工作区。
 
-应用读取所选工作区根目录下的 `.env`，可为 Solve 配置 `LLM_BASE_URL`、`LLM_API_KEY` 和 `LLM_MODEL`。请在本机填入模型服务配置并将 `.env` 保留在版本控制之外。如果连接状态显示「LLM 未配置」，可检查当前工作区和启动环境中的模型配置。
+可在 Settings 中配置模型服务。应用也会读取工作区根目录下的 `.env`，将 `LLM_BASE_URL`、`LLM_API_KEY` 和 `LLM_MODEL` 等配置作为默认值。请将 `.env` 保留在版本控制之外。
+
+## 工作台布局与语言
+
+v1.3.0 采用融合 Codex App 与 Claude Code 风格的暗色布局。左侧边栏提供工作区导航和近期会话，中央以可折叠的 ReAct 对话流展示任务、工具调用与运行结果，右侧可折叠的彩色 Git Diff 抽屉标记增删行。底部悬浮 Composer 用于输入任务、选择模型和调整本次运行选项。
+
+点击左侧边栏底部的 `中文` 或 `EN`，可实时切换界面语言。
 
 ## 四个工作台
 
@@ -25,6 +31,13 @@ python3 -m venv .venv
 | Dashboard | 浏览当前工作区 `runs/` 中的归档，在 Overview、Compare 和 Replay 中查看汇总、对比和轨迹。 |
 | MCP Hub | 选择可信的 `.mcp.json` 后发现工具与参数，或生成只读、可写的 JSON 或 Codex TOML 客户端配置。 |
 | Sandbox Pool | 使用当前 Docker 配置刷新受管容器和健康状态。设置 `max-age`，先用 Dry-run 预览回收目标，再按需执行 GC。 |
+
+## Settings 模型与配置中心
+
+- **LLM 网关与密钥。** 设置网关地址、默认模型、API Key 和多密钥池。已保存的 API Key 仅显示脱敏提示，多密钥池仅显示已配置的数量。
+- **采样、计费与运行默认值。** 调整模型采样参数、人民币计费费率，以及 Harness、Context 和 Sandbox 的默认参数。
+- **测试与保存。** 点击「测试连接」请求网关的 `/models`，检查连通性及所选模型是否出现在列表中。「保存配置」将覆盖项原子写入应用用户数据目录下独立的 `harness-config.json`，在 macOS 和 Linux 上文件权限为 `0600`。「恢复默认」清除已保存的覆盖项并重新使用环境和内置默认值。保存和重置均不会改写仓库文件或 `.env`。
+- **单次 Solve 模型覆盖。** 在 Composer 的模型下拉菜单中选择其他模型，仅覆盖当次 Solve。选择「默认」会使用当前配置的模型。
 
 ## 开发与打包
 
@@ -43,7 +56,7 @@ npm --prefix desktop run dist
 
 | 系统 | 产物 |
 | --- | --- |
-| macOS | `.app` 与 `.dmg`。Apple Silicon 的应用包位于 `desktop/dist/mac-arm64/`。 |
+| macOS | Apple Silicon 的磁盘映像为 `Coding Agent Harness-1.3.0-arm64.dmg`，应用包位于 `desktop/dist/mac-arm64/`。 |
 | Windows | NSIS `.exe` 安装包。 |
 | Linux | `.AppImage`，赋予执行权限后可直接运行。 |
 

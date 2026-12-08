@@ -4,155 +4,194 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-src http://127.0.0.1:*; base-uri 'none'; form-action 'none'">
-  <title>Coding Agent Harness</title>
+  <title>Coding Harness</title>
   <link rel="stylesheet" href="./styles.css">
+  <script src="./i18n.js" defer></script>
   <script src="./app.js" defer></script>
 </head>
 <body>
   <aside class="sidebar">
-    <div class="brand">
-      <span class="brand-icon" aria-hidden="true">&gt;_</span>
-      <div>Coding Agent<br>Harness</div>
+    <div class="brand drag">
+      <span class="brand-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H5a1 1 0 0 0-1 1v4m11-5h4a1 1 0 0 1 1 1v4M4 15v4a1 1 0 0 0 1 1h4m11-5v4a1 1 0 0 1-1 1h-4M9 9l3 3-3 3m5 0h2"/></svg></span>
+      <strong>Coding Harness</strong><span class="version">v1.3</span>
     </div>
-    <nav id="tabs" role="tablist" aria-label="工作台" aria-orientation="vertical">
-      <button id="tab-solve" type="button" role="tab" aria-selected="true" aria-controls="solve" data-panel="solve">Solve Studio</button>
-      <button id="tab-dashboard" type="button" role="tab" aria-selected="false" aria-controls="dashboard" data-panel="dashboard" tabindex="-1">Dashboard</button>
-      <button id="tab-mcp" type="button" role="tab" aria-selected="false" aria-controls="mcp" data-panel="mcp" tabindex="-1">MCP Hub</button>
-      <button id="tab-pool" type="button" role="tab" aria-selected="false" aria-controls="pool" data-panel="pool" tabindex="-1">Sandbox Pool</button>
+    <button id="new-thread" type="button" class="new-thread">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span data-i18n="newThread"></span>
+    </button>
+    <button id="choose-workspace" type="button" class="workspace" data-i18n-aria="chooseWorkspace">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+      <span class="workspace-label"><small data-i18n="workspace"></small><strong id="workspace-name" data-i18n="chooseWorkspace"></strong></span>
+      <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 10 4 4 4-4"/></svg>
+    </button>
+    <nav id="tabs" role="tablist" data-i18n-aria="workbench" aria-orientation="vertical">
+      <button id="tab-solve" type="button" role="tab" aria-selected="true" aria-controls="solve" data-panel="solve"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11.5a8 8 0 0 1-8 8H5l1.5-3A8 8 0 1 1 21 11.5ZM9 10l2 2-2 2m5 0h3"/></svg><span data-i18n="solve"></span></button>
+      <button id="tab-dashboard" type="button" role="tab" aria-selected="false" aria-controls="dashboard" data-panel="dashboard" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4Zm4 12v-3m4 3V8m4 8v-5"/></svg><span data-i18n="dashboard"></span></button>
+      <button id="tab-mcp" type="button" role="tab" aria-selected="false" aria-controls="mcp" data-panel="mcp" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 7 4 4m-2-6 4 4m-7 1 5 5m-6 2-3 3m3-3a3 3 0 0 0 4 0l6-6-4-4-6 6a3 3 0 0 0 0 4Z"/></svg><span data-i18n="mcp"></span></button>
+      <button id="tab-pool" type="button" role="tab" aria-selected="false" aria-controls="pool" data-panel="pool" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9Zm0 9 8-4.5M12 12 4 7.5m8 4.5v9"/></svg><span data-i18n="sandbox"></span></button>
+      <button id="tab-settings" type="button" role="tab" aria-selected="false" aria-controls="settings" data-panel="settings" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="10" cy="17" r="2"/></svg><span data-i18n="settings"></span></button>
     </nav>
-    <div id="connection" class="connection" role="status">正在连接 Harness</div>
+    <section class="recents" aria-labelledby="recents-title">
+      <h2 id="recents-title" data-i18n="recentThreads" data-i18n-title="recentScope"></h2>
+      <ul id="recent-jobs"><li class="muted" data-i18n="noThreads"></li></ul>
+    </section>
+    <div class="sidebar-footer">
+      <button id="gateway" type="button" class="gateway"><span id="gateway-dot" class="dot"></span><span class="workspace-label"><strong id="current-model" data-i18n="noModel"></strong><small id="connection" role="status" data-i18n="connecting"></small></span><svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m10 7 5 5-5 5"/></svg></button>
+      <div class="locale-row"><span data-i18n="language"></span><div class="segmented" role="group" data-i18n-aria="language"><button id="lang-zh" type="button" lang="zh-CN" aria-pressed="false" data-i18n="chinese"></button><button id="lang-en" type="button" lang="en" aria-pressed="false" data-i18n="english"></button></div></div>
+    </div>
   </aside>
 
   <main>
-    <section id="solve" class="panel" role="tabpanel" aria-labelledby="tab-solve">
-      <header class="panel-header"><h1>Solve Studio</h1></header>
-      <dl class="metrics">
-        <div><dt>状态</dt><dd id="job-state">空闲</dd></div>
-        <div><dt>步数</dt><dd id="job-steps">0</dd></div>
-        <div><dt>Prompt Cache</dt><dd id="job-cache">—</dd></div>
-        <div><dt>费用 CNY</dt><dd id="job-cost">¥0.0000</dd></div>
-      </dl>
-      <form id="solve-form" class="card form-stack">
-        <div class="field">
-          <label for="workspace">仓库路径</label>
-          <div class="field-actions">
-            <input id="workspace" placeholder="输入工作区目录" spellcheck="false">
-            <button id="choose-workspace" type="button">选择目录</button>
-            <button id="apply-workspace" type="button">切换工作区</button>
+    <section id="solve" class="panel solve" role="tabpanel" aria-labelledby="tab-solve">
+      <header class="panel-header solve-header drag">
+        <div class="title-group"><h1 id="thread-title" data-i18n="newThread"></h1><span id="job-state" class="badge" data-i18n="idle"></span></div>
+        <dl class="metrics">
+          <div><dt data-i18n="steps"></dt><dd id="job-steps">0</dd></div>
+          <div><dt data-i18n="cache"></dt><dd id="job-cache">—</dd></div>
+          <div><dt data-i18n="cost"></dt><dd id="job-cost">¥0.0000</dd></div>
+        </dl>
+        <button id="toggle-diff" type="button" aria-expanded="false" aria-controls="diff-drawer">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4Zm11 0v14"/></svg><span data-i18n="diff"></span>
+          <span id="diff-add" class="diff-count add">+0</span><span id="diff-remove" class="diff-count remove">−0</span>
+        </button>
+      </header>
+      <div class="solve-body">
+        <div class="conversation">
+          <div id="thread-scroll" class="thread-scroll">
+            <div id="welcome" class="welcome">
+              <span class="welcome-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 7 5 5-5 5m8 0h6"/></svg></span>
+              <h2 data-i18n="welcomeTitle"></h2>
+              <p data-i18n="welcomeText"></p>
+              <div class="examples">
+                <button type="button" data-example="architecturePrompt" data-i18n="architecture"></button>
+                <button type="button" data-example="testsPrompt" data-i18n="fixTests"></button>
+                <button type="button" data-example="reviewPrompt" data-i18n="review"></button>
+              </div>
+            </div>
+            <div id="thread" class="thread" hidden>
+              <article class="user-message"><h2 data-i18n="you"></h2><p id="thread-task"></p></article>
+              <div id="events" class="events" role="log" data-i18n-aria="eventLog"></div>
+              <article id="thread-summary" class="thread-summary" hidden><h2 data-i18n="runSummary"></h2><p id="summary-text"></p><pre id="summary-errors" hidden></pre></article>
+            </div>
+          </div>
+          <div class="composer-area">
+            <p id="solve-message" class="message" role="status" hidden></p>
+            <form id="solve-form" class="composer">
+              <textarea id="task" rows="2" required data-i18n-placeholder="taskPlaceholder" data-i18n-aria="taskLabel"></textarea>
+              <div class="composer-bar">
+                <div class="composer-options">
+                  <label class="pill"><span data-i18n="model"></span><select id="run-model" data-i18n-aria="model"></select></label>
+                  <label class="pill"><span data-i18n="thinking"></span><select id="thinking"><option value="" data-i18n="default"></option><option value="enabled" data-i18n="on"></option><option value="disabled" data-i18n="off"></option></select></label>
+                  <label class="pill"><span data-i18n="explorer"></span><select id="explorer"><option value="" data-i18n="off"></option><option value="preflight" data-i18n="preflight"></option><option value="tool" data-i18n="toolMode"></option></select></label>
+                  <label class="pill toggle"><input id="repomap" type="checkbox"><span data-i18n="repomap"></span></label>
+                  <label class="pill toggle"><input id="verification" type="checkbox"><span data-i18n="verify"></span></label>
+                  <label class="pill toggle"><input id="compaction" type="checkbox"><span data-i18n="compact"></span></label>
+                  <label class="pill toggle"><input id="loop-guard" type="checkbox"><span data-i18n="loopGuard"></span></label>
+                  <details id="run-extras" class="composer-extras"><summary class="pill" data-i18n="advanced"></summary>
+                    <div class="extras-fields">
+                      <label class="field"><span data-i18n="max_steps"></span><input id="max-steps" type="number" min="1" max="100" step="1" data-i18n-placeholder="default"></label>
+                      <label class="field"><span data-i18n="max_cost_usd"></span><input id="max-cost" type="number" min="0" step="any" data-i18n-placeholder="default"></label>
+                      <div class="field wide"><label for="solve-mcp" data-i18n="optionalMcp"></label><div class="field-actions"><input id="solve-mcp" spellcheck="false" data-i18n-placeholder="configPath"><button id="choose-solve-mcp" type="button" data-i18n="pickFile"></button></div><label class="check"><input id="solve-strict" type="checkbox"><span data-i18n="strict"></span></label></div>
+                    </div>
+                  </details>
+                </div>
+                <button id="start" class="primary send" type="submit" disabled><span data-i18n="send"></span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
+                <button id="stop" class="danger send" type="button" hidden><span data-i18n="stop"></span><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg></button>
+              </div>
+            </form>
+            <p id="shortcut" class="shortcut"></p>
           </div>
         </div>
-        <label class="field">任务描述
-          <textarea id="task" rows="3" required placeholder="描述要修复的问题、相关文件或期望结果"></textarea>
-        </label>
-        <div class="options">
-          <label class="check"><input id="repomap" type="checkbox"> RepoMap Tool</label>
-          <label class="check"><input id="explorer" type="checkbox"> Preflight Explorer</label>
-          <label class="check"><input id="verification" type="checkbox"> Verification Gate</label>
-          <label class="check"><input id="compaction" type="checkbox"> Auto Compaction</label>
-        </div>
-        <div class="options limits">
-          <label class="field">Thinking
-            <select id="thinking"><option value="">默认</option><option value="enabled">开启</option><option value="disabled">关闭</option></select>
-          </label>
-          <label class="field">Max Steps
-            <input id="max-steps" type="number" min="1" max="100" step="1" placeholder="后端默认">
-          </label>
-          <label class="field">Max Cost (USD)
-            <input id="max-cost" type="number" min="0" step="any" placeholder="后端默认">
-          </label>
-        </div>
-        <div class="field">
-          <label for="solve-mcp">.mcp.json（可选）</label>
-          <div class="field-actions">
-            <input id="solve-mcp" spellcheck="false" placeholder="输入路径或选择配置文件">
-            <button id="choose-solve-mcp" type="button">选择文件</button>
-            <label class="check"><input id="solve-strict" type="checkbox"> Strict</label>
-          </div>
-        </div>
-        <div class="actions">
-          <button id="start" class="primary" type="submit">开始修复</button>
-          <button id="stop" type="button" disabled>停止</button>
-          <span id="solve-message" class="message" role="status"></span>
-        </div>
-      </form>
-      <section class="card output" aria-labelledby="output-title">
-        <header class="section-header">
-          <h2 id="output-title">运行记录</h2>
-          <div class="segmented" aria-label="运行记录视图">
-            <button type="button" id="show-events" aria-pressed="true" aria-controls="events">事件流</button>
-            <button type="button" id="show-diff" aria-pressed="false" aria-controls="diff">Git Diff</button>
-          </div>
-        </header>
-        <div id="events" class="events" role="log" aria-label="Solve 事件" tabindex="0"><p class="empty">开始修复后，事件会在这里实时显示。</p></div>
-        <pre id="diff" class="diff" tabindex="0" hidden>暂无 Git Diff。</pre>
-      </section>
+        <aside id="diff-drawer" class="diff-drawer" aria-labelledby="diff-title" hidden>
+          <header class="section-header"><h2 id="diff-title" data-i18n="gitDiff"></h2><button id="copy-patch" type="button" data-i18n="copyPatch" disabled></button><button id="close-diff" class="icon-button" type="button" data-i18n-title="closeDiff" data-i18n-aria="closeDiff"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></header>
+          <p id="diff-message" class="message" role="status" hidden></p>
+          <pre id="diff" class="diff" tabindex="0"></pre>
+        </aside>
+      </div>
     </section>
 
     <section id="dashboard" class="panel dashboard" role="tabpanel" aria-labelledby="tab-dashboard" hidden>
-      <header class="panel-header">
-        <h1>Dashboard</h1>
-        <button id="refresh-dashboard" type="button">刷新</button>
-      </header>
-      <p id="dashboard-message" class="message" role="status"></p>
-      <iframe id="dashboard-frame" title="Harness Dashboard" sandbox="allow-scripts allow-same-origin" referrerpolicy="no-referrer" hidden></iframe>
+      <header class="panel-header drag"><h1 data-i18n="dashboard"></h1><button id="refresh-dashboard" type="button" data-i18n="refresh" disabled></button></header>
+      <p id="dashboard-message" class="message standalone" role="status" hidden></p>
+      <iframe id="dashboard-frame" data-i18n-title="dashboardFrame" sandbox="allow-scripts allow-same-origin" referrerpolicy="no-referrer" hidden></iframe>
     </section>
 
     <section id="mcp" class="panel" role="tabpanel" aria-labelledby="tab-mcp" hidden>
-      <header class="panel-header"><h1>MCP Hub</h1></header>
-      <form id="discover-form" class="card form-stack">
-        <label for="hub-config">.mcp.json 配置</label>
-        <div class="field-actions">
-          <input id="hub-config" spellcheck="false" placeholder="输入路径或选择配置文件" required>
-          <button id="choose-hub-mcp" type="button">选择文件</button>
-          <label class="check"><input id="hub-strict" type="checkbox"> Strict</label>
-          <button id="discover" class="primary" type="submit">发现工具</button>
-        </div>
-        <p id="discover-message" class="message" role="status"></p>
-        <pre id="discover-errors" class="details" hidden></pre>
-        <div class="table-wrap">
-          <table><thead><tr><th scope="col">工具</th><th scope="col">说明</th><th scope="col">参数</th></tr></thead><tbody id="tools"></tbody></table>
-        </div>
-      </form>
-      <section class="card form-stack" aria-labelledby="config-title">
-        <h2 id="config-title">客户端配置</h2>
-        <div class="options">
-          <label class="field">工具权限
-            <select id="client-access"><option value="false">只读</option><option value="true">可写</option></select>
-          </label>
-          <label class="field">配置格式
-            <select id="client-format"><option value="json">JSON</option><option value="codex-toml">Codex TOML</option></select>
-          </label>
-          <button id="copy-config" type="button" disabled>复制配置</button>
-        </div>
-        <p id="config-message" class="message" role="status"></p>
-        <pre id="client-config" class="details" tabindex="0"></pre>
-      </section>
+      <header class="panel-header drag"><h1 data-i18n="mcp"></h1></header>
+      <div class="content">
+        <form id="discover-form" class="card form-stack">
+          <div class="card-heading"><h2 data-i18n="discoverTools"></h2><p data-i18n="discoverHelp"></p></div>
+          <label class="field"><span data-i18n="mcpConfig"></span><input id="hub-config" spellcheck="false" data-i18n-placeholder="configPath" required></label>
+          <div class="field-actions"><button id="choose-hub-mcp" type="button" data-i18n="pickFile"></button><label class="check"><input id="hub-strict" type="checkbox"><span data-i18n="strict"></span></label><button id="discover" class="primary" type="submit" data-i18n="discover" disabled></button></div>
+          <p id="discover-message" class="message" role="status" hidden></p>
+          <pre id="discover-errors" class="details" hidden></pre>
+          <div class="table-wrap"><table><thead><tr><th scope="col" data-i18n="tool"></th><th scope="col" data-i18n="description"></th><th scope="col" data-i18n="parameters"></th></tr></thead><tbody id="tools"></tbody></table></div>
+        </form>
+        <section class="card form-stack" aria-labelledby="config-title">
+          <h2 id="config-title" data-i18n="clientConfig"></h2>
+          <div class="field-actions">
+            <label class="field"><span data-i18n="toolAccess"></span><select id="client-access"><option value="false" data-i18n="readOnly"></option><option value="true" data-i18n="readWrite"></option></select></label>
+            <label class="field"><span data-i18n="format"></span><select id="client-format"><option value="json" data-i18n="json"></option><option value="codex-toml" data-i18n="codexToml"></option></select></label>
+            <button id="copy-config" type="button" data-i18n="copyConfig" disabled></button>
+          </div>
+          <p id="config-message" class="message" role="status" hidden></p>
+          <pre id="client-config" class="details" tabindex="0"></pre>
+        </section>
+      </div>
     </section>
 
     <section id="pool" class="panel" role="tabpanel" aria-labelledby="tab-pool" hidden>
-      <header class="panel-header">
-        <h1>Sandbox Pool</h1>
-        <button id="refresh-pool" type="button">刷新 Docker 状态</button>
-      </header>
-      <section class="card form-stack" aria-labelledby="container-title">
-        <h2 id="container-title">受管容器</h2>
-        <p id="pool-status" class="message" role="status">正在等待 Docker 健康检查。</p>
-        <div class="table-wrap">
-          <table><thead><tr><th scope="col">容器</th><th scope="col">ID</th><th scope="col">状态</th><th scope="col">详情</th><th scope="col">创建时间</th></tr></thead><tbody id="containers"></tbody></table>
-        </div>
-      </section>
-      <form id="gc-form" class="card form-stack">
-        <h2>垃圾回收</h2>
-        <div class="options">
-          <label class="field">max-age（秒）
-            <input id="max-age" type="number" value="1800" min="0" step="1" required>
-          </label>
-          <button id="preview-gc" type="submit" value="preview">Dry-run 预览</button>
-          <button id="execute-gc" class="danger" type="submit" value="execute">执行 GC</button>
-        </div>
-        <p id="gc-message" class="message" role="status"></p>
-        <pre id="gc-result" class="details" hidden></pre>
-      </form>
+      <header class="panel-header drag"><h1 data-i18n="sandbox"></h1><button id="refresh-pool" type="button" data-i18n="refreshDocker" disabled></button></header>
+      <div class="content">
+        <section class="card form-stack" aria-labelledby="container-title">
+          <div class="card-heading"><h2 id="container-title" data-i18n="managedContainers"></h2><p data-i18n="tunnelHelp"></p></div>
+          <p id="pool-status" class="message" role="status"></p>
+          <div class="table-wrap"><table><thead><tr><th scope="col" data-i18n="container"></th><th scope="col" data-i18n="id"></th><th scope="col" data-i18n="state"></th><th scope="col" data-i18n="details"></th><th scope="col" data-i18n="created"></th></tr></thead><tbody id="containers"></tbody></table></div>
+        </section>
+        <form id="gc-form" class="card form-stack">
+          <h2 data-i18n="garbageCollection"></h2>
+          <div class="field-actions">
+            <label class="field"><span data-i18n="maxAge"></span><input id="max-age" type="number" value="1800" min="0" step="1" required></label>
+            <button id="preview-gc" type="submit" value="preview" data-i18n="previewGc" disabled></button>
+            <button id="execute-gc" class="danger" type="submit" value="execute" data-i18n="executeGc" disabled></button>
+          </div>
+          <p id="gc-message" class="message" role="status" hidden></p>
+          <pre id="gc-result" class="details" hidden></pre>
+        </form>
+      </div>
+    </section>
+
+    <section id="settings" class="panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
+      <header class="panel-header drag"><h1 data-i18n="settings"></h1></header>
+      <div class="content">
+        <p class="settings-storage" data-i18n="storageHelp"></p>
+        <form id="settings-form" class="form-stack" autocomplete="off">
+          <fieldset id="settings-fields" class="form-stack" disabled>
+            <section class="card form-stack" aria-labelledby="gateway-title">
+              <div class="card-heading"><h2 id="gateway-title" data-i18n="gatewaySettings"></h2><p data-i18n="gatewayHelp"></p></div>
+              <div id="gateway-fields" class="field-grid"></div>
+              <div id="model-presets" class="preset-row" role="group" data-i18n-aria="modelPresets"></div>
+              <datalist id="model-suggestions"></datalist>
+              <div class="field-grid">
+                <div class="field"><label for="api-key" data-i18n="apiKey"></label><input id="api-key" type="password" autocomplete="new-password" spellcheck="false" aria-describedby="key-hint"><div class="key-row"><small id="key-hint"></small><button id="clear-key" type="button" aria-pressed="false" data-i18n="clearKey"></button></div></div>
+                <div class="field"><label for="api-keys" data-i18n="apiKeys"></label><textarea id="api-keys" rows="2" spellcheck="false" data-i18n-placeholder="keysPlaceholder" aria-describedby="pool-hint"></textarea><div class="key-row"><small id="pool-hint"></small><button id="clear-keys" type="button" aria-pressed="false" data-i18n="clearKeys"></button></div></div>
+              </div>
+              <div id="sampling-fields" class="field-grid"></div>
+            </section>
+            <section class="card form-stack" aria-labelledby="rates-title"><h2 id="rates-title" data-i18n="billing"></h2><div id="billing-fields" class="field-grid"></div></section>
+            <section class="card form-stack" aria-labelledby="runtime-title">
+              <h2 id="runtime-title" data-i18n="runtime"></h2>
+              <div class="settings-group"><h3 data-i18n="harness"></h3><div id="harness-fields" class="field-grid"></div></div>
+              <div class="settings-group"><h3 data-i18n="context"></h3><div id="context-fields" class="field-grid"></div></div>
+              <div class="settings-group"><h3 data-i18n="sandbox"></h3><p class="muted" data-i18n="sandboxHelp"></p><div id="sandbox-fields" class="field-grid"></div></div>
+            </section>
+            <div class="settings-actions">
+              <div class="field-actions"><button id="test-connection" type="button" data-i18n="testConnection"></button><button id="reset-settings" type="button" data-i18n="reset"></button><button id="save-settings" class="primary" type="submit" data-i18n="save"></button></div>
+              <div id="probe-result" class="probe-result" role="status" hidden></div>
+            </div>
+          </fieldset>
+          <p id="settings-message" class="message" role="status" hidden></p>
+        </form>
+      </div>
     </section>
   </main>
 </body>
