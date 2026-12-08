@@ -1,0 +1,401 @@
+"""Serve the local desktop API and the read-only Dashboard on one port."""
+
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import re
+import signal
+import socket
+from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread, current_thread, main_thread
+from types import FrameType
+from typing import Any, cast
+from urllib.parse import parse_qs, unquote
+
+from harness.dashboard.loader import DashboardStore
+from harness.dashboard.server import _BAD_ESCAPE, _CSP, _check_path, _parameter, _read_index
+from harness.mcp.protocol import MCPProtocolError, parse_json
+
+from .service import DesktopStudioService, SolveConflictError, _Redactor
+
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+_MAX_BODY = 256 * 1024
+_STUDIO = "/api/studio/"
+_JOBS = _STUDIO + "solve/jobs"
+_HEARTBEAT = 10.0
+
+
+class _RequestError(Exception):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def _target(requestline: str) -> tuple[str, dict[str, list[str]]]:
+    parts = requestline.split()
+    if len(parts) not in (2, 3):
+        raise ValueError("Invalid request target")
+    target = parts[1]
+    _check_path(target)
+    if (not target.startswith("/") or target.startswith("//")
+            or "#" in target or _BAD_ESCAPE.search(target)):
+        raise ValueError("Expected a valid local request path")
+    raw_path, _, raw_query = target.partition("?")
+    path = unquote(raw_path, errors="strict")
+    _check_path(path)
+    if path.startswith("//"):
+        raise ValueError("Invalid request path")
+    _check_path(unquote(raw_query, errors="strict"))
+    return path, parse_qs(raw_query, keep_blank_values=True, errors="strict")
+
+
+def _query_bool(query: dict[str, list[str]], key: str) -> bool:
+    if key not in query:
+        return False
+    value = _parameter(query, key)
+    if value not in ("true", "false"):
+        raise ValueError(f"{key} must be true or false")
+    return value == "true"
+
+
+def _json_bytes(value: object) -> bytes:
+    return json.dumps(value, allow_nan=False).encode("utf-8")
+
+
+class _DesktopServer(ThreadingHTTPServer):
+    daemon_threads = False
+
+    def __init__(
+        self, host: str, port: int, handler: type[BaseHTTPRequestHandler],
+        service: DesktopStudioService,
+    ) -> None:
+        self.address_family = socket.AF_INET6 if host == "::1" else socket.AF_INET
+        self.service = service
+        # Pin the actual address even if the system's localhost resolution has been changed.
+        super().__init__(("127.0.0.1" if host == "localhost" else host, port), handler)
+
+    def server_close(self) -> None:
+        try:
+            self.service.shutdown()
+        finally:
+            super().server_close()
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        # The default traceback can include request data and configured secrets.
+        pass
+
+
+def create_desktop_server(
+    runs_dir: str | Path = "runs", *, repo: str | Path = ".", host: str = "127.0.0.1",
+    port: int = 0, auth_token: str | None = None, service: DesktopStudioService | None = None,
+) -> ThreadingHTTPServer:
+    """Bind Studio and Dashboard to a loopback socket, with optional Studio authentication."""
+    if host not in LOOPBACK_HOSTS:
+        raise ValueError("Desktop host must be 127.0.0.1, localhost, or ::1")
+    if not 0 <= port <= 65535:
+        raise ValueError("Desktop port must be between 0 and 65535")
+    studio = service if service is not None else DesktopStudioService(repo, runs_dir)
+    store = DashboardStore(studio.runs_dir)
+    html = _read_index().encode("utf-8")
+    token = auth_token.encode("utf-8") if auth_token else b""
+
+    class Handler(BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            self.request.settimeout(15)
+            super().setup()
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+        def _respond(self, code: int, body: bytes, content_type: str) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", f"{content_type}; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if content_type == "text/html":
+                self.send_header("Content-Security-Policy", _CSP)
+            else:
+                self.send_header("Cache-Control", "no-store")
+            if code == 405:
+                self.send_header("Allow", "GET, HEAD, POST")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _json(self, code: int, value: object) -> None:
+            self._respond(code, _json_bytes(value), "application/json")
+
+        def send_error(
+            self, code: int, message: str | None = None, explain: str | None = None,
+        ) -> None:
+            self._error(code, self.responses[code][0])
+
+        def _error(self, code: int, message: str) -> None:
+            self.close_connection = True
+            self._json(code, {"error": message})
+
+        def __getattr__(self, name: str) -> Callable[[], None]:
+            if name.startswith("do_"):
+                return self._dispatch
+            raise AttributeError(name)
+
+        def _check_host(self) -> None:
+            port = cast(_DesktopServer, self.server).server_port
+            names = ("127.0.0.1", "localhost", "[::1]")
+            valid_hosts = {*names, *(f"{name}:{port}" for name in names)}
+            hosts = self.headers.get_all("Host", [])
+            if hosts and (len(hosts) != 1 or hosts[0].lower() not in valid_hosts):
+                raise _RequestError(403, "Expected a loopback Host header")
+            if not hosts and self.request_version == "HTTP/1.1":
+                raise _RequestError(400, "Host header is required")
+            if self.command == "POST" and not token:
+                origins = self.headers.get_all("Origin", [])
+                local_origins = {f"http://{name}:{port}" for name in names}
+                if origins and (len(origins) != 1 or origins[0] not in local_origins):
+                    raise _RequestError(403, "Expected a local request origin")
+
+        def _authenticate(self) -> None:
+            if token:
+                headers = self.headers.get_all("X-Harness-Token", [])
+                candidate = headers[0].encode("utf-8") if len(headers) == 1 else b""
+                if not hmac.compare_digest(candidate, token):
+                    raise _RequestError(401, "Invalid or missing X-Harness-Token")
+
+        def _body(self) -> dict[str, Any]:
+            if "Transfer-Encoding" in self.headers:
+                raise _RequestError(400, "Transfer-Encoding is not supported")
+            if self.headers.defects:
+                raise _RequestError(400, "Invalid request headers")
+            lengths = self.headers.get_all("Content-Length", [])
+            if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0]):
+                raise _RequestError(400, "Expected one valid Content-Length")
+            digits = lengths[0].lstrip("0") or "0"
+            if len(digits) > len(str(_MAX_BODY)) or int(digits) > _MAX_BODY:
+                raise _RequestError(413, "Request body exceeds 256 KiB")
+            length = int(digits)
+            try:
+                data = self.rfile.read(length)
+            except TimeoutError:
+                raise _RequestError(408, "Request body timed out") from None
+            if len(data) != length:
+                raise _RequestError(400, "Incomplete request body")
+            if not data:
+                return {}
+            try:
+                payload = parse_json(data, _MAX_BODY)
+            except MCPProtocolError:
+                raise _RequestError(400, "Invalid JSON body") from None
+            if not isinstance(payload, dict):
+                raise _RequestError(400, "Expected a JSON object")
+            return payload
+
+        def _dispatch(self) -> None:
+            try:
+                path, query = _target(self.requestline)
+                self._check_host()
+                is_studio = path.startswith(_STUDIO)
+                if is_studio:
+                    self._authenticate()
+                body = self._body() if self.command == "POST" else {}
+                if is_studio:
+                    self._studio(path, query, body)
+                elif self.command in ("GET", "HEAD"):
+                    self._dashboard(path, query)
+                else:
+                    self.send_error(405)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                self.close_connection = True
+            except _RequestError as exc:
+                self._error(exc.status, str(exc))
+            except SolveConflictError as exc:
+                self._error(409, str(exc))
+            except KeyError:
+                self.send_error(404)
+            except TypeError:
+                self._error(400, "Invalid or missing request parameters")
+            except ValueError as exc:
+                # Built-in parsers may include their input in an exception.
+                self._error(400, _Redactor(studio._secrets()).text(str(exc)))
+            except Exception:  # noqa: BLE001 - exclude server internals from HTTP responses.
+                self.send_error(500)
+
+        do_GET = do_HEAD = do_POST = _dispatch
+
+        def _dashboard(self, path: str, query: dict[str, list[str]]) -> None:
+            if path in {"/", "/index.html", "/dashboard", "/dashboard/"}:
+                self._respond(200, html, "text/html")
+            elif path == "/api/runs":
+                self._json(200, {"runs": [run.to_dict() for run in store.list_runs()]})
+            elif path == "/api/compare":
+                run_ids = list(dict.fromkeys(_parameter(query, "runs").split(",")))
+                if "" in run_ids:
+                    raise ValueError("Expected nonempty run IDs")
+                runs = [store.get_run(run_id).to_dict() for run_id in run_ids]
+                self._json(200, {
+                    "runs": runs, "rows": [row.to_dict() for row in store.compare_runs(run_ids)],
+                })
+            elif path == "/api/instance":
+                detail = store.load_instance_detail(
+                    _parameter(query, "run"), _parameter(query, "instance"),
+                )
+                self._json(200, detail.to_dict())
+            elif path.startswith("/api/runs/"):
+                self._run_data(path.removeprefix("/api/runs/"))
+            else:
+                self.send_error(404)
+
+        def _run_data(self, route: str) -> None:
+            if route.endswith("/instances"):
+                run_id = route.removesuffix("/instances")
+                try:
+                    store.get_run(run_id)
+                except KeyError:
+                    pass  # The final segment can also be an instance ID.
+                else:
+                    rows = store.compare_runs([run_id])
+                    self._json(200, {"instances": [
+                        {"instance_id": row.instance_id, "repo": row.repo, **row.per_run[run_id]}
+                        for row in rows
+                    ]})
+                    return
+            # Run IDs can contain slashes, including directories named "instances".
+            separator = max(("/instances/", "/trajectories/"), key=route.rfind)
+            run_id, matched, iid = route.rpartition(separator)
+            if not matched:
+                self.send_error(404)
+                return
+            if not run_id:
+                raise ValueError("Expected a run ID")
+            if separator == "/instances/":
+                self._json(200, store.load_instance_detail(run_id, iid).to_dict())
+            elif store.has_instance_trajectory(run_id, iid):
+                detail = store.load_instance_detail(run_id, iid)
+                if detail.trajectory is None:
+                    self.send_error(404)
+                else:
+                    self._json(200, detail.trajectory.to_dict())
+            else:
+                self.send_error(404)
+
+        def _studio(self, path: str, query: dict[str, list[str]], body: dict[str, Any]) -> None:
+            if self.command in ("GET", "HEAD"):
+                if path == _STUDIO + "status":
+                    self._json(200, studio.status())
+                elif path == _JOBS:
+                    self._json(200, {"jobs": studio.list_jobs()})
+                elif path == _STUDIO + "pool/status":
+                    self._json(200, studio.pool_status())
+                elif path == _STUDIO + "mcp/config-example":
+                    config = studio.mcp_config_example(
+                        _parameter(query, "repo") if "repo" in query else None,
+                        allow_write=_query_bool(query, "allow_write"),
+                        fmt=_parameter(query, "format") if "format" in query else "json",
+                    )
+                    if isinstance(config, str):
+                        self._respond(200, config.encode("utf-8"), "application/toml")
+                    else:
+                        self._json(200, config)
+                else:
+                    self._solve_job(path, body)
+            elif self.command == "POST":
+                if path == _STUDIO + "solve/start":
+                    if any(key in body and body[key] is None for key in (
+                        "repo", "max_steps", "max_cost_usd",
+                    )):
+                        raise ValueError("repo, max_steps, and max_cost_usd cannot be null")
+                    self._json(202, studio.start_solve(**body))
+                elif path == _STUDIO + "mcp/discover":
+                    self._json(200, studio.discover_mcp(**body))
+                elif path == _STUDIO + "pool/gc":
+                    self._json(200, studio.pool_gc(**body))
+                else:
+                    self._solve_job(path, body)
+            else:
+                self.send_error(405)
+
+        def _solve_job(self, path: str, body: dict[str, Any]) -> None:
+            match = re.fullmatch(re.escape(_JOBS) + r"/([^/]+)(?:/(events|cancel))?", path)
+            if match is None:
+                self.send_error(404)
+                return
+            job_id, action = match.groups()
+            if self.command == "POST" and action == "cancel":
+                if body:
+                    raise ValueError("Cancel does not accept parameters")
+                self._json(200, studio.cancel_job(job_id))
+            elif self.command in ("GET", "HEAD") and action is None:
+                self._json(200, studio.get_job(job_id))
+            elif self.command in ("GET", "HEAD") and action == "events":
+                self._sse(job_id)
+            else:
+                self.send_error(405)
+
+        def _sse(self, job_id: str) -> None:
+            cursor = self.headers.get("Last-Event-ID", "0")
+            if not re.fullmatch(r"[0-9]{1,18}", cursor):
+                raise ValueError("Invalid Last-Event-ID")
+            events = studio.subscribe_events(job_id, after=int(cursor), heartbeat=_HEARTBEAT)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            for sequence, event in events:
+                if event is None:
+                    self.wfile.write(b": heartbeat\n\n")
+                else:
+                    self.wfile.write(f"id: {sequence}\ndata: ".encode() + _json_bytes(event) + b"\n\n")
+                self.wfile.flush()
+            self.wfile.write(b"event: done\ndata: " + _json_bytes(studio.get_job(job_id)) + b"\n\n")
+            self.wfile.flush()
+
+    server = _DesktopServer(host, port, Handler, studio)
+    studio._auth_token = auth_token or ""
+    return server
+
+
+def serve_desktop(
+    runs_dir: str | Path = "runs", *, repo: str | Path = ".", host: str = "127.0.0.1",
+    port: int = 0, auth_token: str | None = None, print_ready_json: bool = False,
+    service: DesktopStudioService | None = None,
+) -> None:
+    """Run the desktop HTTP server until interrupted."""
+    server = create_desktop_server(
+        runs_dir, repo=repo, host=host, port=port, auth_token=auth_token, service=service,
+    )
+    previous: dict[signal.Signals, Any] = {}
+    stopper: Thread | None = None
+
+    def stop(signum: int, frame: FrameType | None) -> None:
+        nonlocal stopper
+        if stopper is None:
+            stopper = Thread(target=server.shutdown, name="desktop-http-shutdown")
+            stopper.start()
+
+    try:
+        if current_thread() is main_thread():
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                previous[signum] = signal.signal(signum, stop)
+        url_host = "[::1]" if host == "::1" else "127.0.0.1"
+        url = f"http://{url_host}:{server.server_port}"
+        if print_ready_json:
+            print(json.dumps({
+                "url": url, "host": host, "port": server.server_port, "pid": os.getpid(),
+            }), flush=True)
+        else:
+            print(f"Desktop {url}", flush=True)
+        server.serve_forever(poll_interval=0.1)
+    finally:
+        # Keep signal handlers installed through cancellation and resource cleanup.
+        try:
+            server.server_close()
+        finally:
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)

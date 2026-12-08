@@ -19,6 +19,8 @@ from harness.ci import CIHealer, GitHubClient, HealReport, HealRequest, WebhookC
 from harness.ci.github_client import _validate_repo
 from harness.config import HarnessConfig
 from harness.dashboard import export_dashboard, serve_dashboard
+from harness.desktop import serve_desktop
+from harness.desktop.server import LOOPBACK_HOSTS
 from harness.eval.selector import source_candidate
 from harness.events.stream import EventStream, JsonlTrajectoryLogger
 from harness.llm.client import OpenAICompatibleClient
@@ -115,6 +117,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--max-trajectories", type=int, default=30)
     p_export.add_argument("--out", type=Path, required=True)
     p_export.add_argument("--json", action="store_true", help="Output JSON")
+
+    desktop = sub.add_parser("desktop", help="Serve the local desktop workbench")
+    desktop_sub = desktop.add_subparsers(dest="desktop_command", required=True)
+    p_desktop = desktop_sub.add_parser("serve", help="Start the local desktop backend")
+    p_desktop.add_argument("--host", choices=LOOPBACK_HOSTS, default="127.0.0.1")
+    p_desktop.add_argument("--port", type=int, default=0)
+    p_desktop.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    p_desktop.add_argument("--repo", type=Path, default=Path("."))
+    p_desktop.add_argument("--token-env", default="HARNESS_DESKTOP_TOKEN")
+    p_desktop.add_argument("--print-ready-json", action="store_true")
 
     ci = sub.add_parser("ci", help="Heal failed CI runs or receive GitHub webhooks")
     ci_sub = ci.add_subparsers(dest="ci_command", required=True)
@@ -541,6 +553,25 @@ def _run_ci(args: argparse.Namespace) -> int:
         return 2
 
 
+def _run_desktop(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    if not 0 <= args.port <= 65535:
+        parser.error("--port must be between 0 and 65535")
+    if not args.token_env or "=" in args.token_env or "\0" in args.token_env:
+        parser.error("--token-env must be a valid environment variable name")
+    try:
+        serve_desktop(
+            args.runs_dir, repo=args.repo, host=args.host, port=args.port,
+            auth_token=os.getenv(args.token_env), print_ready_json=args.print_ready_json,
+        )
+    except ValueError:
+        print("Desktop error: invalid repository directory or configuration.", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"Desktop error: could not start the server (errno {exc.errno}).", file=sys.stderr)
+        return 2
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -558,6 +589,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_pool_gc(args)
     if args.command == "dashboard":
         return _run_dashboard(args, parser)
+    if args.command == "desktop":
+        return _run_desktop(args, parser)
     if args.command == "ci":
         return _run_ci(args)
     return 1
