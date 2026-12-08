@@ -26,6 +26,8 @@ LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 _MAX_BODY = 256 * 1024
 _STUDIO = "/api/studio/"
 _JOBS = _STUDIO + "solve/jobs"
+_SETTINGS = _STUDIO + "settings"
+_SETTINGS_TEST = _SETTINGS + "/test"
 _HEARTBEAT = 10.0
 
 
@@ -158,11 +160,11 @@ def create_desktop_server(
                 if origins and (len(origins) != 1 or origins[0] not in local_origins):
                     raise _RequestError(403, "Expected a local request origin")
 
-        def _authenticate(self) -> None:
-            if token:
+        def _authenticate(self, *, required: bool) -> None:
+            if token or required:
                 headers = self.headers.get_all("X-Harness-Token", [])
                 candidate = headers[0].encode("utf-8") if len(headers) == 1 else b""
-                if not hmac.compare_digest(candidate, token):
+                if not token or not hmac.compare_digest(candidate, token):
                     raise _RequestError(401, "Invalid or missing X-Harness-Token")
 
         def _body(self) -> dict[str, Any]:
@@ -199,7 +201,7 @@ def create_desktop_server(
                 self._check_host()
                 is_studio = path.startswith(_STUDIO)
                 if is_studio:
-                    self._authenticate()
+                    self._authenticate(required=path in (_SETTINGS, _SETTINGS_TEST))
                 body = self._body() if self.command == "POST" else {}
                 if is_studio:
                     self._studio(path, query, body)
@@ -285,6 +287,8 @@ def create_desktop_server(
             if self.command in ("GET", "HEAD"):
                 if path == _STUDIO + "status":
                     self._json(200, studio.status())
+                elif path == _SETTINGS:
+                    self._json(200, studio.get_settings())
                 elif path == _JOBS:
                     self._json(200, {"jobs": studio.list_jobs()})
                 elif path == _STUDIO + "pool/status":
@@ -304,10 +308,15 @@ def create_desktop_server(
             elif self.command == "POST":
                 if path == _STUDIO + "solve/start":
                     if any(key in body and body[key] is None for key in (
-                        "repo", "max_steps", "max_cost_usd",
+                        "repo", "max_steps", "max_cost_usd", "thinking", "with_compaction",
+                        "with_loop_recovery",
                     )):
-                        raise ValueError("repo, max_steps, and max_cost_usd cannot be null")
+                        raise ValueError("Solve parameters must be omitted or have a value")
                     self._json(202, studio.start_solve(**body))
+                elif path == _SETTINGS:
+                    self._json(200, studio.update_settings(body))
+                elif path == _SETTINGS_TEST:
+                    self._json(200, studio.test_llm_connection(body))
                 elif path == _STUDIO + "mcp/discover":
                     self._json(200, studio.discover_mcp(**body))
                 elif path == _STUDIO + "pool/gc":

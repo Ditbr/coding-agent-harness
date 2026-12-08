@@ -6,28 +6,36 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
-from collections import Counter
+import tempfile
+import time
+from collections import ChainMap, Counter
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import Future
 from contextlib import ExitStack, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from pathlib import Path
-from threading import Condition, Thread
+from threading import BoundedSemaphore, Condition, Thread
 from threading import Event as StopEvent
 from typing import Any
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import uuid4
 
 from harness import __version__
 from harness.agent.controller import AgentController
 from harness.agent.explorer import READ_TOOLS
-from harness.config import HarnessConfig, LLMConfig, parse_api_keys, usd_to_cny_rate
+from harness.config import HarnessConfig, parse_api_keys
 from harness.events.schema import Event, EventType, Observation, utc_now_iso
 from harness.events.stream import EventStream, JsonlTrajectoryLogger
 from harness.llm.client import LLMClient, LLMResponse, OpenAICompatibleClient
 from harness.mcp import MCPProtocolError, MCPToolManager, MCPTransportError, load_mcp_config
 from harness.mcp.config import MCPServerConfig, render_client_config, render_codex_toml_config
+from harness.mcp.protocol import parse_json
 from harness.runtime.health import TunnelHealthMonitor, ZombieReaper
 from harness.runtime.local import LocalWorkspaceRuntime
 from harness.tools.aci import build_default_tool_registry
@@ -91,6 +99,7 @@ def _url_secrets(url: str) -> Iterator[str]:
                 yield credential
                 yield unquote(credential)
         yield from (value for _, value in parse_qsl(parts.query))
+        yield from (parameter.partition("=")[2] for parameter in parts.query.split("&"))
 
 
 def _mcp_secrets(configs: Iterable[MCPServerConfig]) -> Iterator[str]:
@@ -109,8 +118,9 @@ def _mcp_secrets(configs: Iterable[MCPServerConfig]) -> Iterator[str]:
 
 class _Redactor:
     def __init__(self, secrets: Iterable[str]) -> None:
+        self.secrets = tuple(dict.fromkeys(secret for secret in secrets if secret))
         variants = {
-            variant for secret in secrets if secret
+            variant for secret in self.secrets
             for variant in (secret, quote(secret, safe="", errors="surrogatepass"),
                             quote_plus(secret, errors="surrogatepass"), *(
                 json.dumps(secret, ensure_ascii=ascii_only)[1:-1] for ascii_only in (True, False)
@@ -143,6 +153,7 @@ class _Job:
     task: str
     rate: float
     redactor: _Redactor
+    model: str
     stop: StopEvent = field(default_factory=StopEvent)
     events: list[dict[str, Any]] = field(default_factory=list)
     status: str = "running"
@@ -162,6 +173,7 @@ class _Job:
             "job_id": self.id,
             "repo": self.redactor.text(str(self.repo)),
             "task": self.redactor.text(self.task),
+            "model": self.redactor.text(self.model),
             "status": self.status,
             "created_at": self.created_at,
             "finished_at": self.finished_at,
@@ -209,12 +221,359 @@ def _default_llm(config: HarnessConfig) -> LLMClient:
     return OpenAICompatibleClient(config.llm)
 
 
+_MODEL_PRESETS = (
+    "deepseek-flash", "deepseek-chat", "glm-5.3-flash", "qwen3.8-reasoner",
+    "gpt-5.2-codex", "claude-sonnet-4-6",
+)
+_RATE_FIELDS = (
+    "input_cost_per_1m", "cached_input_cost_per_1m", "output_cost_per_1m",
+)
+_SETTINGS_LIMIT = 256 * 1024
+_PROBE_LIMIT = 64 * 1024
+_PROBE_TIMEOUT = 15
+Probe = Callable[[str, str, int], tuple[int, bytes]]
+
+
+def _string(value: Any, field: str, *, empty: bool = False) -> str:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if (stripped or empty) and not any(
+            ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF for char in value
+        ):
+            return stripped
+    raise ValueError(f"{field} must be a valid {'string' if empty else 'nonempty string'}")
+
+
+def _api_key(value: Any, field: str) -> str:
+    if isinstance(value, str) and not value.strip():
+        return ""
+    key = _string(value, field)
+    if not key.isascii() or any(char.isspace() for char in key):
+        raise ValueError(f"{field} must contain valid API keys")
+    return key
+
+
+def _api_keys(value: Any) -> list[str]:
+    if isinstance(value, str):
+        value = re.split(r"[,\r\n]", value)
+    if isinstance(value, list):
+        return list(dict.fromkeys(key for item in value if (key := _api_key(item, "api_keys"))))
+    raise ValueError("api_keys must be a string or an array of strings")
+
+
+def _base_url(value: Any) -> str:
+    try:
+        url = _string(value, "base_url")
+        parts = urlsplit(url)
+        hostname = parts.hostname
+        port = parts.port
+        authority = r"\[[^\]]+\](?::[0-9]+)?" if "[" in parts.netloc else r"[^:]+(?::[0-9]+)?"
+        if (parts.scheme in ("http", "https") and hostname and parts.username is None
+                and parts.password is None and port != 0 and "#" not in url
+                and not re.search(r"[\s\\]|%(?![0-9a-fA-F]{2})", url)
+                and re.fullmatch(authority, parts.netloc)
+                and (":" in hostname or re.fullmatch(
+                    r"[a-zA-Z0-9_.-]+", hostname.encode("idna").decode(),
+                ))):
+            return url
+    except ValueError:
+        pass
+    raise ValueError("base_url must be a valid HTTP(S) URL without credentials or a fragment")
+
+
+def _number(
+    value: Any, field: str, lower: float, upper: float = math.inf, *,
+    integer: bool = False, exclusive: bool = False,
+) -> int | float:
+    valid_type = type(value) is int if integer else type(value) in (int, float)
+    try:
+        if (valid_type and isinstance(value, (int, float)) and math.isfinite(value)
+                and lower <= value <= upper and (not exclusive or value > lower)):
+            return value
+    except OverflowError:
+        pass
+    raise ValueError(f"{field} must be a finite {'integer' if integer else 'number'} in range")
+
+
+def _boolean(value: Any, field: str) -> bool:
+    if type(value) is not bool:
+        raise ValueError(f"{field} must be a boolean")
+    return value
+
+
+def _choice(value: Any, field: str, choices: tuple[str, ...]) -> str:
+    if isinstance(value, str) and value in choices:
+        return value
+    raise ValueError(f"{field} must be one of {choices}")
+
+
+_SETTING_FIELDS: dict[str, dict[str, Callable[[Any], Any]]] = {
+    "llm": {
+        "base_url": _base_url,
+        "model": lambda v: _string(v, "model"),
+        "temperature": lambda v: _number(v, "temperature", 0, 2),
+        "max_tokens": lambda v: _number(v, "max_tokens", 64, 200_000, integer=True),
+        "timeout_seconds": lambda v: _number(v, "timeout_seconds", 5, 600, integer=True),
+        "thinking": lambda v: _choice(v, "thinking", ("", "disabled", "enabled")),
+        "api_key": lambda v: _api_key(v, "api_key"),
+        "api_keys": _api_keys,
+        "usd_to_cny": lambda v: _number(v, "usd_to_cny", 0, exclusive=True),
+        "input_cost_per_1m_cny": lambda v: _number(v, "input_cost_per_1m_cny", 0),
+        "cached_input_cost_per_1m_cny": lambda v: _number(v, "cached_input_cost_per_1m_cny", 0),
+        "output_cost_per_1m_cny": lambda v: _number(v, "output_cost_per_1m_cny", 0),
+    },
+    "harness": {
+        "max_steps": lambda v: _number(v, "max_steps", 1, 100, integer=True),
+        "max_cost_usd": lambda v: _number(v, "max_cost_usd", 0, exclusive=True),
+        "max_consecutive_duplicates": lambda v: _number(v, "max_consecutive_duplicates", 1, integer=True),
+        "recover_tool_loops": lambda v: _boolean(v, "recover_tool_loops"),
+    },
+    "context": {
+        "keep_recent_observations": lambda v: _number(v, "keep_recent_observations", 0, integer=True),
+        "mask_threshold_chars": lambda v: _number(v, "mask_threshold_chars", 0, integer=True),
+        "compaction_trigger_tokens": lambda v: _number(v, "compaction_trigger_tokens", 1000, integer=True),
+        "repo_map_max_tokens": lambda v: _number(v, "repo_map_max_tokens", 100, 20_000, integer=True),
+        "auto_compact": lambda v: _boolean(v, "auto_compact"),
+    },
+    "sandbox": {
+        "backend": lambda v: _choice(v, "backend", ("local", "docker")),
+        "docker_image": lambda v: _string(v, "docker_image"),
+        "memory_limit": lambda v: _string(v, "memory_limit"),
+        "cpu_cores": lambda v: _number(v, "cpu_cores", 0, exclusive=True),
+        "pids_limit": lambda v: _number(v, "pids_limit", 1, integer=True),
+        "cmd_timeout_seconds": lambda v: _number(v, "cmd_timeout_seconds", 1, integer=True),
+        "max_output_chars": lambda v: _number(v, "max_output_chars", 1, integer=True),
+        "pipefail": lambda v: _boolean(v, "pipefail"),
+        "docker_context": lambda v: _string(v, "docker_context", empty=True),
+    },
+}
+
+
+def _dotenv(repo: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    try:
+        with (repo / ".env").open(encoding="utf-8-sig") as source:
+            for line in source:
+                match = re.fullmatch(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z_0-9]*)\s*=\s*(.*?)\s*", line)
+                if not match:
+                    continue
+                name, raw = match.groups()
+                quoted = re.fullmatch(r"""(['"])(.*?)\1\s*(?:#.*)?""", raw)
+                values[name] = quoted[2] if quoted else re.split(r"(?:^|\s+)#", raw, 1)[0].rstrip()
+    except FileNotFoundError:
+        pass
+    except (OSError, UnicodeError):
+        raise ValueError("Unable to read desktop environment defaults") from None
+    return values
+
+
+def _env_fields(env: ChainMap[str, str], section: str, defaults: Any) -> dict[str, Any]:
+    values: dict[str, Any] = {}
+    prefix = "HARNESS" if section == "context" else section.upper()
+    for name in _SETTING_FIELDS[section]:
+        if not hasattr(defaults, name):
+            continue
+        default = getattr(defaults, name)
+        env_name = "SANDBOX_CMD_TIMEOUT" if name == "cmd_timeout_seconds" else f"{prefix}_{name.upper()}"
+        if (raw := env.get(env_name)) is None:
+            continue
+        if isinstance(default, bool):
+            values[name] = _choice(raw.lower(), env_name, ("true", "false", "1", "0")) in ("true", "1")
+        elif isinstance(default, tuple):
+            values[name] = parse_api_keys(raw)
+        else:
+            values[name] = type(default)(raw)
+    return values
+
+
+def _merge_settings(
+    env: ChainMap[str, str], overrides: dict[str, dict[str, Any]],
+) -> tuple[HarnessConfig, float, str]:
+    cfg = HarnessConfig()
+    rate = float(overrides.get("llm", {}).get("usd_to_cny", env.get("LLM_USD_TO_CNY", "7.2")))
+    default_rate = float(env.get("LLM_USD_TO_CNY", "7.2"))
+    _number(rate, "usd_to_cny", 0, exclusive=True)
+    _number(default_rate, "LLM_USD_TO_CNY", 0, exclusive=True)
+    for section, defaults in (("harness", cfg), ("llm", cfg.llm),
+                              ("sandbox", cfg.sandbox), ("context", cfg.context)):
+        values = _env_fields(env, section, defaults)
+        saved = overrides.get(section, {})
+        values.update({name: value for name, value in saved.items() if hasattr(defaults, name)})
+        if section == "llm":
+            values["api_keys"] = tuple(values.get("api_keys", ()))
+            for cost in _RATE_FIELDS:
+                usd_name, cny_name = f"{cost}_usd", f"{cost}_cny"
+                if cny_name in saved:
+                    usd_cost = saved[cny_name] / rate
+                elif raw_usd := env.get(f"LLM_{usd_name.upper()}"):
+                    usd_cost = float(raw_usd)
+                elif raw_cny := env.get(f"LLM_{cny_name.upper()}"):
+                    usd_cost = float(raw_cny) / default_rate
+                else:
+                    usd_cost = getattr(defaults, usd_name)
+                _number(usd_cost, usd_name, 0)
+                _number(usd_cost * rate, cny_name, 0)
+                values[usd_name] = usd_cost
+        for name, value in values.items():
+            setattr(defaults, name, value)
+    if "HARNESS_TRAJECTORIES_DIR" in env:
+        cfg.trajectories_dir = Path(env["HARNESS_TRAJECTORIES_DIR"])
+    docker_context = overrides.get("sandbox", {}).get("docker_context", env.get("DOCKER_CONTEXT", ""))
+    return cfg, rate, docker_context
+
+
+def _settings_file(path: Path) -> Path:
+    path = path.expanduser()
+    path = path.parent.resolve() / path.name
+    if (path.name == ".env" or path.name.startswith(".env.") or ".git" in path.parts
+            or path.is_symlink()):
+        raise ValueError("settings_file must be a dedicated JSON file")
+    git_env = {
+        key: value for key, value in os.environ.items()
+        if key not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"}
+    }
+    for directory in path.parents:
+        if (directory / ".git").exists():
+            try:
+                result = subprocess.run(
+                    ["git", "-C", str(directory), "--literal-pathspecs", "ls-files", "--",
+                     str(path.relative_to(directory))],
+                    capture_output=True, timeout=5, check=True, env=git_env,
+                )
+            except (OSError, subprocess.SubprocessError):
+                raise ValueError("Unable to verify that settings_file is untracked") from None
+            if result.stdout:
+                raise ValueError("settings_file must be untracked")
+    return path
+
+
+def _read_settings(path: Path) -> dict[str, dict[str, Any]]:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return {}
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError("settings_file must be a private regular file with mode 0600")
+        data = source.read(_SETTINGS_LIMIT + 1)
+    try:
+        payload = parse_json(data, _SETTINGS_LIMIT)
+    except (MCPProtocolError, MCPTransportError):
+        raise ValueError("Invalid desktop settings file") from None
+    return _validate_settings(payload, persisted=True)
+
+
+def _write_settings(path: Path, overrides: dict[str, dict[str, Any]]) -> None:
+    data = json.dumps(overrides, allow_nan=False, ensure_ascii=False).encode("utf-8")
+    if len(data) > _SETTINGS_LIMIT:
+        raise ValueError("Saved settings exceed 256 KiB")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=".harness-settings-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as target:
+            os.fchmod(target.fileno(), 0o600)
+            target.write(data)
+            target.flush()
+            os.fsync(target.fileno())
+        os.replace(temp_name, path)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(temp_name)
+
+
+def _validate_settings(payload: Any, *, persisted: bool = False) -> dict[str, dict[str, Any]]:
+    if not isinstance(payload, dict) or payload.keys() - (_SETTING_FIELDS.keys() | ({"reset"} if not persisted else set())):
+        raise ValueError("Unknown settings or invalid settings object")
+    sections = {}
+    if "reset" in payload:
+        _boolean(payload["reset"], "reset")
+    for section, fields in _SETTING_FIELDS.items():
+        if section not in payload:
+            continue
+        values = payload[section]
+        clear_flags = {"clear_api_key", "clear_api_keys"} if section == "llm" and not persisted else set()
+        if not isinstance(values, dict) or values.keys() - (fields.keys() | clear_flags):
+            raise ValueError(f"Unknown fields or invalid object in {section} settings")
+        sections[section] = {
+            name: _boolean(value, name) if name in clear_flags else fields[name](value)
+            for name, value in values.items()
+        }
+    return sections
+
+
+def _validate_public_settings(
+    overrides: dict[str, dict[str, Any]], secrets: tuple[str, ...],
+) -> None:
+    # Keep credentials out of public overrides so rotating a key cannot unmask it.
+    redactor = _Redactor(secrets)
+    for values in overrides.values():
+        for name, value in values.items():
+            if name == "api_key" or not isinstance(value, str):
+                continue
+            public = value
+            if name == "base_url":
+                parts = urlsplit(value)
+                names = [part.partition("=")[0] for part in parts.query.split("&")]
+                public = "\n".join((parts._replace(query="").geturl(), *names))
+            if redactor.text(public) != public:
+                raise ValueError(f"{name} must not contain an API key")
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    # A probe must not forward Authorization to any redirect target.
+    def redirect_request(
+        self, req: Request, fp: Any, code: int, msg: str, headers: Any, newurl: str,
+    ) -> None:
+        return None
+
+
+def _probe_models(url: str, key: str, timeout: int) -> tuple[int, bytes]:
+    request = Request(url, headers={"Authorization": f"Bearer {key}"} if key else {})
+    deadline = time.monotonic() + timeout
+    try:
+        with build_opener(ProxyHandler({}), _NoRedirect()).open(request, timeout=timeout) as response:
+            body = bytearray()
+            while len(body) <= _PROBE_LIMIT:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                chunk = response.read1(_PROBE_LIMIT + 1 - len(body))
+                if not chunk:
+                    break
+                body.extend(chunk)
+            return response.status, bytes(body)
+    except HTTPError as exc:
+        exc.close()
+        raise
+
+
+def _model_found(body: bytes, model: str) -> bool | None:
+    try:
+        payload = parse_json(body, _PROBE_LIMIT)
+    except (MCPProtocolError, MCPTransportError):
+        return None
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+        return None
+    return any(isinstance(item, dict) and item.get("id") == model for item in payload["data"])
+
+
+def _run_docker(
+    context: str, command: list[str], *, capture_output: bool, text: bool,
+    timeout: int, env: dict[str, str],
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        command, capture_output=capture_output, text=text, timeout=timeout, check=False,
+        env={**env, "DOCKER_CONTEXT": context},
+    )
+
+
 class DesktopStudioService:
-    """Manage local Solve jobs, MCP discovery, and Docker maintenance."""
+    """Manage settings, local Solve jobs, MCP discovery, and Docker maintenance."""
 
     def __init__(
         self, repo: str | Path = ".", runs_dir: str | Path = "runs", *,
         llm_factory: Callable[[HarnessConfig], LLMClient] | None = None,
+        settings_path: Path | None = None, probe_fn: Probe | None = None,
     ) -> None:
         self.repo = _local_repo(repo)
         self.runs_dir = Path(runs_dir).expanduser().resolve()
@@ -225,40 +584,183 @@ class DesktopStudioService:
         self._worker: Thread | None = None
         self._closing = False
         self._auth_token = ""
+        self._probe = probe_fn if probe_fn is not None else _probe_models
+        self._probe_slots = BoundedSemaphore(4)
+        self._env = ChainMap(os.environ, _dotenv(self.repo))
+        self._settings_path = _settings_file(settings_path) if settings_path is not None else None
+        if self._settings_path is not None and self._settings_path.is_relative_to(self.runs_dir):
+            raise ValueError("settings_file must be outside the runs directory")
+        self._overrides = _read_settings(self._settings_path) if self._settings_path is not None else {}
+        config, _, _ = _merge_settings(self._env, self._overrides)
+        _validate_public_settings(self._overrides, config.llm.resolved_api_keys())
 
     def _secrets(self) -> tuple[str, ...]:
-        return (
-            self._auth_token,
-            *parse_api_keys(os.getenv("LLM_API_KEY", "")),
-            *parse_api_keys(os.getenv("LLM_API_KEYS", "")),
-            *_url_secrets(os.getenv("LLM_BASE_URL", "")),
-        )
+        with self._changed:
+            llm = self._overrides.get("llm", {})
+            return (
+                self._auth_token, llm.get("api_key", ""), *llm.get("api_keys", ()),
+                *_url_secrets(llm.get("base_url", "")),
+                *(key for env in self._env.maps for key in (
+                    env.get("LLM_API_KEY", "").strip(),
+                    *parse_api_keys(env.get("LLM_API_KEYS", "")),
+                    *_url_secrets(env.get("LLM_BASE_URL", "")),
+                )),
+            )
+
+    def _settings_snapshot(self, cfg: HarnessConfig, rate: float, docker_context: str) -> dict[str, Any]:
+        redactor = _Redactor(self._secrets())
+        keys = cfg.llm.resolved_api_keys()
+        hint = ""
+        if keys:
+            suffix = f"...{keys[0][-4:]}"
+            hint = suffix if len(keys[0]) > 8 and redactor.text(suffix) == suffix else "configured"
+        llm = {
+            "api_key_configured": bool(keys), "api_key_hint": hint, "api_key_count": len(keys),
+            "usd_to_cny": rate,
+            **{f"{cost}_cny": getattr(cfg.llm, f"{cost}_usd") * rate for cost in _RATE_FIELDS},
+        }
+        result: dict[str, Any] = {}
+        for section, values in (("llm", cfg.llm), ("harness", cfg),
+                                ("context", cfg.context), ("sandbox", cfg.sandbox)):
+            result[section] = {
+                name: redactor.clean(getattr(values, name))
+                for name in _SETTING_FIELDS[section]
+                if hasattr(values, name) and name not in ("api_key", "api_keys")
+            }
+        result["llm"].update({key: redactor.clean(value) for key, value in llm.items()})
+        result["sandbox"]["docker_context"] = redactor.text(docker_context)
+        result["model_presets"] = redactor.clean(_MODEL_PRESETS)
+        result["has_saved_overrides"] = bool(self._overrides)
+        return result
+
+    def get_settings(self) -> dict[str, Any]:
+        with self._changed:
+            return self._settings_snapshot(*_merge_settings(self._env, self._overrides))
+
+    def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        updates = _validate_settings(payload)
+        with self._changed:
+            overrides = {} if payload.get("reset") else deepcopy(self._overrides)
+            if not payload.get("reset"):
+                for section, values in updates.items():
+                    saved = overrides.setdefault(section, {})
+                    saved.update({
+                        name: value for name, value in values.items()
+                        if name not in ("clear_api_key", "clear_api_keys", "api_key", "api_keys")
+                    })
+                    if section == "llm":
+                        for key in ("api_key", "api_keys"):
+                            if values.get(f"clear_{key}"):
+                                saved.pop(key, None)
+                            elif values.get(key):
+                                saved[key] = values[key]
+                    if not saved:
+                        del overrides[section]
+            effective = _merge_settings(self._env, overrides)
+            previous_llm = self._overrides.get("llm", {})
+            _validate_public_settings(overrides, (
+                previous_llm.get("api_key", ""), *previous_llm.get("api_keys", ()),
+                *effective[0].llm.resolved_api_keys(),
+            ))
+            if self._settings_path is not None and overrides != self._overrides:
+                _write_settings(_settings_file(self._settings_path), overrides)
+            self._overrides = overrides
+            if self._active is not None:
+                self._active.redactor = _Redactor((*self._active.redactor.secrets, *self._secrets()))
+            return self._settings_snapshot(*effective)
+
+    def _run_probe(self, url: str, key: str, timeout: int) -> tuple[int, bytes]:
+        # DNS and slow response headers can outlast a socket timeout. Bound the caller's
+        # wait and keep stalled probes from accumulating background threads.
+        if not self._probe_slots.acquire(blocking=False):
+            raise RuntimeError("Connection probes are busy")
+        result: Future[tuple[int, bytes]] = Future()
+
+        def run() -> None:
+            try:
+                result.set_result(self._probe(url, key, timeout))
+            except Exception as exc:  # noqa: BLE001 - return probe errors to the waiting handler.
+                result.set_exception(exc)
+            finally:
+                self._probe_slots.release()
+
+        try:
+            Thread(target=run, name="desktop-llm-probe", daemon=True).start()
+        except RuntimeError:
+            self._probe_slots.release()
+            raise
+        return result.result(timeout=timeout)
+
+    def test_llm_connection(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        fields = _SETTING_FIELDS["llm"]
+        if payload is None:
+            payload = {}
+        if not isinstance(payload, dict) or payload.keys() - {"base_url", "model", "api_key", "timeout_seconds"}:
+            raise ValueError("Unknown fields or invalid connection test settings")
+        candidate = {name: fields[name](value) for name, value in payload.items()}
+        with self._changed:
+            config, _, _ = _merge_settings(self._env, self._overrides)
+            llm = config.llm
+            keys = llm.resolved_api_keys()
+            key = candidate.get("api_key") or (keys[0] if keys else "")
+            base_url = _base_url(candidate.get("base_url", llm.base_url))
+            model = candidate.get("model", llm.model)
+            timeout = min(candidate.get("timeout_seconds", llm.timeout_seconds), _PROBE_TIMEOUT)
+            redactor = _Redactor((*self._secrets(), key, *_url_secrets(base_url)))
+        parts = urlsplit(base_url)
+        endpoint = parts._replace(path=f"{parts.path.rstrip('/')}/models").geturl()
+        started = time.monotonic()
+        status_code = None
+        model_found = None
+        ok = False
+        try:
+            status_code, body = self._run_probe(endpoint, key, timeout)
+            ok = 200 <= status_code < 300
+            if ok:
+                model_found = _model_found(body, model)
+            detail = f"HTTP {status_code}"
+        except HTTPError as exc:
+            status_code = exc.code
+            detail = f"HTTP {exc.code}: {exc.reason}"
+            with suppress(OSError):
+                exc.close()
+        except Exception as exc:  # noqa: BLE001 - surface probe failures as sanitized results.
+            reason = exc.reason if isinstance(exc, URLError) else exc
+            detail = "Connection timed out" if isinstance(reason, TimeoutError) else str(reason)
+        return {
+            "ok": ok, "status_code": status_code, "latency_ms": int((time.monotonic() - started) * 1000),
+            "model": redactor.text(model), "model_found": model_found, "detail": redactor.text(detail)[:1000],
+        }
 
     def status(self) -> dict[str, Any]:
-        llm = LLMConfig.from_env()
         config_path = next((
             self.repo / name for name in (".mcp.json", ".mcp.json.example")
             if (self.repo / name).is_file()
         ), None)
         with self._changed:
+            cfg, rate, _ = _merge_settings(self._env, self._overrides)
+            llm = cfg.llm
             active = self._active.snapshot(brief=True) if self._active else None
-        return _Redactor(self._secrets()).mapping({
+            redactor = _Redactor(self._secrets())
+        return redactor.mapping({
             "version": __version__,
             "default_repo": str(self.repo),
             "default_runs_dir": str(self.runs_dir),
             "default_mcp_config": str(config_path) if config_path else None,
             "llm_configured": bool(llm.resolved_api_keys()),
             "llm_model": llm.model,
+            "model": llm.model,
             "llm_base_url": llm.base_url,
-            "usd_to_cny": usd_to_cny_rate(),
+            "usd_to_cny": rate,
             "active_job": active,
         })
 
     def start_solve(
         self, task: str, *, repo: str | Path | None = None, max_steps: int | None = None,
         max_cost_usd: float | None = None, explorer_mode: str | None = None,
-        thinking: str = "", with_repomap_tool: bool = False, with_verification: bool = False,
-        with_compaction: bool = False, with_loop_recovery: bool = False,
+        model: str | None = None, thinking: str | None = None,
+        with_repomap_tool: bool = False, with_verification: bool = False,
+        with_compaction: bool | None = None, with_loop_recovery: bool | None = None,
         mcp_config: str | Path | None = None, mcp_strict: bool = False,
     ) -> dict[str, Any]:
         workspace = _local_repo(self.repo if repo is None else repo)
@@ -266,18 +768,20 @@ class DesktopStudioService:
             raise ValueError("task must be nonempty")
         if explorer_mode not in (None, "preflight", "tool"):
             raise ValueError("explorer_mode must be null, preflight, or tool")
-        if thinking not in ("", "disabled", "enabled"):
+        if thinking not in (None, "", "disabled", "enabled"):
             raise ValueError("thinking must be empty, disabled, or enabled")
-        if any(type(flag) is not bool for flag in (
-            with_repomap_tool, with_verification, with_compaction, with_loop_recovery, mcp_strict,
-        )):
+        if model is not None:
+            model = _string(model, "model")
+        if (any(type(flag) is not bool for flag in (with_repomap_tool, with_verification, mcp_strict))
+                or any(flag is not None and type(flag) is not bool
+                       for flag in (with_compaction, with_loop_recovery))):
             raise ValueError("Solve flags must be booleans")
 
         with self._changed:
             if self._closing or self._active is not None:
                 raise SolveConflictError("Desktop service is shutting down" if self._closing
                                          else "A Solve job is already active")
-            cfg = HarnessConfig.from_env()
+            cfg, rate, _ = _merge_settings(self._env, self._overrides)
             if self._llm_factory is None and not cfg.llm.resolved_api_keys():
                 raise ValueError("LLM_API_KEY is not configured")
             cfg.max_steps = cfg.max_steps if max_steps is None else max_steps
@@ -294,14 +798,19 @@ class DesktopStudioService:
             if not valid_cost:
                 raise ValueError("max_cost_usd must be finite and positive")
 
-            cfg.llm.thinking = thinking
+            if model is not None:
+                cfg.llm.model = model
+            if thinking is not None:
+                cfg.llm.thinking = thinking
             cfg.sandbox.backend = "local"
-            cfg.context.auto_compact = with_compaction
-            cfg.recover_tool_loops = with_loop_recovery
+            if with_compaction is not None:
+                cfg.context.auto_compact = with_compaction
+            if with_loop_recovery is not None:
+                cfg.recover_tool_loops = with_loop_recovery
             configs = _load_mcp(mcp_config) if mcp_config is not None else {}
             redactor = _Redactor((*self._secrets(), *cfg.llm.resolved_api_keys(),
                                   *_mcp_secrets(configs.values())))
-            job = _Job(uuid4().hex, workspace, task, usd_to_cny_rate(), redactor)
+            job = _Job(uuid4().hex, workspace, task, rate, redactor, cfg.llm.model)
             worker = Thread(
                 name=f"desktop-solve-{job.id}", target=self._run_solve, args=(
                     job, cfg, configs, mcp_strict, explorer_mode, with_repomap_tool, with_verification,
@@ -509,8 +1018,14 @@ class DesktopStudioService:
             return redactor.text(render_codex_toml_config(workspace, allow_write=allow_write))
         raise ValueError("format must be json or codex-toml")
 
+    def _pool_options(self) -> dict[str, Any]:
+        with self._changed:
+            _, _, context = _merge_settings(self._env, self._overrides)
+        return {"runner": partial(_run_docker, context)} if context else {}
+
     def pool_status(self) -> dict[str, Any]:
-        monitor = TunnelHealthMonitor(failure_threshold=1, recover_cmd=[])
+        options = self._pool_options()
+        monitor = TunnelHealthMonitor(failure_threshold=1, recover_cmd=[], **options)
         reachable = monitor.probe_once()
         health = monitor.snapshot()
         error = health["last_error"]
@@ -518,7 +1033,7 @@ class DesktopStudioService:
         if reachable:
             try:
                 containers = [
-                    container for container in ZombieReaper().list_managed_containers()
+                    container for container in ZombieReaper(**options).list_managed_containers()
                     if container.labels.get("coding-harness.managed") == "true"
                 ]
             except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
@@ -534,7 +1049,7 @@ class DesktopStudioService:
     def pool_gc(self, *, dry_run: bool = True, max_age: int = 1800) -> dict[str, Any]:
         if type(dry_run) is not bool or type(max_age) is not int or max_age < 0:
             raise ValueError("dry_run must be a boolean and max_age a nonnegative integer")
-        report = ZombieReaper().reap(max_age_seconds=max_age, dry_run=dry_run)
+        report = ZombieReaper(**self._pool_options()).reap(max_age_seconds=max_age, dry_run=dry_run)
         return _Redactor(self._secrets()).mapping(report.to_dict())
 
     def shutdown(self) -> None:

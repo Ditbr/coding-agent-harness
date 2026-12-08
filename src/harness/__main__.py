@@ -19,7 +19,7 @@ from harness.ci import CIHealer, GitHubClient, HealReport, HealRequest, WebhookC
 from harness.ci.github_client import _validate_repo
 from harness.config import HarnessConfig
 from harness.dashboard import export_dashboard, serve_dashboard
-from harness.desktop import serve_desktop
+from harness.desktop import DesktopStudioService, serve_desktop
 from harness.desktop.server import LOOPBACK_HOSTS
 from harness.eval.selector import source_candidate
 from harness.events.stream import EventStream, JsonlTrajectoryLogger
@@ -125,6 +125,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_desktop.add_argument("--port", type=int, default=0)
     p_desktop.add_argument("--runs-dir", type=Path, default=Path("runs"))
     p_desktop.add_argument("--repo", type=Path, default=Path("."))
+    p_desktop.add_argument("--settings-file", type=Path, help="Private JSON file for desktop settings")
     p_desktop.add_argument("--token-env", default="HARNESS_DESKTOP_TOKEN")
     p_desktop.add_argument("--print-ready-json", action="store_true")
 
@@ -559,9 +560,10 @@ def _run_desktop(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
     if not args.token_env or "=" in args.token_env or "\0" in args.token_env:
         parser.error("--token-env must be a valid environment variable name")
     try:
+        service = DesktopStudioService(args.repo, args.runs_dir, settings_path=args.settings_file)
         serve_desktop(
             args.runs_dir, repo=args.repo, host=args.host, port=args.port,
-            auth_token=os.getenv(args.token_env), print_ready_json=args.print_ready_json,
+            auth_token=os.getenv(args.token_env), print_ready_json=args.print_ready_json, service=service,
         )
     except ValueError:
         print("Desktop error: invalid repository directory or configuration.", file=sys.stderr)
