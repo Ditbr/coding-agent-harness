@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-src http://127.0.0.1:*; base-uri 'none'; form-action 'none'">
+  <title>Coding Agent Harness</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="brand-icon" aria-hidden="true">&gt;_</span>
+      <div>Coding Agent<br>Harness</div>
+    </div>
+    <nav id="tabs" role="tablist" aria-label="工作台" aria-orientation="vertical">
+      <button id="tab-solve" type="button" role="tab" aria-selected="true" aria-controls="solve" data-panel="solve">Solve Studio</button>
+      <button id="tab-dashboard" type="button" role="tab" aria-selected="false" aria-controls="dashboard" data-panel="dashboard" tabindex="-1">Dashboard</button>
+      <button id="tab-mcp" type="button" role="tab" aria-selected="false" aria-controls="mcp" data-panel="mcp" tabindex="-1">MCP Hub</button>
+      <button id="tab-pool" type="button" role="tab" aria-selected="false" aria-controls="pool" data-panel="pool" tabindex="-1">Sandbox Pool</button>
+    </nav>
+    <div id="connection" class="connection" role="status">正在连接 Harness</div>
+  </aside>
+
+  <main>
+    <section id="solve" class="panel" role="tabpanel" aria-labelledby="tab-solve">
+      <header class="panel-header"><h1>Solve Studio</h1></header>
+      <dl class="metrics">
+        <div><dt>状态</dt><dd id="job-state">空闲</dd></div>
+        <div><dt>步数</dt><dd id="job-steps">0</dd></div>
+        <div><dt>Prompt Cache</dt><dd id="job-cache">—</dd></div>
+        <div><dt>费用 CNY</dt><dd id="job-cost">¥0.0000</dd></div>
+      </dl>
+      <form id="solve-form" class="card form-stack">
+        <div class="field">
+          <label for="workspace">仓库路径</label>
+          <div class="field-actions">
+            <input id="workspace" placeholder="输入工作区目录" spellcheck="false">
+            <button id="choose-workspace" type="button">选择目录</button>
+            <button id="apply-workspace" type="button">切换工作区</button>
+          </div>
+        </div>
+        <label class="field">任务描述
+          <textarea id="task" rows="3" required placeholder="描述要修复的问题、相关文件或期望结果"></textarea>
+        </label>
+        <div class="options">
+          <label class="check"><input id="repomap" type="checkbox"> RepoMap Tool</label>
+          <label class="check"><input id="explorer" type="checkbox"> Preflight Explorer</label>
+          <label class="check"><input id="verification" type="checkbox"> Verification Gate</label>
+          <label class="check"><input id="compaction" type="checkbox"> Auto Compaction</label>
+        </div>
+        <div class="options limits">
+          <label class="field">Thinking
+            <select id="thinking"><option value="">默认</option><option value="enabled">开启</option><option value="disabled">关闭</option></select>
+          </label>
+          <label class="field">Max Steps
+            <input id="max-steps" type="number" min="1" max="100" step="1" placeholder="后端默认">
+          </label>
+          <label class="field">Max Cost (USD)
+            <input id="max-cost" type="number" min="0" step="any" placeholder="后端默认">
+          </label>
+        </div>
+        <div class="field">
+          <label for="solve-mcp">.mcp.json（可选）</label>
+          <div class="field-actions">
+            <input id="solve-mcp" spellcheck="false" placeholder="输入路径或选择配置文件">
+            <button id="choose-solve-mcp" type="button">选择文件</button>
+            <label class="check"><input id="solve-strict" type="checkbox"> Strict</label>
+          </div>
+        </div>
+        <div class="actions">
+          <button id="start" class="primary" type="submit">开始修复</button>
+          <button id="stop" type="button" disabled>停止</button>
+          <span id="solve-message" class="message" role="status"></span>
+        </div>
+      </form>
+      <section class="card output" aria-labelledby="output-title">
+        <header class="section-header">
+          <h2 id="output-title">运行记录</h2>
+          <div class="segmented" aria-label="运行记录视图">
+            <button type="button" id="show-events" aria-pressed="true" aria-controls="events">事件流</button>
+            <button type="button" id="show-diff" aria-pressed="false" aria-controls="diff">Git Diff</button>
+          </div>
+        </header>
+        <div id="events" class="events" role="log" aria-label="Solve 事件" tabindex="0"><p class="empty">开始修复后，事件会在这里实时显示。</p></div>
+        <pre id="diff" class="diff" tabindex="0" hidden>暂无 Git Diff。</pre>
+      </section>
+    </section>
+
+    <section id="dashboard" class="panel dashboard" role="tabpanel" aria-labelledby="tab-dashboard" hidden>
+      <header class="panel-header">
+        <h1>Dashboard</h1>
+        <button id="refresh-dashboard" type="button">刷新</button>
+      </header>
+      <p id="dashboard-message" class="message" role="status"></p>
+      <iframe id="dashboard-frame" title="Harness Dashboard" sandbox="allow-scripts allow-same-origin" referrerpolicy="no-referrer" hidden></iframe>
+    </section>
+
+    <section id="mcp" class="panel" role="tabpanel" aria-labelledby="tab-mcp" hidden>
+      <header class="panel-header"><h1>MCP Hub</h1></header>
+      <form id="discover-form" class="card form-stack">
+        <label for="hub-config">.mcp.json 配置</label>
+        <div class="field-actions">
+          <input id="hub-config" spellcheck="false" placeholder="输入路径或选择配置文件" required>
+          <button id="choose-hub-mcp" type="button">选择文件</button>
+          <label class="check"><input id="hub-strict" type="checkbox"> Strict</label>
+          <button id="discover" class="primary" type="submit">发现工具</button>
+        </div>
+        <p id="discover-message" class="message" role="status"></p>
+        <pre id="discover-errors" class="details" hidden></pre>
+        <div class="table-wrap">
+          <table><thead><tr><th scope="col">工具</th><th scope="col">说明</th><th scope="col">参数</th></tr></thead><tbody id="tools"></tbody></table>
+        </div>
+      </form>
+      <section class="card form-stack" aria-labelledby="config-title">
+        <h2 id="config-title">客户端配置</h2>
+        <div class="options">
+          <label class="field">工具权限
+            <select id="client-access"><option value="false">只读</option><option value="true">可写</option></select>
+          </label>
+          <label class="field">配置格式
+            <select id="client-format"><option value="json">JSON</option><option value="codex-toml">Codex TOML</option></select>
+          </label>
+          <button id="copy-config" type="button" disabled>复制配置</button>
+        </div>
+        <p id="config-message" class="message" role="status"></p>
+        <pre id="client-config" class="details" tabindex="0"></pre>
+      </section>
+    </section>
+
+    <section id="pool" class="panel" role="tabpanel" aria-labelledby="tab-pool" hidden>
+      <header class="panel-header">
+        <h1>Sandbox Pool</h1>
+        <button id="refresh-pool" type="button">刷新 Docker 状态</button>
+      </header>
+      <section class="card form-stack" aria-labelledby="container-title">
+        <h2 id="container-title">受管容器</h2>
+        <p id="pool-status" class="message" role="status">正在等待 Docker 健康检查。</p>
+        <div class="table-wrap">
+          <table><thead><tr><th scope="col">容器</th><th scope="col">ID</th><th scope="col">状态</th><th scope="col">详情</th><th scope="col">创建时间</th></tr></thead><tbody id="containers"></tbody></table>
+        </div>
+      </section>
+      <form id="gc-form" class="card form-stack">
+        <h2>垃圾回收</h2>
+        <div class="options">
+          <label class="field">max-age（秒）
+            <input id="max-age" type="number" value="1800" min="0" step="1" required>
+          </label>
+          <button id="preview-gc" type="submit" value="preview">Dry-run 预览</button>
+          <button id="execute-gc" class="danger" type="submit" value="execute">执行 GC</button>
+        </div>
+        <p id="gc-message" class="message" role="status"></p>
+        <pre id="gc-result" class="details" hidden></pre>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

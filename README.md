@@ -220,10 +220,28 @@ Harness 可通过 stdio 将仓库工具提供给 Claude Desktop、Cursor、Antig
 
 用 `mcp config-example` 生成客户端配置，或基于 `.mcp.json.example` 编写供 Harness 加载的 `.mcp.json`。
 
+## 独立桌面工作台（Electron 跨平台）
+
+桌面应用启动本地 Harness 后端，提供四个工作台：
+
+- **Solve Studio** 发起或停止修复，实时查看事件、步数、缓存、费用与 Git Diff。
+- **Dashboard** 浏览工作区的 Run 总览、对比与轨迹回放。
+- **MCP Hub** 发现已配置的 MCP 工具，生成并复制客户端配置。
+- **Sandbox Pool** 查看 Docker 及受管容器状态，预览或执行垃圾回收。
+
+安装 Harness CLI 和桌面依赖后，从仓库根目录运行。桌面应用会自动启动第一条命令对应的后端，也可用它单独调试后端。
+
+```bash
+coding-harness desktop serve
+npm --prefix desktop start
+npm --prefix desktop run dist
+```
+
 ## 文档导航
 
 | 文档 | 内容 |
 | --- | --- |
+| [桌面工作台指南](docs/desktop-guide.md) | 工作区、四个工作台、跨平台打包与安全边界 |
 | [MCP 配置指南](docs/mcp-guide.md) | 客户端接入、外部工具挂载、安全边界与实跑命令 |
 | [技术白皮书](docs/architecture-and-benchmark-report.md) | 系统架构、五个反转案例、离线评测、性能与 CI 复现 |
 | [面试 8+2 深挖实证库](docs/interview-prep-evidence.md) | 十题的设计取舍、实测对照、源码定位与追问 |
