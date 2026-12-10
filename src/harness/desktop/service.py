@@ -2,48 +2,373 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import math
 import os
 import re
+import selectors
+import shlex
+import shutil
+import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
-from collections import ChainMap, Counter
-from collections.abc import Callable, Iterable, Iterator
+from _thread import LockType
+from collections import ChainMap, Counter, deque
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from threading import BoundedSemaphore, Condition, Thread
+from threading import BoundedSemaphore, Condition, Lock, Thread, current_thread
 from threading import Event as StopEvent
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from harness import __version__
 from harness.agent.controller import AgentController
 from harness.agent.explorer import READ_TOOLS
-from harness.config import HarnessConfig, parse_api_keys
+from harness.config import HarnessConfig, SandboxConfig, parse_api_keys
 from harness.events.schema import Event, EventType, Observation, utc_now_iso
 from harness.events.stream import EventStream, JsonlTrajectoryLogger
 from harness.llm.client import LLMClient, LLMResponse, OpenAICompatibleClient
 from harness.mcp import MCPProtocolError, MCPToolManager, MCPTransportError, load_mcp_config
 from harness.mcp.config import MCPServerConfig, render_client_config, render_codex_toml_config
 from harness.mcp.protocol import parse_json
+from harness.runtime.base import CommandResult, SearchResult, truncate_head_tail
 from harness.runtime.health import TunnelHealthMonitor, ZombieReaper
 from harness.runtime.local import LocalWorkspaceRuntime
+from harness.runtime.search import search_files, workspace_files
 from harness.tools.aci import build_default_tool_registry
 from harness.tools.registry import ToolRegistry, ToolSpec
 
 
 class SolveConflictError(RuntimeError):
-    """The service already has a Solve with exclusive access to the workspace."""
+    """The service cannot accept another operation right now."""
+
+
+_FILE_LIMIT = 512 * 1024
+_OUTPUT_LIMIT = 128 * 1024
+_SEARCH_LIMIT = 200
+_SEARCH_SKIP = {"node_modules", "__pycache__", ".venv"}
+_SECRET_ENV_NAME = re.compile(r"(?:KEY|TOKEN|SECRET|PASSWORD|AUTH)", re.IGNORECASE)
+_DIFF_INTERVAL = 1.0
+_FINISHED_JOB_LIMIT = 50
+_JOB_EVENT_LIMIT = 2000
+_DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+
+def _protected_name(name: str, *, dotenv: bool = False) -> bool:
+    name = name.casefold()
+    return name == ".git" or (dotenv and name.startswith(".env"))
+
+
+def _clean_subprocess_env(environment: Mapping[str, str]) -> dict[str, str]:
+    return {
+        name: value for name, value in environment.items()
+        if name != "HARNESS_DESKTOP_TOKEN" and not (value and _SECRET_ENV_NAME.search(name))
+    }
+
+
+def _workspace_parts(
+    value: str, *, base: tuple[str, ...] = (), dotenv: bool = False, root: bool = True,
+    allow_parent: bool = False,
+) -> tuple[str, ...]:
+    if not isinstance(value, str) or value.startswith("/") or "\\" in value or "\0" in value:
+        raise ValueError("Expected a relative workspace path")
+    parts = list(base)
+    for part in Path(value).parts:
+        if part == "..":
+            if not allow_parent or not parts:
+                raise ValueError("Path escapes the workspace")
+            parts.pop()
+        elif _protected_name(part, dotenv=dotenv):
+            raise ValueError("Path is protected")
+        else:
+            parts.append(part)
+    if not parts and not root:
+        raise ValueError("Operation requires a path below the workspace root")
+    return tuple(parts)
+
+
+def _rename_exclusive(src_fd: int, src: str, dst_fd: int, dst: str) -> None:
+    # A separate existence check cannot prevent an external writer from racing the rename.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        rename = libc.renameatx_np
+        flag = 0x00000004  # RENAME_EXCL
+    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        rename = libc.renameat2
+        flag = 1  # RENAME_NOREPLACE
+    else:
+        raise ValueError("Exclusive workspace rename is unavailable")
+    if rename(src_fd, os.fsencode(src), dst_fd, os.fsencode(dst), flag) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def _workspace_stat(
+    fd: int, name: str, *, allow_directory: bool = True,
+) -> os.stat_result:
+    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if stat.S_ISREG(info.st_mode) or (allow_directory and stat.S_ISDIR(info.st_mode)):
+        return info
+    raise ValueError("Expected a regular workspace file or directory")
+
+
+def _workspace_tree(fd: int, name: str) -> Iterator[tuple[int, str, bool]]:
+    """Visit a subtree in postorder without following symlinks."""
+    directories: list[tuple[int, str, Iterator[str]]] = []
+
+    def descend(parent: int, child: str) -> None:
+        directory = os.open(child, _DIRECTORY_FLAGS, dir_fd=parent)
+        try:
+            directories.append((directory, child, iter(os.listdir(directory))))
+        except BaseException:
+            os.close(directory)
+            raise
+
+    try:
+        descend(fd, name)
+        while directories:
+            directory, child, entries = directories[-1]
+            entry = next(entries, None)
+            if entry is None:
+                directories.pop()
+                os.close(directory)
+                parent = directories[-1][0] if directories else fd
+                yield parent, child, True
+            elif _protected_name(entry, dotenv=True):
+                raise ValueError("Directory contains a protected path")
+            elif stat.S_ISDIR(os.stat(entry, dir_fd=directory, follow_symlinks=False).st_mode):
+                descend(directory, entry)
+            else:
+                yield directory, entry, False
+    finally:
+        for directory, _, _ in reversed(directories):
+            os.close(directory)
+
+
+@dataclass(slots=True)
+class _TerminalRun:
+    secrets: set[str]
+    id: str = field(default_factory=lambda: uuid4().hex)
+    stop: StopEvent = field(default_factory=StopEvent)
+    done: StopEvent = field(default_factory=StopEvent)
+
+
+_MAC_TERMINAL_PROFILE = """
+(version 1)
+(deny default)
+(allow process-exec process-fork sysctl-read file-read-metadata)
+(allow file-read-data
+  (literal "/" "/dev/null" "/dev/zero" "/dev/urandom")
+  (subpath "/System" "/usr/lib" "/usr/share" "/usr/bin" "/bin" "/private/var/db/dyld")
+  (subpath (param "WORKSPACE")))
+(allow file-write* (literal "/dev/null") (subpath (param "WORKSPACE")))
+"""
+
+
+def _terminal_argv(repo: Path, directory: Path, command: str) -> list[str]:
+    shell = ["/bin/sh", "-c", command]
+    if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
+        # Recheck the physical cwd after spawn, before evaluating the user's command.
+        guard = (
+            'actual=$(pwd -P) || exit 125; '
+            'case "$actual" in "$1"|"$1"/*) exec /bin/sh -c "$2";; '
+            '*) printf "%s\\n" "Terminal working directory is outside the workspace" >&2; exit 125;; '
+            'esac'
+        )
+        return ["/usr/bin/sandbox-exec", "-D", f"WORKSPACE={repo}",
+                "-p", _MAC_TERMINAL_PROFILE, "/bin/sh", "-c", guard, "sh", str(repo), command]
+    if sys.platform.startswith("linux") and (bwrap := shutil.which("bwrap", path=os.defpath)):
+        mounts = [part for path in ("/usr", "/bin", "/lib", "/lib64")
+                  if Path(path).exists() for part in ("--ro-bind", path, path)]
+        return [bwrap, "--unshare-all", "--die-with-parent", "--dev", "/dev", *mounts,
+                "--bind", str(repo), str(repo), "--chdir", str(directory), "--", *shell]
+    raise ValueError("Terminal workspace sandbox is unavailable")
+
+
+def _standalone_cd(command: str) -> str | None:
+    # Interpret literal paths, including quoted names, without shell expansion.
+    command = command.strip()
+    if "\n" in command or not re.match(r"^cd(?:\s|$)", command):
+        return None
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        words = list(lexer)
+    except ValueError:
+        return None
+    if len(words) == 1:
+        return ""
+    if len(words) == 2 and words[1] and not any(c in words[1] for c in ";&|()<>\n"):
+        return words[1]
+    return None
+
+
+def _stop_process_group(process: subprocess.Popen[bytes]) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+        deadline = time.monotonic() + 0.25
+        while time.monotonic() < deadline:
+            process.poll()
+            # Darwin can report EPERM for a group containing only exiting processes.
+            with suppress(PermissionError):
+                os.killpg(process.pid, 0)
+            time.sleep(0.01)
+    except ProcessLookupError:
+        process.wait()
+        return
+    except PermissionError:
+        pass
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (PermissionError, ProcessLookupError):
+        if process.poll() is None:
+            process.kill()
+    process.wait()
+
+
+def _capture_terminal(
+    process: subprocess.Popen[bytes], stop: StopEvent, deadline: float, capture_limit: int,
+) -> tuple[bytearray, bool, bool]:
+    assert process.stdout is not None
+    output = bytearray()
+    truncated = timed_out = False
+    with selectors.DefaultSelector() as ready:
+        fd = process.stdout.fileno()
+        os.set_blocking(fd, False)
+        ready.register(fd, selectors.EVENT_READ)
+        while not stop.is_set():
+            exited = process.poll() is not None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            if not ready.get_map():
+                if exited:
+                    break
+                stop.wait(min(remaining, 0.05))
+            elif ready.select(0 if exited else min(remaining, 0.05)):
+                try:
+                    chunk = os.read(fd, 65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    ready.unregister(fd)
+                    continue
+                available = capture_limit - len(output)
+                output.extend(chunk[:available])
+                truncated |= len(chunk) > available
+                if exited and truncated:
+                    break
+            elif exited:
+                break
+    return output, timed_out, truncated
+
+
+class _SolveWorkspaceRuntime(LocalWorkspaceRuntime):
+    def __init__(
+        self, repo: Path, config: SandboxConfig, git_lock: LockType, settings_path: Path | None,
+    ) -> None:
+        super().__init__(repo, config)
+        self._git_lock = git_lock
+        self._settings_path = settings_path
+
+    def _check_path(self, relative: Path) -> None:
+        candidate = self.workspace_root / relative
+        if (
+            any(_protected_name(part, dotenv=True) for part in relative.parts)
+            or (self._settings_path is not None and candidate.is_relative_to(self._settings_path))
+        ):
+            raise PermissionError("Path is protected")
+
+    def _resolve_safe(self, rel_path: str) -> Path:
+        self._check_path(Path(rel_path))
+        target = super()._resolve_safe(rel_path)
+        self._check_path(target.relative_to(self.workspace_root))
+        return target
+
+    def _visible_files(self, rel_dir: str, *, regular_only: bool = False) -> Iterator[str]:
+        base = self._resolve_safe(rel_dir)
+        for path in workspace_files(self.workspace_root, base, regular_only=regular_only):
+            try:
+                self._resolve_safe(path)
+            except PermissionError:
+                continue
+            yield path
+
+    def list_files(self, rel_dir: str = ".") -> list[str]:
+        return list(self._visible_files(rel_dir))
+
+    def search(self, query: str, path: str, file_glob: str, max_matches: int) -> SearchResult:
+        return search_files(
+            query, file_glob, self._visible_files(path, regular_only=True), self._read_search_file, max_matches,
+        )
+
+    def _read_search_file(self, rel_path: str) -> str:
+        self._resolve_safe(rel_path)
+        return super()._read_search_file(rel_path)
+
+    def run_command(self, command: str, timeout: int | None = None) -> CommandResult:
+        effective_timeout = timeout or self.config.cmd_timeout_seconds
+        environment = _clean_subprocess_env(os.environ)
+        # Skip shell startup files so they cannot reload credentials.
+        environment.pop("BASH_ENV", None)
+        start = time.monotonic()
+        timed_out = False
+        with subprocess.Popen(
+            ["bash", *(["-o", "pipefail"] if self.config.pipefail else []), "-c", command],
+            cwd=self.workspace_root, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True,
+        ) as process:
+            try:
+                stdout, stderr = process.communicate(timeout=effective_timeout)
+                exit_code = process.returncode
+            except BaseException as exc:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+                if not isinstance(exc, subprocess.TimeoutExpired):
+                    raise
+                timed_out = True
+                stdout = (exc.stdout or b"").decode("utf-8", errors="replace")
+                stderr = (exc.stderr or b"").decode("utf-8", errors="replace")
+                stderr = f"{stderr}\nCommand timed out after {effective_timeout}s.".strip()
+                exit_code = 124
+
+        duration_ms = int((time.monotonic() - start) * 1000)
+        stdout, stdout_truncated = truncate_head_tail(stdout, self.config.max_output_chars)
+        stderr, stderr_truncated = truncate_head_tail(stderr, max(1000, self.config.max_output_chars // 2))
+        return CommandResult(stdout, stderr, exit_code, duration_ms, timed_out, stdout_truncated or stderr_truncated)
+
+    def git_diff(self) -> str:
+        # Even git write-tree can briefly lock the shared index.
+        with self._git_lock:
+            return super().git_diff()
+
+    def checkpoint(self, label: str, *, as_patch_base: bool = False) -> str:
+        with self._git_lock:
+            return super().checkpoint(label, as_patch_base=as_patch_base)
+
+    def apply_patch(self, patch: str) -> None:
+        with self._git_lock:
+            super().apply_patch(patch)
+
+    def rollback(self, label: str) -> None:
+        with self._git_lock:
+            super().rollback(label)
 
 
 class _SolveCancelled(BaseException):
@@ -56,26 +381,29 @@ def _check_cancelled(stop: StopEvent) -> None:
 
 
 class _CancellableLLM(LLMClient):
-    def __init__(self, llm: LLMClient, stop: StopEvent) -> None:
+    def __init__(self, llm: LLMClient, stop: StopEvent, redactor: Callable[[], _Redactor]) -> None:
         self.llm = llm
         self.stop = stop
+        self._redactor = redactor
 
     def chat(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
     ) -> LLMResponse:
         _check_cancelled(self.stop)
-        return self.llm.chat(messages, tools)
+        # Explorer builds its own registry, and can also embed evidence in reports.
+        return self.llm.chat(self._redactor().clean(messages, redact_keys=False), tools)
 
     def chat_report(self, messages: list[dict[str, Any]]) -> LLMResponse:
         _check_cancelled(self.stop)
-        return self.llm.chat_report(messages)
+        return self.llm.chat_report(self._redactor().clean(messages, redact_keys=False))
 
 
 class _CancellableTools(ToolRegistry):
-    def __init__(self, registry: ToolRegistry, stop: StopEvent) -> None:
+    def __init__(self, registry: ToolRegistry, stop: StopEvent, redactor: Callable[[], _Redactor]) -> None:
         super().__init__()
         self.registry = registry
         self.stop = stop
+        self._redactor = redactor
 
     def has(self, name: str) -> bool:
         return self.registry.has(name)
@@ -84,11 +412,15 @@ class _CancellableTools(ToolRegistry):
         return self.registry.schemas()
 
     def with_tool(self, spec: ToolSpec) -> ToolRegistry:
-        return _CancellableTools(self.registry.with_tool(spec), self.stop)
+        return _CancellableTools(self.registry.with_tool(spec), self.stop, self._redactor)
 
     def execute(self, name: str, arguments: dict[str, Any], call_id: str = "") -> Observation:
         _check_cancelled(self.stop)
-        return self.registry.execute(name, arguments, call_id)
+        observation = self.registry.execute(name, arguments, call_id)
+        redactor = self._redactor()
+        return replace(
+            observation, content=redactor.text(observation.content), metadata=redactor.mapping(observation.metadata),
+        )
 
 
 def _url_secrets(url: str) -> Iterator[str]:
@@ -129,21 +461,44 @@ class _Redactor:
         self.pattern = re.compile("|".join(
             re.escape(value) for value in sorted(variants, key=len, reverse=True)
         )) if variants else None
+        self.max_variant_bytes = max(
+            (len(value.encode("utf-8", errors="surrogatepass")) for value in variants), default=0,
+        )
 
     def text(self, value: str) -> str:
         return self.pattern.sub("[redacted]", value) if self.pattern else value
 
-    def clean(self, value: Any) -> Any:
+    def clean(self, value: Any, *, redact_keys: bool = True) -> Any:
         if isinstance(value, str):
             return self.text(value)
         if isinstance(value, dict):
-            return self.mapping(value)
+            return self.mapping(value, redact_keys=redact_keys)
         if isinstance(value, (list, tuple)):
-            return [self.clean(item) for item in value]
+            return [self.clean(item, redact_keys=redact_keys) for item in value]
         return value
 
-    def mapping(self, value: dict[str, Any]) -> dict[str, Any]:
-        return {self.text(key): self.clean(item) for key, item in value.items()}
+    def mapping(self, value: dict[str, Any], *, redact_keys: bool = True) -> dict[str, Any]:
+        return {
+            (self.text(key) if redact_keys else key): self.clean(item, redact_keys=redact_keys)
+            for key, item in value.items()
+        }
+
+    def terminal_output(self, raw: bytearray, *, truncated: bool) -> tuple[str, bool]:
+        # Scan past the output boundary before redacting a credential that straddles it.
+        boundary = _OUTPUT_LIMIT
+        if truncated:
+            boundary = min(boundary, max(0, len(raw) - self.max_variant_bytes))
+        prefix = raw[:boundary].decode("utf-8", errors="replace")
+        if len(raw) > boundary and self.pattern:
+            complete = raw.decode("utf-8", errors="replace")
+            for match in self.pattern.finditer(complete):
+                if match.start() < len(prefix) < match.end():
+                    prefix = complete[:match.end()]
+                    break
+        result = self.text(prefix).encode("utf-8")
+        return result[:_OUTPUT_LIMIT].decode("utf-8", errors="ignore"), (
+            len(raw) > _OUTPUT_LIMIT or len(result) > _OUTPUT_LIMIT
+        )
 
 
 @dataclass(slots=True)
@@ -156,6 +511,7 @@ class _Job:
     model: str
     stop: StopEvent = field(default_factory=StopEvent)
     events: list[dict[str, Any]] = field(default_factory=list)
+    discarded_events: int = 0
     status: str = "running"
     created_at: str = field(default_factory=utc_now_iso)
     finished_at: str | None = None
@@ -425,8 +781,7 @@ def _merge_settings(
 def _settings_file(path: Path) -> Path:
     path = path.expanduser()
     path = path.parent.resolve() / path.name
-    if (path.name == ".env" or path.name.startswith(".env.") or ".git" in path.parts
-            or path.is_symlink()):
+    if any(_protected_name(part, dotenv=True) for part in path.parts) or path.is_symlink():
         raise ValueError("settings_file must be a dedicated JSON file")
     git_env = {
         key: value for key, value in os.environ.items()
@@ -574,25 +929,42 @@ class DesktopStudioService:
         self, repo: str | Path = ".", runs_dir: str | Path = "runs", *,
         llm_factory: Callable[[HarnessConfig], LLMClient] | None = None,
         settings_path: Path | None = None, probe_fn: Probe | None = None,
+        max_concurrent_jobs: int = 4,
+        load_workspace_dotenv: bool = True, restricted: bool = False,
     ) -> None:
+        if type(max_concurrent_jobs) is not int or max_concurrent_jobs < 1:
+            raise ValueError("max_concurrent_jobs must be a positive integer")
         self.repo = _local_repo(repo)
         self.runs_dir = Path(runs_dir).expanduser().resolve()
         self._llm_factory = llm_factory
         self._changed = Condition()
         self._jobs: dict[str, _Job] = {}
-        self._active: _Job | None = None
-        self._worker: Thread | None = None
+        self._finished_jobs: deque[str] = deque()
+        self._max_concurrent_jobs = max_concurrent_jobs
+        self._active_jobs: dict[str, _Job] = {}
+        self._workers: dict[str, Thread] = {}
+        self._git_locks: WeakValueDictionary[Path, LockType] = WeakValueDictionary()
         self._closing = False
+        self._files_lock = Lock()
+        self._terminal_cwd: tuple[str, ...] = ()
+        self._terminal_run: _TerminalRun | None = None
         self._auth_token = ""
+        self._restricted = restricted
         self._probe = probe_fn if probe_fn is not None else _probe_models
         self._probe_slots = BoundedSemaphore(4)
-        self._env = ChainMap(os.environ, _dotenv(self.repo))
+        self._env = ChainMap(os.environ)
+        if load_workspace_dotenv and not self._restricted:
+            self._env.maps.append(_dotenv(self.repo))
         self._settings_path = _settings_file(settings_path) if settings_path is not None else None
         if self._settings_path is not None and self._settings_path.is_relative_to(self.runs_dir):
             raise ValueError("settings_file must be outside the runs directory")
         self._overrides = _read_settings(self._settings_path) if self._settings_path is not None else {}
         config, _, _ = _merge_settings(self._env, self._overrides)
         _validate_public_settings(self._overrides, config.llm.resolved_api_keys())
+
+    def _require_trusted_workspace(self) -> None:
+        if self._restricted:
+            raise PermissionError("Workspace is in restricted mode; trust the workspace to run code or modify files")
 
     def _secrets(self) -> tuple[str, ...]:
         with self._changed:
@@ -605,7 +977,294 @@ class DesktopStudioService:
                     *parse_api_keys(env.get("LLM_API_KEYS", "")),
                     *_url_secrets(env.get("LLM_BASE_URL", "")),
                 )),
+                *(value for env in self._env.maps for name, raw in env.items()
+                  if _SECRET_ENV_NAME.search(name) and len(value := raw.strip()) >= 8),
             )
+
+    @contextmanager
+    def _workspace_directory(
+        self, parts: tuple[str, ...], *, create: bool = False,
+    ) -> Iterator[int]:
+        # Every component is opened relative to its already-open parent.
+        if os.name != "posix":
+            raise ValueError("Secure workspace filesystem access is unavailable")
+        with ExitStack() as stack:
+            try:
+                fd = os.open(self.repo, _DIRECTORY_FLAGS)
+                stack.callback(os.close, fd)
+                for part in parts:
+                    if create:
+                        with suppress(FileExistsError):
+                            os.mkdir(part, dir_fd=fd)
+                    child = os.open(part, _DIRECTORY_FLAGS, dir_fd=fd)
+                    stack.callback(os.close, child)
+                    fd = child
+                yield fd
+            except FileExistsError:
+                raise ValueError("Destination already exists") from None
+            except OSError:
+                raise ValueError("Unable to access workspace path") from None
+
+    @staticmethod
+    def _file_entry(fd: int, name: str, path: str) -> dict[str, Any] | None:
+        try:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        if stat.S_ISDIR(info.st_mode):
+            kind = "dir"
+        elif stat.S_ISREG(info.st_mode):
+            kind = "file"
+        else:
+            return None
+        return {"name": name, "path": path, "kind": kind,
+                "size": info.st_size, "mtime": info.st_mtime}
+
+    def list_files(self, rel_path: str = "", *, query: str = "") -> dict[str, Any]:
+        parts = _workspace_parts(rel_path, dotenv=True)
+        if not isinstance(query, str):
+            raise TypeError("query must be a string")
+        entries: list[dict[str, Any]] = []
+        with self._files_lock, self._workspace_directory(parts) as fd:
+            if query:
+                with self._workspace_directory(()) as root_fd:
+                    entries = self._search_files(root_fd, query.casefold())
+            else:
+                for name in os.listdir(fd):
+                    if not _protected_name(name, dotenv=True):
+                        entry = self._file_entry(fd, name, "/".join((*parts, name)))
+                        if entry is not None:
+                            entries.append(entry)
+        entries.sort(key=lambda entry: (entry["kind"] != "dir", entry["name"]))
+        return _Redactor(self._secrets()).mapping({
+            "path": "/".join(parts), "parent": "/".join(parts[:-1]) if parts else None,
+            "entries": entries,
+        }, redact_keys=False)
+
+    def _search_files(self, root_fd: int, query: str) -> list[dict[str, Any]]:
+        matches: list[dict[str, Any]] = []
+        pending = [(root_fd, "", iter(sorted(os.listdir(root_fd))))]
+        try:
+            while pending and len(matches) < _SEARCH_LIMIT:
+                fd, path, names = pending[-1]
+                name = next(names, None)
+                if name is None:
+                    pending.pop()
+                    if fd != root_fd:
+                        os.close(fd)
+                    continue
+                if _protected_name(name, dotenv=True) or name.casefold() in _SEARCH_SKIP:
+                    continue
+                relative = f"{path}/{name}" if path else name
+                entry = self._file_entry(fd, name, relative)
+                if entry is None:
+                    continue
+                if query in name.casefold():
+                    matches.append(entry)
+                if entry["kind"] == "dir" and len(matches) < _SEARCH_LIMIT:
+                    try:
+                        child = os.open(name, _DIRECTORY_FLAGS, dir_fd=fd)
+                    except OSError:
+                        continue
+                    try:
+                        pending.append((child, relative, iter(sorted(os.listdir(child)))))
+                    except BaseException:
+                        os.close(child)
+                        raise
+        finally:
+            for fd, _, _ in reversed(pending):
+                if fd != root_fd:
+                    os.close(fd)
+        return matches
+
+    def read_file(self, rel_path: str) -> dict[str, Any]:
+        parts = _workspace_parts(rel_path, dotenv=True, root=False)
+        name = parts[-1]
+        with self._files_lock, self._workspace_directory(parts[:-1]) as parent:
+            _workspace_stat(parent, name, allow_directory=False)
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(fd, "rb") as source:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError("Expected a regular workspace file without hard links")
+                if info.st_size > _FILE_LIMIT:
+                    raise ValueError("File exceeds 512 KiB")
+                raw = source.read(_FILE_LIMIT + 1)
+                if len(raw) > _FILE_LIMIT:
+                    raise ValueError("File exceeds 512 KiB")
+        binary = b"\0" in raw
+        content = ""
+        if not binary:
+            try:
+                content = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                binary = True
+        return _Redactor(self._secrets()).mapping({
+            "path": "/".join(parts), "name": name, "size": info.st_size, "mtime": info.st_mtime,
+            "is_binary": binary, "truncated": False, "content": content,
+        }, redact_keys=False)
+
+    def write_file(self, rel_path: str, content: str) -> dict[str, Any]:
+        self._require_trusted_workspace()
+        parts = _workspace_parts(rel_path, dotenv=True, root=False)
+        if not isinstance(content, str):
+            raise TypeError("content must be a UTF-8 string")
+        try:
+            raw = content.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("content must be a UTF-8 string") from None
+        if len(raw) > _FILE_LIMIT:
+            raise ValueError("Content exceeds 512 KiB")
+        name = parts[-1]
+        with self._files_lock, self._workspace_directory(parts[:-1], create=True) as parent:
+            mode = 0o600
+            with suppress(FileNotFoundError):
+                mode = _workspace_stat(parent, name, allow_directory=False).st_mode & 0o777
+            temporary = f".harness-write-{uuid4().hex}"
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+            try:
+                with os.fdopen(fd, "wb") as destination:
+                    destination.write(raw)
+                    destination.flush()
+                    os.fchmod(fd, mode)
+                    os.fsync(fd)
+                    info = os.fstat(fd)
+                os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
+            finally:
+                with suppress(FileNotFoundError):
+                    os.unlink(temporary, dir_fd=parent)
+        return _Redactor(self._secrets()).mapping({
+            "path": "/".join(parts), "size": info.st_size, "mtime": info.st_mtime,
+        }, redact_keys=False)
+
+    def create_directory(self, rel_path: str) -> dict[str, Any]:
+        self._require_trusted_workspace()
+        parts = _workspace_parts(rel_path, dotenv=True, root=False)
+        with self._files_lock, self._workspace_directory(parts, create=True):
+            pass
+        return _Redactor(self._secrets()).mapping({"path": "/".join(parts)}, redact_keys=False)
+
+    def rename_path(self, rel_path: str, new_path: str) -> dict[str, Any]:
+        self._require_trusted_workspace()
+        source = _workspace_parts(rel_path, dotenv=True, root=False)
+        destination = _workspace_parts(new_path, dotenv=True, root=False)
+        with self._files_lock, self._workspace_directory(source[:-1]) as src_fd:
+            info = _workspace_stat(src_fd, source[-1])
+            if stat.S_ISDIR(info.st_mode):
+                for _ in _workspace_tree(src_fd, source[-1]):
+                    pass
+            with self._workspace_directory(destination[:-1]) as dst_fd:
+                _rename_exclusive(src_fd, source[-1], dst_fd, destination[-1])
+        return _Redactor(self._secrets()).mapping({"path": "/".join(destination)}, redact_keys=False)
+
+    def delete_path(self, rel_path: str) -> dict[str, Any]:
+        self._require_trusted_workspace()
+        parts = _workspace_parts(rel_path, dotenv=True, root=False)
+        name = parts[-1]
+        with self._files_lock, self._workspace_directory(parts[:-1]) as fd:
+            if stat.S_ISDIR(_workspace_stat(fd, name).st_mode):
+                # Check the whole tree before starting a destructive operation.
+                for _ in _workspace_tree(fd, name):
+                    pass
+                for parent, child, is_dir in _workspace_tree(fd, name):
+                    if is_dir:
+                        os.rmdir(child, dir_fd=parent)
+                    else:
+                        os.unlink(child, dir_fd=parent)
+            else:
+                os.unlink(name, dir_fd=fd)
+        return _Redactor(self._secrets()).mapping({"deleted": "/".join(parts)}, redact_keys=False)
+
+    def terminal_status(self) -> dict[str, Any]:
+        with self._changed:
+            run = self._terminal_run
+            return _Redactor(self._secrets()).mapping({
+                "cwd": "/".join(self._terminal_cwd), "running": run is not None,
+                "active_cmd_id": run.id if run else None,
+            }, redact_keys=False)
+
+    def exec_terminal(
+        self, command: str, *, cwd: str | None = None, timeout_seconds: int = 60,
+    ) -> dict[str, Any]:
+        self._require_trusted_workspace()
+        if not isinstance(command, str) or not command.strip() or "\0" in command:
+            raise ValueError("command must be a non-empty string")
+        if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 300:
+            raise ValueError("timeout_seconds must be an integer from 1 to 300")
+        cd = _standalone_cd(command)
+        started = time.monotonic()
+        with self._changed:
+            if self._closing or self._terminal_run is not None:
+                raise SolveConflictError("Terminal is busy or the service is shutting down")
+            directory = self._terminal_cwd if cwd is None else _workspace_parts(cwd)
+            with self._workspace_directory(directory):
+                if cd is not None:
+                    target = directory if cd else ()
+                    for component in Path(cd).parts:
+                        target = _workspace_parts(component, base=target, allow_parent=True)
+                        # Validate before processing a later '..' component.
+                        with self._workspace_directory(target):
+                            pass
+                    self._terminal_cwd = directory = target
+            redactor = _Redactor(self._secrets())
+            run = _TerminalRun(set(redactor.secrets))
+            self._terminal_run = run
+
+        try:
+            output = bytearray()
+            timed_out = truncated = False
+            exit_code = 0
+            if cd is None:
+                environment = _clean_subprocess_env({
+                    "PATH": os.defpath, "HOME": str(self.repo), "LANG": "C.UTF-8",
+                    "TMPDIR": str(self.repo),
+                })
+                workdir = self.repo.joinpath(*directory)
+                with self._workspace_directory(directory):
+                    try:
+                        process = subprocess.Popen(
+                            _terminal_argv(self.repo, workdir, command), cwd=workdir, env=environment,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            start_new_session=True,
+                        )
+                    except (OSError, UnicodeError):
+                        raise ValueError("Unable to start workspace terminal") from None
+                with process:
+                    try:
+                        output, timed_out, truncated = _capture_terminal(
+                            process, run.stop, started + timeout_seconds,
+                            _OUTPUT_LIMIT + redactor.max_variant_bytes + 4,
+                        )
+                    finally:
+                        _stop_process_group(process)
+                    exit_code = process.returncode
+        finally:
+            with self._changed:
+                cancelled = run.stop.is_set()
+                run.secrets.update(self._secrets())
+                self._terminal_run = None
+                run.done.set()
+        final_redactor = _Redactor(run.secrets)
+        safe_output, clipped = final_redactor.terminal_output(output, truncated=truncated)
+        result = final_redactor.mapping({
+            "cmd_id": run.id, "command": command, "cwd": "/".join(directory),
+            "exit_code": exit_code, "timed_out": timed_out,
+            "cancelled": cancelled, "truncated": truncated or clipped,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+        }, redact_keys=False)
+        result["output"] = safe_output
+        return result
+
+    def cancel_terminal(self) -> dict[str, Any]:
+        with self._changed:
+            run = self._terminal_run
+            if run is not None:
+                run.stop.set()
+        if run is not None:
+            run.done.wait()
+        return _Redactor(self._secrets()).mapping({
+            "cancelled": run is not None, "active_cmd_id": run.id if run else None,
+        }, redact_keys=False)
 
     def _settings_snapshot(self, cfg: HarnessConfig, rate: float, docker_context: str) -> dict[str, Any]:
         redactor = _Redactor(self._secrets())
@@ -663,17 +1322,22 @@ class DesktopStudioService:
                 *effective[0].llm.resolved_api_keys(),
             ))
             if self._settings_path is not None and overrides != self._overrides:
+                if self._settings_path.is_relative_to(self.repo):
+                    self._require_trusted_workspace()
                 _write_settings(_settings_file(self._settings_path), overrides)
             self._overrides = overrides
-            if self._active is not None:
-                self._active.redactor = _Redactor((*self._active.redactor.secrets, *self._secrets()))
+            secrets = self._secrets()
+            if self._terminal_run is not None:
+                self._terminal_run.secrets.update(secrets)
+            for job in self._active_jobs.values():
+                job.redactor = _Redactor((*job.redactor.secrets, *secrets))
             return self._settings_snapshot(*effective)
 
     def _run_probe(self, url: str, key: str, timeout: int) -> tuple[int, bytes]:
         # DNS and slow response headers can outlast a socket timeout. Bound the caller's
         # wait and keep stalled probes from accumulating background threads.
         if not self._probe_slots.acquire(blocking=False):
-            raise RuntimeError("Connection probes are busy")
+            raise SolveConflictError("Connection probes are busy")
         result: Future[tuple[int, bytes]] = Future()
 
         def run() -> None:
@@ -719,6 +1383,8 @@ class DesktopStudioService:
             if ok:
                 model_found = _model_found(body, model)
             detail = f"HTTP {status_code}"
+        except SolveConflictError:
+            raise
         except HTTPError as exc:
             status_code = exc.code
             detail = f"HTTP {exc.code}: {exc.reason}"
@@ -740,10 +1406,11 @@ class DesktopStudioService:
         with self._changed:
             cfg, rate, _ = _merge_settings(self._env, self._overrides)
             llm = cfg.llm
-            active = self._active.snapshot(brief=True) if self._active else None
+            active_jobs = [job.snapshot(brief=True) for job in reversed(self._active_jobs.values())]
             redactor = _Redactor(self._secrets())
         return redactor.mapping({
             "version": __version__,
+            "restricted": self._restricted,
             "default_repo": str(self.repo),
             "default_runs_dir": str(self.runs_dir),
             "default_mcp_config": str(config_path) if config_path else None,
@@ -752,7 +1419,10 @@ class DesktopStudioService:
             "model": llm.model,
             "llm_base_url": llm.base_url,
             "usd_to_cny": rate,
-            "active_job": active,
+            "active_job": active_jobs[0] if active_jobs else None,
+            "active_jobs": active_jobs,
+            "active_job_count": len(active_jobs),
+            "max_concurrent_jobs": self._max_concurrent_jobs,
         })
 
     def start_solve(
@@ -763,6 +1433,7 @@ class DesktopStudioService:
         with_compaction: bool | None = None, with_loop_recovery: bool | None = None,
         mcp_config: str | Path | None = None, mcp_strict: bool = False,
     ) -> dict[str, Any]:
+        self._require_trusted_workspace()
         workspace = _local_repo(self.repo if repo is None else repo)
         if not isinstance(task, str) or not task.strip():
             raise ValueError("task must be nonempty")
@@ -778,9 +1449,10 @@ class DesktopStudioService:
             raise ValueError("Solve flags must be booleans")
 
         with self._changed:
-            if self._closing or self._active is not None:
-                raise SolveConflictError("Desktop service is shutting down" if self._closing
-                                         else "A Solve job is already active")
+            if self._closing:
+                raise SolveConflictError("Desktop service is shutting down")
+            if len(self._active_jobs) >= self._max_concurrent_jobs:
+                raise SolveConflictError("Too many active Solve jobs")
             cfg, rate, _ = _merge_settings(self._env, self._overrides)
             if self._llm_factory is None and not cfg.llm.resolved_api_keys():
                 raise ValueError("LLM_API_KEY is not configured")
@@ -811,14 +1483,15 @@ class DesktopStudioService:
             redactor = _Redactor((*self._secrets(), *cfg.llm.resolved_api_keys(),
                                   *_mcp_secrets(configs.values())))
             job = _Job(uuid4().hex, workspace, task, rate, redactor, cfg.llm.model)
+            git_lock = self._git_locks.setdefault(workspace, Lock())
             worker = Thread(
                 name=f"desktop-solve-{job.id}", target=self._run_solve, args=(
-                    job, cfg, configs, mcp_strict, explorer_mode, with_repomap_tool, with_verification,
+                    job, cfg, configs, mcp_strict, explorer_mode, with_repomap_tool, with_verification, git_lock,
                 ),
             )
             worker.start()
-            self._worker = worker
-            self._active = self._jobs[job.id] = job
+            self._workers[job.id] = worker
+            self._active_jobs[job.id] = self._jobs[job.id] = job
             return job.snapshot()
 
     def _record(self, job: _Job, event: Event) -> Event:
@@ -842,26 +1515,33 @@ class DesktopStudioService:
             if metadata.get("finished"):
                 job.summary = job.redactor.text(str(metadata.get("summary", "")))
         job.events.append(clean.to_dict())
+        if len(job.events) > _JOB_EVENT_LIMIT:
+            del job.events[0]
+            job.discarded_events += 1
         self._changed.notify_all()
         return clean
 
     def _run_solve(
         self, job: _Job, cfg: HarnessConfig, configs: dict[str, MCPServerConfig],
         mcp_strict: bool, explorer_mode: str | None, with_repomap_tool: bool,
-        with_verification: bool,
+        with_verification: bool, git_lock: LockType,
     ) -> None:
         status, summary = "error", "Solve failed"
         runtime: LocalWorkspaceRuntime | None = None
         logger: JsonlTrajectoryLogger | None = None
+        next_diff_at = -math.inf
 
         def record(event: Event) -> None:
+            nonlocal next_diff_at
             if event.event_type == EventType.TASK_FINISHED:
                 return  # Publish the terminal event after resource cleanup.
             patch = None
             if (runtime is not None and event.event_type == EventType.OBSERVATION
-                    and event.payload.get("tool") not in (*READ_TOOLS, "git_status_diff", "finish")):
+                    and event.payload.get("tool") not in (*READ_TOOLS, "git_status_diff", "finish")
+                    and time.monotonic() >= next_diff_at):
                 with suppress(OSError, RuntimeError, subprocess.SubprocessError):
                     patch = runtime.git_diff()
+                next_diff_at = time.monotonic() + _DIFF_INTERVAL
             with self._changed:
                 if patch is not None:
                     job.patch = job.redactor.text(patch)
@@ -879,8 +1559,11 @@ class DesktopStudioService:
                 with suppress(OSError):
                     logger(clean)
 
+        def current_redactor() -> _Redactor:
+            return job.redactor
+
         try:
-            runtime = LocalWorkspaceRuntime(job.repo, cfg.sandbox)
+            runtime = _SolveWorkspaceRuntime(job.repo, cfg.sandbox, git_lock, self._settings_path)
             logger = JsonlTrajectoryLogger(cfg.trajectories_dir / "desktop" / f"{job.id}.jsonl")
             with ExitStack() as resources:
                 resources.enter_context(runtime)
@@ -906,7 +1589,8 @@ class DesktopStudioService:
                 stream = EventStream()
                 stream.subscribe(record)
                 result = AgentController(
-                    _CancellableLLM(llm, job.stop), runtime, _CancellableTools(tools, job.stop),
+                    _CancellableLLM(llm, job.stop, current_redactor), runtime,
+                    _CancellableTools(tools, job.stop, current_redactor),
                     event_stream=stream, config=cfg, explorer_mode=explorer_mode,
                 ).run(job.task, run_id=job.id)
                 with self._changed:
@@ -941,7 +1625,11 @@ class DesktopStudioService:
                         job.errors.append(job.redactor.text(str(exc)))
                 job.status, job.summary = status, job.redactor.text(summary)
                 job.finished_at = utc_now_iso()
-                self._active = None
+                del self._active_jobs[job.id]
+                del self._workers[job.id]
+                self._finished_jobs.append(job.id)
+                if len(self._finished_jobs) > _FINISHED_JOB_LIMIT:
+                    del self._jobs[self._finished_jobs.popleft()]
                 self._changed.notify_all()
 
     def list_jobs(self) -> list[dict[str, Any]]:
@@ -955,7 +1643,7 @@ class DesktopStudioService:
     def cancel_job(self, job_id: str) -> dict[str, Any]:
         with self._changed:
             job = self._jobs[job_id]
-            if job is self._active:
+            if job_id in self._active_jobs:
                 job.stop.set()
                 job.status = "cancelling"
             return job.snapshot()
@@ -963,33 +1651,42 @@ class DesktopStudioService:
     def subscribe_events(
         self, job_id: str, *, after: int = 0, heartbeat: float = 10.0,
     ) -> Iterator[tuple[int, dict[str, Any] | None]]:
-        """Yield one-based event IDs and heartbeat ticks until the job terminates."""
+        """Yield retained events with their original one-based IDs, plus heartbeat ticks."""
+        events, _ = self._subscribe_job(job_id, after=after, heartbeat=heartbeat)
+        return events
+
+    def _subscribe_job(
+        self, job_id: str, *, after: int, heartbeat: float,
+    ) -> tuple[Iterator[tuple[int, dict[str, Any] | None]], Callable[[], dict[str, Any]]]:
         if after < 0 or not math.isfinite(heartbeat) or heartbeat <= 0:
             raise ValueError("Event cursor must be nonnegative and heartbeat finite and positive")
         with self._changed:
             job = self._jobs[job_id]
-        return self._events(job, after, heartbeat)
+        # An open stream can finish even if the job is evicted from history.
+        return self._events(job, after, heartbeat), job.snapshot
 
     def _events(
         self, job: _Job, cursor: int, heartbeat: float,
     ) -> Iterator[tuple[int, dict[str, Any] | None]]:
         def available() -> bool:
-            return cursor < len(job.events) or job.finished_at is not None
+            return cursor < job.discarded_events + len(job.events) or job.finished_at is not None
 
         while True:
             with self._changed:
                 self._changed.wait_for(available, timeout=heartbeat)
-                pending = job.events[cursor:]
+                first = max(cursor, job.discarded_events)
+                pending = job.events[first - job.discarded_events:]
                 finished = job.finished_at is not None
-            for event in pending:
-                cursor += 1
-                yield cursor, deepcopy(event)
+            for sequence, event in enumerate(pending, start=first + 1):
+                yield sequence, deepcopy(event)
+            cursor = first + len(pending)
             if finished:
                 return
             if not pending:
                 yield cursor, None
 
     def discover_mcp(self, config_path: str | Path, *, strict: bool = False) -> dict[str, Any]:
+        self._require_trusted_workspace()
         if type(strict) is not bool:
             raise ValueError("strict must be a boolean")
         configs = _load_mcp(config_path)
@@ -1055,9 +1752,12 @@ class DesktopStudioService:
     def shutdown(self) -> None:
         with self._changed:
             self._closing = True
-            if self._active is not None:
-                self._active.stop.set()
-                self._active.status = "cancelling"
-            worker = self._worker
-        if worker is not None:
-            worker.join()
+            for job in self._active_jobs.values():
+                job.stop.set()
+                job.status = "cancelling"
+            workers = tuple(self._workers.values())
+            self._changed.notify_all()
+        self.cancel_terminal()
+        for worker in workers:
+            if worker is not current_thread():
+                worker.join()

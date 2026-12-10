@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="obsidian">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -18,11 +18,14 @@
     <button id="new-thread" type="button" class="new-thread">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span data-i18n="newThread"></span>
     </button>
-    <button id="choose-workspace" type="button" class="workspace" data-i18n-aria="chooseWorkspace">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
-      <span class="workspace-label"><small data-i18n="workspace"></small><strong id="workspace-name" data-i18n="chooseWorkspace"></strong></span>
-      <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 10 4 4 4-4"/></svg>
-    </button>
+    <section class="workspaces" aria-labelledby="workspaces-title">
+      <div class="workspaces-heading">
+        <h2 id="workspaces-title" data-i18n="workspaces"></h2>
+        <button id="choose-workspace" type="button" data-i18n="addWorkspace" data-i18n-title="chooseWorkspace"></button>
+      </div>
+      <ul id="workspace-list"></ul>
+      <p id="workspace-message" class="message" role="status" hidden></p>
+    </section>
     <nav id="tabs" role="tablist" data-i18n-aria="workbench" aria-orientation="vertical">
       <button id="tab-solve" type="button" role="tab" aria-selected="true" aria-controls="solve" data-panel="solve"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11.5a8 8 0 0 1-8 8H5l1.5-3A8 8 0 1 1 21 11.5ZM9 10l2 2-2 2m5 0h3"/></svg><span data-i18n="solve"></span></button>
       <button id="tab-dashboard" type="button" role="tab" aria-selected="false" aria-controls="dashboard" data-panel="dashboard" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4Zm4 12v-3m4 3V8m4 8v-5"/></svg><span data-i18n="dashboard"></span></button>
@@ -36,6 +39,16 @@
     </section>
     <div class="sidebar-footer">
       <button id="gateway" type="button" class="gateway"><span id="gateway-dot" class="dot"></span><span class="workspace-label"><strong id="current-model" data-i18n="noModel"></strong><small id="connection" role="status" data-i18n="connecting"></small></span><svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m10 7 5 5-5 5"/></svg></button>
+      <div class="theme-row">
+        <span data-i18n="theme"></span>
+        <div class="theme-swatches" role="group" data-i18n-aria="theme">
+          <button type="button" data-theme-choice="obsidian" aria-pressed="true" data-i18n-aria="themeObsidian" data-i18n-title="themeObsidian"></button>
+          <button type="button" data-theme-choice="slate" aria-pressed="false" data-i18n-aria="themeSlate" data-i18n-title="themeSlate"></button>
+          <button type="button" data-theme-choice="forest" aria-pressed="false" data-i18n-aria="themeForest" data-i18n-title="themeForest"></button>
+          <button type="button" data-theme-choice="violet" aria-pressed="false" data-i18n-aria="themeViolet" data-i18n-title="themeViolet"></button>
+          <button type="button" data-theme-choice="paper" aria-pressed="false" data-i18n-aria="themePaper" data-i18n-title="themePaper"></button>
+        </div>
+      </div>
       <div class="locale-row"><span data-i18n="language"></span><div class="segmented" role="group" data-i18n-aria="language"><button id="lang-zh" type="button" lang="zh-CN" aria-pressed="false" data-i18n="chinese"></button><button id="lang-en" type="button" lang="en" aria-pressed="false" data-i18n="english"></button></div></div>
     </div>
   </aside>
@@ -49,10 +62,12 @@
           <div><dt data-i18n="cache"></dt><dd id="job-cache">—</dd></div>
           <div><dt data-i18n="cost"></dt><dd id="job-cost">¥0.0000</dd></div>
         </dl>
-        <button id="toggle-diff" type="button" aria-expanded="false" aria-controls="diff-drawer">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4Zm11 0v14"/></svg><span data-i18n="diff"></span>
-          <span id="diff-add" class="diff-count add">+0</span><span id="diff-remove" class="diff-count remove">−0</span>
-        </button>
+        <div class="side-shortcuts" role="group" data-i18n-aria="sidePanel">
+          <button id="toggle-diff" type="button" data-side-toggle="diff" data-i18n-aria="diff" data-i18n-title="diff" aria-expanded="false" aria-controls="side-panel"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4Zm11 0v14"/></svg><span class="side-shortcut-label" data-i18n="diff"></span><span id="diff-add" class="diff-count add">+0</span><span id="diff-remove" class="diff-count remove">−0</span></button>
+          <button id="toggle-files" type="button" data-side-toggle="files" data-i18n-aria="files" data-i18n-title="files" aria-expanded="false" aria-controls="side-panel"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5h7l2 2h9v12H3Z"/></svg><span class="side-shortcut-label" data-i18n="files"></span></button>
+          <button id="toggle-terminal" type="button" data-side-toggle="terminal" data-i18n-aria="terminal" data-i18n-title="terminal" aria-expanded="false" aria-controls="side-panel"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3Zm4 4 3 3-3 3m6 0h4"/></svg><span class="side-shortcut-label" data-i18n="terminal"></span></button>
+          <button id="toggle-browser" type="button" data-side-toggle="browser" data-i18n-aria="browser" data-i18n-title="browser" aria-expanded="false" aria-controls="side-panel"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3Zm0 4h18m-14-2h.01m3 0h.01"/></svg><span class="side-shortcut-label" data-i18n="browser"></span></button>
+        </div>
       </header>
       <div class="solve-body">
         <div class="conversation">
@@ -112,10 +127,95 @@
             <p id="shortcut" class="shortcut"></p>
           </div>
         </div>
-        <aside id="diff-drawer" class="diff-drawer" aria-labelledby="diff-title" hidden>
-          <header class="section-header"><h2 id="diff-title" data-i18n="gitDiff"></h2><button id="copy-patch" type="button" data-i18n="copyPatch" disabled></button><button id="close-diff" class="icon-button" type="button" data-i18n-title="closeDiff" data-i18n-aria="closeDiff"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></header>
-          <p id="diff-message" class="message" role="status" hidden></p>
-          <pre id="diff" class="diff" tabindex="0"></pre>
+        <aside id="side-panel" class="side-panel" data-i18n-aria="sidePanel" hidden>
+          <div class="side-resizer" id="side-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="side-panel" aria-valuemin="360" aria-valuemax="780" aria-valuenow="480" data-i18n-aria="resizeSide"></div>
+          <header class="side-header">
+            <div id="side-tabs" role="tablist" data-i18n-aria="sidePanel">
+              <button id="side-tab-diff" type="button" role="tab" data-side-tab="diff" aria-controls="side-diff" aria-selected="true" data-i18n="diff"></button>
+              <button id="side-tab-files" type="button" role="tab" data-side-tab="files" aria-controls="side-files" aria-selected="false" tabindex="-1" data-i18n="files"></button>
+              <button id="side-tab-terminal" type="button" role="tab" data-side-tab="terminal" aria-controls="side-terminal" aria-selected="false" tabindex="-1" data-i18n="terminal"></button>
+              <button id="side-tab-browser" type="button" role="tab" data-side-tab="browser" aria-controls="side-browser" aria-selected="false" tabindex="-1" data-i18n="browser"></button>
+            </div>
+            <button id="close-side" class="icon-button" type="button" data-i18n-title="closeSide" data-i18n-aria="closeSide"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+          </header>
+          <section id="side-diff" class="side-content" role="tabpanel" aria-labelledby="side-tab-diff">
+            <header class="section-header"><h2 data-i18n="gitDiff"></h2><button id="copy-patch" type="button" data-i18n="copyPatch" disabled></button></header>
+            <p id="diff-message" class="message" role="status" hidden></p>
+            <pre id="diff" class="diff" tabindex="0"></pre>
+          </section>
+          <section id="side-files" class="side-content" role="tabpanel" aria-labelledby="side-tab-files" hidden>
+            <div class="side-toolbar files-toolbar">
+              <nav id="file-breadcrumbs" class="file-breadcrumbs" data-i18n-aria="filePath"></nav>
+              <div class="side-row">
+                <input id="file-search" type="search" class="side-grow" data-i18n-placeholder="fileSearch" data-i18n-aria="fileSearch">
+                <button id="file-new" type="button" data-i18n="newFile"></button>
+                <button id="folder-new" type="button" data-i18n="newFolder"></button>
+                <button id="file-refresh" type="button" data-i18n="refresh"></button>
+              </div>
+            </div>
+            <form id="file-action" class="side-row side-toolbar" hidden>
+              <label id="file-action-label" for="file-action-name"></label>
+              <input id="file-action-name" class="side-grow" type="text" required autocomplete="off">
+              <button id="file-action-submit" class="primary" type="submit" data-i18n="confirmAction"></button>
+              <button id="file-action-cancel" type="button" data-i18n="cancelAction"></button>
+            </form>
+            <p id="file-message" class="message" role="status" hidden></p>
+            <ul id="file-list" class="file-list"></ul>
+            <section id="file-view" class="file-view" data-i18n-aria="filePreview">
+              <p id="file-empty" class="side-empty" data-i18n="selectFile"></p>
+              <header id="file-view-toolbar" class="side-row side-toolbar" hidden>
+                <strong id="file-current" class="side-grow"></strong>
+                <button id="file-copy" type="button" data-i18n="copyPath"></button>
+                <button id="file-edit" type="button" data-i18n="editFile"></button>
+                <button id="file-save" class="primary" type="button" data-i18n="saveFile" hidden></button>
+              </header>
+              <p id="file-notice" class="message" role="status" hidden></p>
+              <div id="file-code" class="file-code" tabindex="0" hidden></div>
+              <textarea id="file-editor" wrap="off" spellcheck="false" data-i18n-aria="editFile" hidden></textarea>
+            </section>
+          </section>
+          <section id="side-terminal" class="side-content" role="tabpanel" aria-labelledby="side-tab-terminal" hidden>
+            <div class="side-row side-toolbar terminal-toolbar">
+              <span id="terminal-cwd" class="badge mono" data-i18n-title="terminalCwd">.</span>
+              <button type="button" data-terminal-command="git status">git status</button>
+              <button type="button" data-terminal-command="git diff --stat">git diff --stat</button>
+              <button type="button" data-terminal-command="pytest -q">pytest -q</button>
+              <button id="terminal-clear" type="button" data-i18n="clearTerminal"></button>
+            </div>
+            <p id="terminal-message" class="message" role="status" hidden></p>
+            <div id="terminal-output" tabindex="0" class="terminal-output" role="log" data-i18n-aria="terminalOutput">
+              <p class="side-empty" data-i18n="terminalEmpty"></p>
+            </div>
+            <form id="terminal-form" class="side-row side-toolbar terminal-form">
+              <span class="mono" aria-hidden="true">$</span>
+              <input id="terminal-input" class="side-grow mono" type="text" spellcheck="false" autocomplete="off" data-i18n-aria="terminalCommand" data-i18n-placeholder="terminalCommand">
+              <button id="terminal-run" class="primary" type="submit" data-i18n="runCommand"></button>
+              <button id="terminal-stop" class="danger" type="button" data-i18n="stop" hidden></button>
+            </form>
+          </section>
+          <section id="side-browser" class="side-content" role="tabpanel" aria-labelledby="side-tab-browser" hidden>
+            <form id="browser-form" class="side-row side-toolbar">
+              <button id="browser-back" class="icon-button" type="button" data-i18n-title="browserBack" data-i18n-aria="browserBack" disabled>←</button>
+              <button id="browser-forward" class="icon-button" type="button" data-i18n-title="browserForward" data-i18n-aria="browserForward" disabled>→</button>
+              <button id="browser-reload" class="icon-button" type="button" data-i18n-title="browserReload" data-i18n-aria="browserReload" disabled>↻</button>
+              <button id="browser-stop" class="icon-button" type="button" data-i18n-title="browserStop" data-i18n-aria="browserStop" hidden>✕</button>
+              <input id="browser-url" class="side-grow mono" type="text" spellcheck="false" autocomplete="off" data-i18n-aria="browserAddress" data-i18n-placeholder="browserAddress" required>
+              <button class="primary" type="submit" data-i18n="browserGo"></button>
+            </form>
+            <div class="side-row browser-shortcuts">
+              <button type="button" data-browser-url="localhost:3000">localhost:3000</button>
+              <button type="button" data-browser-url="localhost:5173">localhost:5173</button>
+              <button type="button" data-browser-url="localhost:8000">localhost:8000</button>
+              <button id="browser-dashboard" type="button" data-i18n="localDashboard"></button>
+            </div>
+            <p id="browser-status" class="browser-status" role="status"></p>
+            <div id="browser-viewport" class="browser-viewport">
+              <div class="browser-empty">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3Zm0 4h18m-14-2h.01m3 0h.01"/></svg>
+                <p data-i18n="browserEmpty"></p>
+              </div>
+            </div>
+          </section>
         </aside>
       </div>
     </section>
@@ -174,6 +274,16 @@
     <section id="settings" class="panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
       <header class="panel-header drag"><h1 data-i18n="settings"></h1></header>
       <div class="content">
+        <section class="card" aria-labelledby="appearance-title">
+          <div class="card-heading"><h2 id="appearance-title" data-i18n="appearance"></h2><p data-i18n="appearanceHelp"></p></div>
+          <div class="theme-cards" role="group" aria-labelledby="appearance-title">
+            <button type="button" data-theme-choice="obsidian" aria-pressed="true"><span class="theme-preview" aria-hidden="true"></span><span data-i18n="themeObsidian"></span></button>
+            <button type="button" data-theme-choice="slate" aria-pressed="false"><span class="theme-preview" aria-hidden="true"></span><span data-i18n="themeSlate"></span></button>
+            <button type="button" data-theme-choice="forest" aria-pressed="false"><span class="theme-preview" aria-hidden="true"></span><span data-i18n="themeForest"></span></button>
+            <button type="button" data-theme-choice="violet" aria-pressed="false"><span class="theme-preview" aria-hidden="true"></span><span data-i18n="themeViolet"></span></button>
+            <button type="button" data-theme-choice="paper" aria-pressed="false"><span class="theme-preview" aria-hidden="true"></span><span data-i18n="themePaper"></span></button>
+          </div>
+        </section>
         <p class="settings-storage" data-i18n="storageHelp"></p>
         <form id="settings-form" class="form-stack" autocomplete="off">
           <fieldset id="settings-fields" class="form-stack" disabled>

@@ -8,44 +8,61 @@ import socket
 import subprocess
 import sys
 import tomllib
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Barrier, Event, Thread
+from threading import Barrier, Event, Lock, Thread
+from types import SimpleNamespace
 from urllib.parse import quote, urlencode
 
 import pytest
 
 from harness.__main__ import build_parser, main
+from harness.context.manager import ContextManager
 from harness.desktop import DesktopStudioService, SolveConflictError, create_desktop_server
 from harness.desktop import server as desktop_http
 from harness.desktop import service as desktop_service
-from harness.events.schema import TokenUsage, ToolCallRequest
+from harness.events.schema import Observation, TokenUsage, ToolCallRequest
 from harness.events.stream import JsonlTrajectoryLogger
 from harness.llm.client import LLMResponse, MockLLMClient
 from harness.runtime.health import TunnelHealthMonitor, ZombieReaper
+from harness.tools.registry import ToolSpec
 
 TOKEN = "synthetic-desktop-token"
 KEY = "synthetic-gateway-primary"
 OTHER_KEY = "synthetic-gateway-secondary"
 MCP_SECRET = "synthetic-mcp-secret"
 MCP_ARG = "synthetic-mcp-arg-secret"
+GITHUB_TOKEN = "synthetic-github-credential"
 INSTANCE = "example__project-1"
 JOB_PATH = "/api/studio/solve/jobs"
 START = "/api/studio/solve/start"
 SETTINGS = "/api/studio/settings"
 PROBE = SETTINGS + "/test"
+FILES = "/api/studio/files"
+TERMINAL = "/api/studio/terminal"
+RESTRICTED_ERROR = "Workspace is in restricted mode; trust the workspace to run code or modify files"
 
 
 @pytest.fixture
 def workspace(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("LLM_API_KEY", "")
-    monkeypatch.setenv("LLM_API_KEYS", "")
+    setting_names = {
+        f"{'HARNESS' if section == 'context' else section.upper()}_{field.upper()}"
+        for section, fields in desktop_service._SETTING_FIELDS.items()
+        for field in fields
+    }
+    setting_names.update({"DOCKER_CONTEXT", "HARNESS_TRAJECTORIES_DIR", "SANDBOX_CMD_TIMEOUT"})
+    setting_names.update(f"LLM_{rate.upper()}_USD" for rate in desktop_service._RATE_FIELDS)
+    setting_names.update(
+        name for name in os.environ if name.startswith(("LLM_", "HARNESS_", "SANDBOX_"))
+        or desktop_service._SECRET_ENV_NAME.search(name)
+    )
+    for name in setting_names:
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("LLM_BASE_URL", "http://127.0.0.1:1/v1")
     monkeypatch.setenv("LLM_MODEL", "synthetic-model")
-    monkeypatch.setenv("LLM_USD_TO_CNY", "7.2")
     monkeypatch.setenv("HARNESS_TRAJECTORIES_DIR", str(tmp_path / "trajectories"))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
@@ -103,6 +120,57 @@ def connection(port, host="127.0.0.1"):
 def api(port, path, method="GET", data=None, *, token=TOKEN):
     code, _, payload = request(port, path, method, data, token=token)
     return code, json.loads(payload)
+
+
+def assert_restricted_http(port):
+    code, status = api(port, "/api/studio/status")
+    assert code == 200 and status["restricted"] is True
+    for route, body in (
+        (START, {"task": "Inspect the synthetic workspace"}),
+        (TERMINAL + "/exec", {"command": "touch terminal-fixture"}),
+        (FILES + "/write", {"path": "number.py", "content": "value = 2\n"}),
+        (FILES + "/mkdir", {"path": "fixture-folder"}),
+        (FILES + "/rename", {"path": "number.py", "new_path": "renamed.py"}),
+        (FILES + "/delete", {"path": "number.py"}),
+        ("/api/studio/mcp/discover", {"config_path": "fixture-mcp.json"}),
+    ):
+        assert api(port, route, "POST", body) == (403, {"error": RESTRICTED_ERROR})
+    code, listing = api(port, FILES + "/list")
+    assert code == 200 and "number.py" in [entry["path"] for entry in listing["entries"]]
+    code, source = api(port, FILES + "/read?path=number.py")
+    assert code == 200 and source["content"] == "value = 1\n"
+    assert api(port, SETTINGS)[0] == 200
+    assert api(port, JOB_PATH) == (200, {"jobs": []})
+    assert api(port, JOB_PATH + "/missing")[0] == 404
+    assert request(port, "/dashboard")[0] == 200
+
+
+def test_restricted_service_preserves_read_only_access(workspace, tmp_path, monkeypatch):
+    def unexpected_read(_repo):
+        pytest.fail("Restricted service attempted to load workspace dotenv")
+
+    monkeypatch.setattr(desktop_service, "_dotenv", unexpected_read)
+    settings_path = workspace / "harness-config.json"
+    service = DesktopStudioService(workspace, tmp_path / "runs", restricted=True, settings_path=settings_path)
+    with running(service, token=TOKEN) as port:
+        assert_restricted_http(port)
+        assert api(port, SETTINGS, "POST", {"llm": {"model": "synthetic-restricted-model"}}) == (
+            403, {"error": RESTRICTED_ERROR},
+        )
+    assert {entry.name for entry in workspace.iterdir()} == {".git", "number.py"}
+
+
+def test_permission_error_response_redacts_credentials(studio, monkeypatch):
+    monkeypatch.setenv("LLM_API_KEY", KEY)
+
+    def fail(_path):
+        raise PermissionError(f"Synthetic path denied for {KEY} and {TOKEN}")
+
+    monkeypatch.setattr(studio, "read_file", fail)
+    with running(studio, token=TOKEN) as port:
+        assert api(port, FILES + "/read?path=number.py") == (
+            403, {"error": "Synthetic path denied for [redacted] and [redacted]"},
+        )
 
 
 def raw_post(port, headers, body=b"", path="/api/studio/pool/gc"):
@@ -169,11 +237,13 @@ def test_token_auth_status_and_browser_boundaries(studio, workspace, monkeypatch
         assert calls[-1] == (TOKEN.encode(), TOKEN.encode())
         assert data == {
             "version": desktop_service.__version__,
+            "restricted": False,
             "default_repo": str(workspace), "default_runs_dir": str(studio.runs_dir),
             "default_mcp_config": str(primary), "llm_configured": True,
             "llm_model": "synthetic-model", "llm_base_url": "http://127.0.0.1:1/v1?key=[redacted]",
             "model": "synthetic-model",
             "usd_to_cny": 7.2, "active_job": None,
+            "active_jobs": [], "active_job_count": 0, "max_concurrent_jobs": 4,
         }
         assert all(value not in json.dumps(data) for value in (KEY, OTHER_KEY, TOKEN))
         assert request(port, "/dashboard")[0] == 200
@@ -226,7 +296,10 @@ def test_dashboard_routes_share_store_and_existing_urls(studio):
     with running(studio) as port:
         code, headers, html = request(port, "/dashboard")
         assert code == 200 and b"Ablation Overview" in html
-        assert headers["Content-Security-Policy"] == desktop_http._CSP
+        csp = headers["Content-Security-Policy"]
+        assert [part.strip() for part in csp.split(";") if "frame-ancestors" in part] == [
+            "frame-ancestors harness-studio://workbench",
+        ]
         assert request(port, "/")[2] == request(port, "/index.html")[2] == html
         assert request(port, "/dashboard", "HEAD")[2] == b""
         code, runs = api(port, "/api/runs")
@@ -343,6 +416,7 @@ def test_solve_end_to_end_live_progress_cleanup_and_conflict(
     cfg, pid_file = mcp_config
     monkeypatch.setenv("LLM_API_KEY", KEY)
     monkeypatch.setenv("LLM_API_KEYS", OTHER_KEY)
+    monkeypatch.setenv("GITHUB_TOKEN", GITHUB_TOKEN)
     monkeypatch.setattr(desktop_http, "_HEARTBEAT", .03)
     gate, waiting = Event(), Event()
     closed_loggers = []
@@ -373,7 +447,7 @@ def test_solve_end_to_end_live_progress_cleanup_and_conflict(
 
     mock = GatedLLM([
         LLMResponse(
-            content=f"{KEY} {OTHER_KEY} {TOKEN} {MCP_SECRET} {MCP_ARG}",
+            content=f"{KEY} {OTHER_KEY} {TOKEN} {MCP_SECRET} {MCP_ARG} {GITHUB_TOKEN}",
             tool_calls=[edit, ToolCallRequest("2", "mcp__test__echo", {})],
             usage=TokenUsage(prompt_tokens=10, cached_tokens=5, completion_tokens=2, cost_usd=.02),
         ),
@@ -388,7 +462,7 @@ def test_solve_end_to_end_live_progress_cleanup_and_conflict(
         configs.append(config)
         return mock
 
-    service = DesktopStudioService(workspace, tmp_path / "runs", llm_factory=factory)
+    service = DesktopStudioService(workspace, tmp_path / "runs", llm_factory=factory, max_concurrent_jobs=1)
     with running(service, token=TOKEN) as port:
         try:
             code, starting = api(port, START, "POST", {
@@ -446,8 +520,10 @@ def test_solve_end_to_end_live_progress_cleanup_and_conflict(
         assert records[0]["event_type"] == "task_started"
         assert records[-1]["event_type"] == "task_finished"
         assert records[-1]["payload"]["status"] == terminal["status"]
+        first_response = next(record for record in records if record["event_type"] == "llm_response")
+        assert first_response["payload"]["content"] == " ".join(["[redacted]"] * 6)
         combined = json.dumps([packets, terminal, records])
-        assert all(secret not in combined for secret in (KEY, OTHER_KEY, TOKEN, MCP_SECRET, MCP_ARG))
+        assert all(secret not in combined for secret in (KEY, OTHER_KEY, TOKEN, MCP_SECRET, MCP_ARG, GITHUB_TOKEN))
         assert "synthetic-gateway" not in records[0]["payload"]["task_preview"]
         assert_reaped(pid_file)
         code, _, replay = request(
@@ -491,18 +567,233 @@ def test_no_llm_configuration_fails_before_enqueuing(studio):
         assert api(port, JOB_PATH) == (200, {"jobs": []})
 
 
+def test_parallel_solves_stream_independently_and_cancel_one(workspace, tmp_path):
+    tasks = ("Synthetic task A", "Synthetic task B")
+    models = ("fixture-a", "fixture-b")
+    entered = {model: Event() for model in models}
+    release = {model: Event() for model in models}
+
+    def factory(config):
+        model = config.llm.model
+
+        class GatedLLM(MockLLMClient):
+            def chat(self, messages, tools=None):
+                entered[model].set()
+                assert release[model].wait(5)
+                return super().chat(messages, tools)
+
+        return GatedLLM([LLMResponse(tool_calls=[ToolCallRequest("1", "finish", {"summary": model})])])
+
+    service = DesktopStudioService(workspace, tmp_path / "runs", llm_factory=factory, max_concurrent_jobs=2)
+    try:
+        with running(service, token=TOKEN) as port, ExitStack() as clients:
+            job_ids, responses = [], []
+            for task, model in zip(tasks, models, strict=True):
+                code, job = api(port, START, "POST", {"task": task, "model": model})
+                assert code == 202
+                job_ids.append(job["job_id"])
+                client = clients.enter_context(connection(port))
+                client.request("GET", f"{JOB_PATH}/{job['job_id']}/events", headers={"X-Harness-Token": TOKEN})
+                stream = client.getresponse()
+                assert stream.status == 200
+                packet = sse_packet(stream)
+                assert packet is not None and packet[0] == "id: 1"
+                first = sse_data(packet)
+                assert first["event_type"] == "task_started"
+                assert first["run_id"] == job["job_id"]
+                assert first["payload"]["task_preview"] == task
+                responses.append((stream, first))
+
+            assert all(event.wait(5) for event in entered.values())
+            status = api(port, "/api/studio/status")[1]
+            assert status["active_job_count"] == status["max_concurrent_jobs"] == 2
+            assert [job["job_id"] for job in status["active_jobs"]] == job_ids[::-1]
+            assert status["active_job"] == status["active_jobs"][0]
+            assert all("patch" not in job for job in status["active_jobs"])
+            assert api(port, START, "POST", {"task": "At capacity"}) == (
+                409, {"error": "Too many active Solve jobs"},
+            )
+
+            first_id, second_id = job_ids
+            assert api(port, f"{JOB_PATH}/{first_id}/cancel", "POST", {})[1]["status"] == "cancelling"
+            release[models[0]].set()
+            for index, (stream, first) in enumerate(responses):
+                if index == 1:
+                    status = api(port, "/api/studio/status")[1]
+                    assert status["active_job_count"] == 1
+                    assert status["active_job"]["job_id"] == second_id
+                    assert status["active_job"]["status"] == "running"
+                    release[models[index]].set()
+                records = [first]
+                while (packet := sse_packet(stream)) is not None:
+                    if packet[0].startswith("id: "):
+                        records.append(sse_data(packet))
+                    if packet[0] == "event: done":
+                        terminal = sse_data(packet)
+                        assert terminal["job_id"] == job_ids[index]
+                        assert terminal["status"] == ("cancelled", "finished")[index]
+                        assert terminal["summary"] == ("Solve cancelled", models[1])[index]
+                        break
+                else:
+                    pytest.fail("Solve stream closed without its terminal snapshot")
+                assert records[-1]["event_type"] == "task_finished"
+                assert all(record["run_id"] == job_ids[index] for record in records)
+                log = tmp_path / "trajectories/desktop" / f"{job_ids[index]}.jsonl"
+                assert JsonlTrajectoryLogger.load(log) == records
+            status = api(port, "/api/studio/status")[1]
+            assert status["active_job"] is None
+            assert status["active_job_count"] == 0 and status["active_jobs"] == []
+    finally:
+        for event in release.values():
+            event.set()
+        service.shutdown()
+
+
+@pytest.mark.parametrize("limit", [True, 0, -1, 1.0, "2", None])
+def test_invalid_concurrent_job_limit(workspace, limit):
+    with pytest.raises(ValueError, match="max_concurrent_jobs must be a positive integer"):
+        DesktopStudioService(workspace, max_concurrent_jobs=limit)
+
+
+@pytest.mark.parametrize("outcome", ["finished", "cancelled", "error"])
+def test_solve_debounces_live_diffs_and_refreshes_final_patch(workspace, tmp_path, monkeypatch, outcome):
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(desktop_service, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    original_diff = desktop_service._SolveWorkspaceRuntime.git_diff
+    diff_values = []
+    reached_final_step, release = Event(), Event()
+
+    def track_diff(runtime):
+        diff_values.append((workspace / "number.py").read_text())
+        return original_diff(runtime)
+
+    monkeypatch.setattr(desktop_service._SolveWorkspaceRuntime, "git_diff", track_diff)
+
+    class EditingLLM(MockLLMClient):
+        def chat(self, messages, tools=None):
+            step = len(self.calls)
+            clock.now = (0.0, .25, 1.0, 1.25, 1.5)[step]
+            if step == 4:
+                reached_final_step.set()
+                assert release.wait(5)
+                if outcome == "error":
+                    raise RuntimeError("Synthetic failure after edits")
+            return super().chat(messages, tools)
+
+    responses = [
+        LLMResponse(tool_calls=[ToolCallRequest(str(n), "edit_file", {
+            "path": "number.py", "old_str": f"value = {n}", "new_str": f"value = {n + 1}",
+        })])
+        for n in range(1, 5)
+    ]
+    responses.append(LLMResponse(tool_calls=[ToolCallRequest("finish", "finish", {"summary": "Edited"})]))
+    service = DesktopStudioService(workspace, tmp_path / "runs", llm_factory=lambda _: EditingLLM(responses))
+    job_id = service.start_solve("Edit the synthetic file")["job_id"]
+    try:
+        assert reached_final_step.wait(5)
+        assert diff_values == ["value = 2\n", "value = 4\n"]
+        assert service.get_job(job_id)["patch"].endswith("+value = 4\n")
+        if outcome == "cancelled":
+            service.cancel_job(job_id)
+    finally:
+        release.set()
+        with service._changed:
+            assert service._changed.wait_for(lambda: job_id not in service._active_jobs, timeout=5)
+        service.shutdown()
+    job = service.get_job(job_id)
+    assert job["status"] == outcome
+    assert job["patch"].endswith("+value = 5\n")
+    assert diff_values == ["value = 2\n", "value = 4\n", "value = 5\n"]
+
+
+def test_job_history_evicts_oldest_completed_and_keeps_active_jobs(workspace, tmp_path, monkeypatch):
+    monkeypatch.setattr(desktop_service, "_FINISHED_JOB_LIMIT", 2)
+    entered, release = Event(), Event()
+    finish = LLMResponse(tool_calls=[ToolCallRequest("finish", "finish", {"summary": "Done"})])
+
+    class WaitingLLM(MockLLMClient):
+        def chat(self, messages, tools=None):
+            entered.set()
+            assert release.wait(5)
+            return super().chat(messages, tools)
+
+    clients = iter([WaitingLLM([finish]), *(MockLLMClient([finish]) for _ in range(3))])
+    service = DesktopStudioService(workspace, tmp_path / "runs", llm_factory=lambda _: next(clients))
+    try:
+        active = service.start_solve("First to start")["job_id"]
+        assert entered.wait(5)
+        completed = []
+        for _ in range(3):
+            job_id = service.start_solve("Quick job")["job_id"]
+            events, snapshot = service._subscribe_job(job_id, after=0, heartbeat=1)
+            assert list(events)[-1][1]["event_type"] == "task_finished"
+            completed.append(job_id)
+            if len(completed) == 1:
+                oldest_snapshot = snapshot
+        assert {job["job_id"] for job in service.list_jobs()} == {active, *completed[1:]}
+        with pytest.raises(KeyError):
+            service.get_job(completed[0])
+        assert oldest_snapshot()["status"] == "finished"
+        release.set()
+        list(service.subscribe_events(active))
+        assert {job["job_id"] for job in service.list_jobs()} == {active, completed[-1]}
+    finally:
+        release.set()
+        service.shutdown()
+
+
+def test_job_event_buffer_preserves_sse_ids_and_full_trajectory(workspace, tmp_path, monkeypatch):
+    monkeypatch.setattr(desktop_service, "_JOB_EVENT_LIMIT", 3)
+    entered, release = Event(), Event()
+    finish = LLMResponse(tool_calls=[ToolCallRequest("finish", "finish", {"summary": "Done"})])
+
+    class WaitingLLM(MockLLMClient):
+        def chat(self, messages, tools=None):
+            entered.set()
+            assert release.wait(5)
+            return super().chat(messages, tools)
+
+    service = DesktopStudioService(workspace, tmp_path / "runs", llm_factory=lambda _: WaitingLLM([finish]))
+    with running(service, token=TOKEN) as port:
+        job_id = service.start_solve("Synthetic event history")["job_id"]
+        events = service.subscribe_events(job_id)
+        try:
+            assert entered.wait(5)
+            assert next(events)[0] == 1
+        finally:
+            release.set()
+        with service._changed:
+            assert service._changed.wait_for(lambda: job_id not in service._active_jobs, timeout=5)
+        remaining = list(events)
+        records = JsonlTrajectoryLogger.load(tmp_path / "trajectories/desktop" / f"{job_id}.jsonl")
+        assert len(records) > 4
+        tail = list(enumerate(records, 1))[-3:]
+        assert remaining == tail
+        path = f"{JOB_PATH}/{job_id}/events"
+        for cursor, expected in ((1, tail), (len(records) - 1, tail[-1:])):
+            code, _, replay = request(port, path, token=TOKEN, headers={"Last-Event-ID": str(cursor)})
+            assert code == 200
+            assert [int(line[4:]) for line in replay.splitlines() if line.startswith(b"id: ")] == [
+                seq for seq, _ in expected
+            ]
+            assert b"event: done" in replay
+
+
 def test_simultaneous_starts_and_shutdown_join(workspace, tmp_path):
-    gate, entered = Event(), Event()
-    barrier = Barrier(3)
+    gate = Event()
+    entered = Barrier(3)
+    barrier = Barrier(4)
     outcomes = []
 
     class BlockingLLM(MockLLMClient):
         def chat(self, messages, tools=None):
-            entered.set()
+            entered.wait(timeout=5)
             assert gate.wait(5)
             return super().chat(messages, tools)
 
-    service = DesktopStudioService(workspace, tmp_path / "runs", llm_factory=lambda _: BlockingLLM([]))
+    service = DesktopStudioService(
+        workspace, tmp_path / "runs", llm_factory=lambda _: BlockingLLM([]), max_concurrent_jobs=2,
+    )
 
     def start():
         barrier.wait(timeout=5)
@@ -511,7 +802,7 @@ def test_simultaneous_starts_and_shutdown_join(workspace, tmp_path):
         except SolveConflictError:
             outcomes.append(None)
 
-    contenders = [Thread(target=start) for _ in range(2)]
+    contenders = [Thread(target=start) for _ in range(3)]
     for contender in contenders:
         contender.start()
     barrier.wait(timeout=5)
@@ -519,13 +810,16 @@ def test_simultaneous_starts_and_shutdown_join(workspace, tmp_path):
     try:
         for contender in contenders:
             contender.join(timeout=5)
-        assert len(outcomes) == 2 and outcomes.count(None) == 1
-        job_id = next(job["job_id"] for job in outcomes if job is not None)
-        assert entered.wait(5)
+        assert len(outcomes) == 3 and outcomes.count(None) == 1
+        job_ids = [job["job_id"] for job in outcomes if job is not None]
+        entered.wait(timeout=5)
+        with service._changed:
+            workers = tuple(service._workers.values())
         shutdown.start()
         with service._changed:
-            assert service._changed.wait_for(lambda: service._closing, timeout=.1)
+            assert service._changed.wait_for(lambda: service._closing, timeout=5)
         assert shutdown.is_alive()
+        assert all(service.get_job(job_id)["status"] == "cancelling" for job_id in job_ids)
         with pytest.raises(SolveConflictError, match="shutting down"):
             service.start_solve("After shutdown")
     finally:
@@ -533,21 +827,23 @@ def test_simultaneous_starts_and_shutdown_join(workspace, tmp_path):
         if shutdown.ident is not None:
             shutdown.join(timeout=5)
         service.shutdown()
-    assert service.get_job(job_id)["status"] == "cancelled"
+    assert len(workers) == 2 and all(not worker.is_alive() for worker in workers)
+    assert all(service.get_job(job_id)["status"] == "cancelled" for job_id in job_ids)
+    assert service.status()["active_job_count"] == 0
 
 
 def test_failed_solve_emits_redacted_terminal_events(workspace, tmp_path, monkeypatch):
-    monkeypatch.setenv("LLM_API_KEY", KEY)
+    monkeypatch.setenv("GITHUB_TOKEN", GITHUB_TOKEN)
 
     def fail(config):
-        raise RuntimeError(f"Synthetic startup failure for {KEY}")
+        raise RuntimeError(f"Synthetic startup failure for {GITHUB_TOKEN}")
 
     service = DesktopStudioService(workspace, tmp_path / "runs", llm_factory=fail)
     with running(service, token=TOKEN) as port:
         _, job = api(port, START, "POST", {"task": "test", "explorer_mode": "preflight"})
         target = f"{JOB_PATH}/{job['job_id']}"
         code, _, stream = request(port, target + "/events", token=TOKEN)
-        assert code == 200 and b"event: done" in stream and KEY.encode() not in stream
+        assert code == 200 and b"event: done" in stream and GITHUB_TOKEN.encode() not in stream
         code, job = api(port, target)
         assert code == 200 and job["status"] == "error"
         assert job["errors"] == ["Synthetic startup failure for [redacted]"]
@@ -555,7 +851,9 @@ def test_failed_solve_emits_redacted_terminal_events(workspace, tmp_path, monkey
 
 
 @pytest.mark.parametrize("mode", ["preflight", "tool"])
-def test_solve_explorer_modes_include_child_usage(mode, workspace, tmp_path):
+def test_solve_explorer_modes_include_child_usage(mode, workspace, tmp_path, monkeypatch):
+    monkeypatch.setenv("LLM_API_KEY", KEY)
+    (workspace / "number.py").write_text(f"value = 1  # {KEY}\n")
     report = LLMResponse(
         content=json.dumps({"root_cause_candidates": [], "related_symbols": [], "open_questions": []}),
         usage=TokenUsage(prompt_tokens=30, cached_tokens=10, cost_usd=.02),
@@ -564,7 +862,8 @@ def test_solve_explorer_modes_include_child_usage(mode, workspace, tmp_path):
     route = LLMResponse(tool_calls=[
         ToolCallRequest("explore", "explore_codebase", {"question": "Where is the value defined?"}),
     ])
-    mock = MockLLMClient([report, finish] if mode == "preflight" else [route, report, finish])
+    read = LLMResponse(tool_calls=[ToolCallRequest("read", "view_file", {"path": "number.py"})])
+    mock = MockLLMClient([read, report, finish] if mode == "preflight" else [route, read, report, finish])
     service = DesktopStudioService(workspace, tmp_path / "runs", llm_factory=lambda _: mock)
     with running(service, token=TOKEN) as port:
         code, job = api(port, START, "POST", {"task": "Inspect the synthetic repo", "explorer_mode": mode})
@@ -576,6 +875,105 @@ def test_solve_explorer_modes_include_child_usage(mode, workspace, tmp_path):
         assert job["status"] == "finished" and job["errors"] == []
         assert (job["prompt_tokens"], job["cached_tokens"], job["cost_usd"]) == (50, 10, .02)
         assert job["steps"] == (1 if mode == "preflight" else 2)
+    next_explorer_call = mock.calls[1 if mode == "preflight" else 2]
+    tool_message = next(msg for msg in next_explorer_call["messages"] if msg["role"] == "tool")
+    assert "value = 1  # [redacted]" in tool_message["content"] and KEY not in tool_message["content"]
+
+
+def test_solve_redacts_tool_observation_before_controller_context(workspace, tmp_path, monkeypatch):
+    monkeypatch.setenv("LLM_API_KEY", KEY)
+    original_registry = desktop_service.build_default_tool_registry
+    original_add = ContextManager.add_observation
+    observed = []
+
+    def build_registry(runtime, **kwargs):
+        registry = original_registry(runtime, **kwargs)
+        registry.register(ToolSpec("fixture_read", "Return synthetic data", {}, lambda: Observation(
+            "fixture_read", "ok", f"Public text {KEY}", metadata={"nested": [{KEY: f"Bearer {KEY}"}]},
+        )))
+        return registry
+
+    def add_observation(context, observation):
+        if observation.tool == "fixture_read":
+            observed.append(observation.to_dict())
+        original_add(context, observation)
+
+    monkeypatch.setattr(desktop_service, "build_default_tool_registry", build_registry)
+    monkeypatch.setattr(ContextManager, "add_observation", add_observation)
+    mock = MockLLMClient([
+        LLMResponse(tool_calls=[ToolCallRequest("test-read", "fixture_read", {})]),
+        LLMResponse(tool_calls=[ToolCallRequest("finish", "finish", {"summary": "Finished"})]),
+    ])
+    service = DesktopStudioService(workspace, tmp_path / "runs", llm_factory=lambda _: mock)
+    with running(service, token=TOKEN) as port:
+        code, job = api(port, START, "POST", {"task": "Read synthetic data"})
+        assert code == 202
+        target = f"{JOB_PATH}/{job['job_id']}"
+        assert request(port, target + "/events", token=TOKEN)[0] == 200
+        assert api(port, target)[1]["status"] == "finished"
+
+    assert len(observed) == 1
+    assert observed[0]["metadata"] == {"nested": [{"[redacted]": "Bearer [redacted]"}]}
+    assert "Public text [redacted]" in observed[0]["content"] and KEY not in observed[0]["content"]
+    tool_message = next(msg for msg in mock.calls[1]["messages"] if msg["role"] == "tool")
+    assert tool_message["tool_call_id"] == "test-read"
+    assert "Public text [redacted]" in tool_message["content"] and KEY not in tool_message["content"]
+
+
+def test_solve_runtime_protects_dotenv_and_settings(workspace):
+    settings_path = workspace / "harness-config.json"
+    protected = [".env", ".env.local", ".envrc", ".env-backup", settings_path.name, ".EnV-private/nested.txt"]
+    for name in protected:
+        path = workspace / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("synthetic fixture")
+    for alias, target in (("dotenv-alias", ".envrc"), ("settings-alias", settings_path.name)):
+        (workspace / alias).symlink_to(target)
+        protected.append(alias)
+    (workspace / "number.py").write_text("synthetic fixture\n")
+    runtime = desktop_service._SolveWorkspaceRuntime(workspace, desktop_service.SandboxConfig(), Lock(), settings_path)
+
+    for name in protected:
+        with pytest.raises(PermissionError, match="Path is protected"):
+            runtime.read_file(name)
+        with pytest.raises(PermissionError, match="Path is protected"):
+            runtime.write_file(name, "changed")
+        with pytest.raises(PermissionError, match="Path is protected"):
+            runtime.list_files(name)
+        with pytest.raises(PermissionError, match="Path is protected"):
+            runtime.search("synthetic", name, "", 10)
+        assert not runtime.file_exists(name)
+    assert runtime.list_files() == ["number.py"]
+    assert runtime.search("synthetic", ".", "", 10) == (
+        1, {"number.py": 1}, {"number.py": [(1, "synthetic fixture")]},
+    )
+    runtime.write_file("fixture/new.txt", "public fixture")
+    assert runtime.read_file("fixture/new.txt") == "public fixture"
+
+
+def test_solve_and_terminal_child_environments_exclude_credentials(workspace, studio, monkeypatch):
+    for name, value in (
+        ("HARNESS_DESKTOP_TOKEN", TOKEN), ("GITHUB_TOKEN", GITHUB_TOKEN), ("fixture_key", KEY),
+        ("FIXTURE_SECRET", "synthetic-secret"), ("FIXTURE_PASSWORD", "short"),
+        ("FIXTURE_AUTH", "synthetic-auth"),
+    ):
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("FIXTURE_LABEL", "public")
+    startup = workspace / "startup.sh"
+    startup.write_text("export FIXTURE_AUTH=synthetic-startup-secret\n")
+    monkeypatch.setenv("BASH_ENV", str(startup))
+    command = (
+        'printf "%s\\n" "${HARNESS_DESKTOP_TOKEN-unset}" "${GITHUB_TOKEN-unset}" "${fixture_key-unset}" '
+        '"${FIXTURE_SECRET-unset}" "${FIXTURE_PASSWORD-unset}" "${FIXTURE_AUTH-unset}"'
+    )
+    runtime = desktop_service._SolveWorkspaceRuntime(workspace, desktop_service.SandboxConfig(), Lock(), None)
+    result = runtime.run_command(command + '; printf "%s" "$FIXTURE_LABEL"')
+    assert result.exit_code == 0 and result.stdout.splitlines() == ["unset"] * 6 + ["public"]
+
+    # Exercise the subprocess environment without requiring an OS sandbox in the test runner.
+    monkeypatch.setattr(desktop_service, "_terminal_argv", lambda _repo, _cwd, cmd: ["/bin/sh", "-c", cmd])
+    result = studio.exec_terminal(command)
+    assert result["exit_code"] == 0 and result["output"].splitlines() == ["unset"] * 6
 
 
 def test_pool_monitor_and_reaper(studio, monkeypatch):
@@ -650,8 +1048,36 @@ def test_cli_defaults_and_bad_repo(workspace):
     assert main(["desktop", "serve", "--repo", str(workspace), "--settings-file", ".env"]) == 2
 
 
-@pytest.mark.parametrize("stop_signal", [signal.SIGTERM, signal.SIGINT])
-def test_cli_ready_line_auth_and_graceful_signals(workspace, tmp_path, stop_signal):
+def test_workspace_dotenv_can_be_disabled(workspace, monkeypatch):
+    (workspace / ".env").write_text("LLM_MODEL=synthetic-dotenv-model\n")
+    monkeypatch.delenv("LLM_MODEL")
+    assert DesktopStudioService(workspace).get_settings()["llm"]["model"] == "synthetic-dotenv-model"
+
+    def unexpected_read(_repo):
+        pytest.fail("Workspace dotenv reader called with loading disabled")
+
+    monkeypatch.setattr(desktop_service, "_dotenv", unexpected_read)
+    monkeypatch.setenv("LLM_MODEL", "synthetic-process-model")
+    service = DesktopStudioService(workspace, load_workspace_dotenv=False)
+    assert service.get_settings()["llm"]["model"] == "synthetic-process-model"
+
+
+def test_secrets_collect_generic_credentials(workspace, monkeypatch):
+    short = "1234567"
+    dotenv_secret = "synthetic-dotenv-credential"
+    (workspace / ".env").write_text(f"FIXTURE_PASSWORD={dotenv_secret}\n")
+    monkeypatch.setenv("GITHUB_TOKEN", f"  {GITHUB_TOKEN}  ")
+    monkeypatch.setenv("fixture_auth", "12345678")
+    monkeypatch.setenv("FIXTURE_SECRET", f"  {short}  ")
+    monkeypatch.setenv("FIXTURE_LABEL", "synthetic-public-value")
+    secrets = DesktopStudioService(workspace)._secrets()
+    assert {GITHUB_TOKEN, "12345678", dotenv_secret}.issubset(secrets)
+    assert short not in secrets and "synthetic-public-value" not in secrets
+    assert dotenv_secret not in DesktopStudioService(workspace, load_workspace_dotenv=False)._secrets()
+
+
+@pytest.mark.parametrize(("stop_signal", "restricted"), [(signal.SIGTERM, False), (signal.SIGINT, True)])
+def test_cli_ready_line_auth_and_graceful_signals(workspace, tmp_path, stop_signal, restricted):
     settings_path = tmp_path / "private" / "config.json"
     DesktopStudioService(workspace, settings_path=settings_path).update_settings({
         "llm": {"model": "cli-saved-model"},
@@ -660,7 +1086,7 @@ def test_cli_ready_line_auth_and_graceful_signals(workspace, tmp_path, stop_sign
         [sys.executable, "-m", "harness", "desktop", "serve", "--port", "0",
          "--runs-dir", str(tmp_path / "runs"), "--repo", str(workspace),
          "--token-env", "SYNTHETIC_DESKTOP_TOKEN", "--print-ready-json",
-         "--settings-file", str(settings_path)],
+         "--settings-file", str(settings_path), *(["--restricted"] if restricted else [])],
         env={"PATH": os.defpath, "SYNTHETIC_DESKTOP_TOKEN": TOKEN},
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     ) as child:
@@ -679,6 +1105,9 @@ def test_cli_ready_line_auth_and_graceful_signals(workspace, tmp_path, stop_sign
             assert request(port, "/api/studio/status")[0] == 401
             code, status = api(port, "/api/studio/status")
             assert code == 200 and status["model"] == "cli-saved-model"
+            assert status["restricted"] is restricted
+            if restricted:
+                assert_restricted_http(port)
             assert api(port, SETTINGS, "POST", {"llm": {"model": "cli-updated-model"}})[0] == 200
             child.send_signal(stop_signal)
             stdout, stderr = child.communicate(timeout=5)
@@ -702,7 +1131,6 @@ def test_settings_persist_merge_clear_and_reset(workspace, tmp_path, monkeypatch
         'SANDBOX_DOCKER_IMAGE=synthetic:default\n'
     )
     dot_env.write_text(dotenv_text)
-    monkeypatch.delenv("LLM_API_KEY")
     monkeypatch.setenv("LLM_API_KEYS", OTHER_KEY)
     saved_key = "synthetic-saved-secret"
     saved_secondary = "synthetic-saved-secondary"
@@ -1014,6 +1442,14 @@ def test_connection_probe_has_an_overall_deadline(workspace, monkeypatch):
         release.set()
 
 
+def test_connection_probe_returns_conflict_when_slots_are_full(studio):
+    with running(studio, token=TOKEN) as port, ExitStack() as occupied:
+        for _ in range(4):
+            assert studio._probe_slots.acquire(blocking=False)
+            occupied.callback(studio._probe_slots.release)
+        assert api(port, PROBE, "POST", {}) == (409, {"error": "Connection probes are busy"})
+
+
 def test_solve_uses_saved_settings_and_one_time_model_override(workspace, tmp_path):
     path = tmp_path / "settings.json"
     DesktopStudioService(workspace, settings_path=path).update_settings({
@@ -1075,21 +1511,403 @@ def test_pool_uses_saved_docker_context_without_changing_environment(studio, mon
 
 
 def test_key_rotation_refreshes_active_solve_redaction(workspace):
-    started = Event()
+    started = Barrier(3)
     release = Event()
 
     def factory(_config):
-        started.set()
-        release.wait(5)
+        started.wait(timeout=5)
+        assert release.wait(5)
         raise RuntimeError(f"synthetic failure {KEY} {OTHER_KEY}")
 
     studio = DesktopStudioService(workspace, llm_factory=factory)
     studio.update_settings({"llm": {"api_key": KEY}})
-    job_id = studio.start_solve("synthetic task")["job_id"]
     try:
-        assert started.wait(5)
+        job_ids = [studio.start_solve(f"synthetic task {index}")["job_id"] for index in range(2)]
+        started.wait(timeout=5)
         studio.update_settings({"llm": {"api_key": OTHER_KEY}})
     finally:
         release.set()
         studio.shutdown()
-    assert studio.get_job(job_id)["errors"] == ["synthetic failure [redacted] [redacted]"]
+    for job_id in job_ids:
+        assert studio.get_job(job_id)["errors"] == ["synthetic failure [redacted] [redacted]"]
+
+
+@pytest.mark.parametrize(("method", "route"), [
+    ("GET", FILES + "/list"),
+    ("GET", FILES + "/read?path=number.py"),
+    ("POST", FILES + "/write"),
+    ("POST", FILES + "/mkdir"),
+    ("POST", FILES + "/rename"),
+    ("POST", FILES + "/delete"),
+    ("GET", TERMINAL + "/status"),
+    ("POST", TERMINAL + "/exec"),
+    ("POST", TERMINAL + "/cancel"),
+])
+@pytest.mark.parametrize("configured", [True, False])
+def test_workbench_requires_token_and_loopback_host(studio, method, route, configured):
+    with running(studio, token=TOKEN if configured else None) as port:
+        assert request(port, route, method, {})[0] == 401
+        assert request(port, route, method, {}, token="synthetic-wrong")[0] == 401
+        assert request(port, route, method, {}, token=TOKEN,
+                       headers={"Host": "example.invalid"})[0] == 403
+        if not configured:
+            assert request(port, route, method, {}, token=TOKEN)[0] == 401
+
+
+def test_workspace_file_routes(studio, workspace, monkeypatch):
+    monkeypatch.setenv("LLM_API_KEY", KEY)
+    (workspace / "z-dir").mkdir()
+    (workspace / "a-dir").mkdir()
+    (workspace / "z-dir" / "Project..txt").write_text(f"credential={KEY}\n")
+    for folder in ("node_modules", "__pycache__", ".venv"):
+        (workspace / folder).mkdir()
+        (workspace / folder / "Project.txt").touch()
+    (workspace / ".git" / "Project.txt").touch()
+    (workspace / "alias").symlink_to(workspace / "z-dir", target_is_directory=True)
+
+    with running(studio, token=TOKEN) as port:
+        code, listing = api(port, FILES + "/list")
+        assert code == 200
+        assert listing["path"] == ""
+        assert listing["parent"] is None
+        assert [entry["name"] for entry in listing["entries"]] == [
+            ".venv", "__pycache__", "a-dir", "node_modules", "z-dir", "number.py",
+        ]
+        code, listing = api(port, FILES + "/list?path=z-dir")
+        assert code == 200
+        assert listing["path"] == "z-dir"
+        assert listing["parent"] == ""
+        assert listing["entries"] == [{
+            "name": "Project..txt", "path": "z-dir/Project..txt", "kind": "file",
+            "size": len(f"credential={KEY}\n"), "mtime": pytest.approx(
+                (workspace / "z-dir/Project..txt").stat().st_mtime,
+            ),
+        }]
+        for query in ("pRoJeCt", ".."):
+            code, listing = api(port, FILES + "/list?" + urlencode({"query": query}))
+            assert code == 200
+            assert [entry["path"] for entry in listing["entries"]] == ["z-dir/Project..txt"]
+
+        path = "z-dir/Project..txt"
+        code, result = api(port, FILES + "/read?" + urlencode({"path": path}))
+        assert code == 200
+        assert result == {
+            "path": path, "name": "Project..txt", "size": len(f"credential={KEY}\n"),
+            "mtime": pytest.approx((workspace / path).stat().st_mtime),
+            "is_binary": False, "truncated": False, "content": "credential=[redacted]\n",
+        }
+        assert api(port, FILES + "/read")[0] == 400
+        assert api(port, FILES + "/list?path=&path=z-dir")[0] == 400
+        assert api(port, FILES + "/mkdir", "POST", {"path": "new/dir"}) == (
+            200, {"path": "new/dir"},
+        )
+        assert api(port, FILES + "/write", "POST",
+                   {"path": "new/deeper/item.txt", "content": "hello"})[1]["size"] == 5
+        original = workspace / "new/deeper/item.txt"
+        assert original.read_text() == "hello"
+        assert api(port, FILES + "/rename", "POST",
+                   {"path": "new/deeper/item.txt", "new_path": "new/dir/moved.txt"}) == (
+            200, {"path": "new/dir/moved.txt"},
+        )
+        assert not original.exists()
+        assert (workspace / "new/dir/moved.txt").read_text() == "hello"
+        assert api(port, FILES + "/delete", "POST", {"path": "new"}) == (200, {"deleted": "new"})
+        assert not (workspace / "new").exists()
+
+
+def test_workspace_dotenv_paths_are_hidden_and_reserved(studio, workspace):
+    with running(studio, token=TOKEN) as port:
+        for path in (".env", ".env.local", ".envrc", ".env-backup", "nested/.ENV", "nested/.Env.TEST/child"):
+            assert api(port, FILES + "/mkdir", "POST", {"path": path})[0] == 400
+        assert not (workspace / ".env").exists() and not (workspace / "nested").exists()
+
+        (workspace / ".env").touch()
+        (workspace / ".env.local").mkdir()
+        (workspace / ".env.local" / "fixture.txt").touch()
+        (workspace / "nested").mkdir()
+        (workspace / "nested" / ".ENV.TEST").touch()
+        (workspace / "nested" / "public.env.txt").touch()
+        for path in (".envrc", ".env-backup"):
+            (workspace / path).write_text("synthetic protected content")
+            assert api(port, FILES + "/read?" + urlencode({"path": path}))[0] == 400
+            assert api(port, FILES + "/list?" + urlencode({"path": path}))[0] == 400
+            for action, body in (
+                ("write", {"path": path, "content": "changed"}),
+                ("mkdir", {"path": path}),
+                ("rename", {"path": path, "new_path": "renamed"}),
+                ("rename", {"path": "number.py", "new_path": path}),
+                ("delete", {"path": path}),
+            ):
+                assert api(port, FILES + "/" + action, "POST", body)[0] == 400
+            assert (workspace / path).read_text() == "synthetic protected content"
+        for query, expected in (
+            ({}, ["nested", "number.py"]),
+            ({"path": "nested"}, ["nested/public.env.txt"]),
+            ({"query": "env"}, ["nested/public.env.txt"]),
+            ({"query": "fixture"}, []),
+        ):
+            code, listing = api(port, FILES + "/list?" + urlencode(query))
+            assert code == 200
+            assert [entry["path"] for entry in listing["entries"]] == expected
+        assert api(port, FILES + "/list?path=.env.local")[0] == 400
+
+
+def test_workspace_search_cap_and_path_redaction(studio, workspace, monkeypatch):
+    monkeypatch.setenv("LLM_API_KEY", KEY)
+    (workspace / f"{KEY}.txt").touch()
+    assert studio.list_files(query=KEY)["entries"][0]["path"] == "[redacted].txt"
+    for index in range(210):
+        (workspace / f"match-{index:03}.txt").touch()
+    assert len(studio.list_files(query="MATCH")["entries"]) == 200
+
+
+@pytest.mark.parametrize("raw", [b"text\0tail", b"text\xfftail"])
+def test_workspace_read_binary(studio, workspace, raw):
+    (workspace / "binary").write_bytes(raw)
+    result = studio.read_file("binary")
+    assert result["is_binary"] is True
+    assert result["content"] == ""
+    assert result["truncated"] is False
+    assert result["size"] == len(raw)
+
+
+def test_workspace_write_limits_and_atomic_failure(studio, workspace, monkeypatch):
+    size = 512 * 1024
+    path = workspace / "limit"
+    assert studio.write_file("limit", "é" * (size // 2))["size"] == size
+    assert studio.read_file("limit")["size"] == size
+    with pytest.raises(ValueError, match="512 KiB"):
+        studio.write_file("limit", "a" * (size + 1))
+    path.write_bytes(b"a" * (size + 1))
+    with pytest.raises(ValueError, match="512 KiB"):
+        studio.read_file("limit")
+    path.write_text("original")
+    original_inode = path.stat().st_ino
+
+    def fail_replace(*args, **kwargs):
+        raise OSError("synthetic replacement failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(desktop_service.os, "replace", fail_replace)
+        with pytest.raises(ValueError, match="workspace path"):
+            studio.write_file("limit", "edited")
+    assert path.read_text() == "original"
+    assert path.stat().st_ino == original_inode
+    assert list(workspace.glob(".harness-write-*")) == []
+    studio.write_file("limit", "edited")
+    assert path.read_text() == "edited"
+    assert path.stat().st_ino != original_inode
+
+
+def test_workspace_path_guards(studio, workspace, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sentinel = outside / "synthetic.txt"
+    sentinel.write_text("fixture")
+    (workspace / ".env").write_text("SYNTHETIC_VALUE=fixture")
+    (workspace / ".env.local").write_text("SYNTHETIC_VALUE=fixture")
+    (workspace / "link").symlink_to(outside, target_is_directory=True)
+    (workspace / "linked-file").symlink_to(sentinel)
+    (workspace / "linked-dotenv").symlink_to(workspace / ".env")
+    (workspace / "hardlink").hardlink_to(sentinel)
+
+    for path in ("../outside/synthetic.txt", str(sentinel), "link/synthetic.txt", "linked-file",
+                 "linked-dotenv", ".git/config", ".GIT/config", ".env", ".env.local"):
+        with pytest.raises(ValueError):
+            studio.read_file(path)
+        with pytest.raises(ValueError):
+            studio.write_file(path, "replacement")
+        with pytest.raises(ValueError):
+            studio.rename_path(path, "renamed")
+        with pytest.raises(ValueError):
+            studio.rename_path("number.py", path)
+        with pytest.raises(ValueError):
+            studio.delete_path(path)
+    for path in ("..", ".git", "link", "link/child", str(outside)):
+        with pytest.raises(ValueError):
+            studio.list_files(path)
+        with pytest.raises(ValueError):
+            studio.create_directory(path)
+    with pytest.raises(ValueError):
+        studio.read_file("hardlink")
+    assert not studio.list_files(query="synthetic")["entries"]
+    assert sentinel.read_text() == "fixture"
+
+    for root in ("", "."):
+        with pytest.raises(ValueError):
+            studio.rename_path(root, "moved")
+        with pytest.raises(ValueError):
+            studio.rename_path("number.py", root)
+        with pytest.raises(ValueError):
+            studio.delete_path(root)
+
+    (workspace / "existing").write_text("keep")
+    with pytest.raises(ValueError, match="already exists"):
+        studio.rename_path("number.py", "existing")
+    assert (workspace / "existing").read_text() == "keep"
+    assert (workspace / "number.py").exists()
+
+    protected = workspace / "protected"
+    protected.mkdir()
+    (protected / ".env.test").touch()
+    (protected / "sibling").touch()
+    with pytest.raises(ValueError, match="protected"):
+        studio.delete_path("protected")
+    with pytest.raises(ValueError, match="protected"):
+        studio.rename_path("protected", "other")
+    assert (protected / "sibling").exists()
+    (workspace / "disposable").mkdir()
+    (workspace / "disposable" / "link").symlink_to(outside, target_is_directory=True)
+    assert studio.delete_path("disposable") == {"deleted": "disposable"}
+    assert sentinel.read_text() == "fixture"
+
+
+def test_workbench_http_body_limits(studio):
+    limit = 512 * 1024
+    with running(studio, token=TOKEN) as port:
+        assert api(port, FILES + "/write", "POST",
+                   {"path": "full.txt", "content": "x" * limit})[0] == 200
+        assert api(port, FILES + "/write", "POST",
+                   {"path": "too-large.txt", "content": "x" * (limit + 1)})[0] == 400
+        token_header = f"X-Harness-Token: {TOKEN}\r\n".encode()
+        for route, method_limit in ((FILES + "/write", 560), (TERMINAL + "/exec", 256),
+                                    (FILES + "/mkdir", 256), (TERMINAL + "/cancel", 256)):
+            length = f"Content-Length: {method_limit * 1024 + 1}\r\n\r\n".encode()
+            assert raw_post(port, token_header + length, path=route) == 413
+        assert request(port, TERMINAL + "/status", token=TOKEN,
+                       headers={"Content-Length": str(256 * 1024 + 1)})[0] == 413
+
+
+@pytest.fixture
+def terminal_sandbox(studio):
+    try:
+        result = studio.exec_terminal("printf '%s' synthetic-ready")
+    except ValueError as exc:
+        if str(exc) == "Terminal workspace sandbox is unavailable":
+            pytest.skip(str(exc))
+        raise
+    assert result["exit_code"] == 0 and result["output"] == "synthetic-ready"
+    return studio
+
+
+def test_terminal_cwd_and_result(terminal_sandbox, workspace, tmp_path, monkeypatch):
+    studio = terminal_sandbox
+    monkeypatch.setenv("LLM_API_KEY", KEY)
+    monkeypatch.setenv("GITHUB_TOKEN", GITHUB_TOKEN)
+    (workspace / "sub folder").mkdir()
+    (workspace / "sub folder" / "marker").write_text("sub")
+    (workspace / "marker").write_text("root")
+    (tmp_path / "outside").write_text("synthetic-private-file")
+    (workspace / "escape").symlink_to(tmp_path, target_is_directory=True)
+
+    with running(studio, token=TOKEN) as port:
+        def execute(command, **kwargs):
+            return api(port, TERMINAL + "/exec", "POST", {"command": command, **kwargs})
+
+        assert api(port, TERMINAL + "/status") == (
+            200, {"cwd": "", "running": False, "active_cmd_id": None},
+        )
+        code, result = execute(f"printf '%s' {GITHUB_TOKEN}; printf ' stderr' >&2; exit 17")
+        assert code == 200
+        assert result["output"] == "[redacted] stderr"
+        assert GITHUB_TOKEN not in result["command"]
+        assert result["cwd"] == ""
+        assert result["exit_code"] == 17
+        assert (result["timed_out"], result["cancelled"], result["truncated"]) == (False, False, False)
+        assert result["cmd_id"] and result["duration_ms"] >= 0
+        assert execute("cd 'sub folder'")[1]["cwd"] == "sub folder"
+        assert execute("cat marker")[1]["output"] == "sub"
+        assert execute("cat marker", cwd="")[1]["output"] == "root"
+        assert api(port, TERMINAL + "/status")[1]["cwd"] == "sub folder"
+        assert execute("cd ..")[1]["cwd"] == ""
+        for command, options in (("cd ..", {}), ("cd escape", {}), ("cd /", {}),
+                                 ("pwd", {"cwd": "escape"}), ("pwd", {"cwd": ".."})):
+            assert execute(command, **options)[0] == 400
+        for command in ("cat ../outside", "cat escape/outside", "printf bad > ../outside"):
+            code, result = execute(command)
+            assert code == 200 and result["exit_code"] != 0
+            assert "synthetic-private-file" not in result["output"]
+        assert (tmp_path / "outside").read_text() == "synthetic-private-file"
+        assert execute("printf '%s' \"${LLM_API_KEY-unset}\"")[1]["output"] == "unset"
+        assert api(port, TERMINAL + "/cancel", "POST", {}) == (
+            200, {"cancelled": False, "active_cmd_id": None},
+        )
+
+
+@pytest.mark.parametrize("body", [
+    {"command": ""}, {"command": " "}, {"command": None}, {"command": 7},
+    {"command": "pwd", "cwd": []}, {"command": "pwd", "timeout_seconds": True},
+    {"command": "pwd", "timeout_seconds": 1.0}, {"command": "pwd", "timeout_seconds": 0},
+    {"command": "pwd", "timeout_seconds": 301},
+])
+def test_terminal_invalid_input(studio, body):
+    with running(studio, token=TOKEN) as port:
+        assert api(port, TERMINAL + "/exec", "POST", body)[0] == 400
+
+
+def test_terminal_output_limit_and_timeout(terminal_sandbox, monkeypatch):
+    studio = terminal_sandbox
+    monkeypatch.setenv("LLM_API_KEY", KEY)
+    result = studio.exec_terminal(f"head -c 131065 /dev/zero | tr '\\000' x; printf '%s' {KEY}")
+    assert result["truncated"] is True
+    assert len(result["output"].encode("utf-8")) <= 128 * 1024
+    assert "synthet" not in result["output"]
+    assert result["output"].startswith("x" * 131065)
+    result = studio.exec_terminal("printf ready; sleep 30", timeout_seconds=1)
+    assert result["output"] == "ready"
+    assert result["timed_out"] is True
+    assert result["cancelled"] is False
+    assert result["exit_code"] != 0
+    assert studio.terminal_status()["running"] is False
+    assert studio.exec_terminal("printf next")["output"] == "next"
+
+
+@pytest.mark.parametrize("stop", ["cancel", "shutdown"])
+def test_terminal_cancellation_reaps_process_group(terminal_sandbox, workspace, stop):
+    studio = terminal_sandbox
+    marker = workspace / "terminal-pids"
+    # Both the shell and its child ignore SIGTERM so cleanup must escalate.
+    command = "trap '' TERM; sleep 30 & child=$!; printf '%s %s' \"$$\" \"$child\" > terminal-pids; wait"
+    results = []
+    with running(studio, token=TOKEN) as port:
+        worker = Thread(target=lambda: results.append(
+            api(port, TERMINAL + "/exec", "POST", {"command": command}),
+        ))
+        worker.start()
+        try:
+            for _ in range(200):
+                if marker.exists() and len(marker.read_text().split()) == 2:
+                    break
+                Event().wait(.01)
+            pids = list(map(int, marker.read_text().split()))
+            assert len(pids) == 2
+            code, status = api(port, TERMINAL + "/status")
+            assert code == 200
+            assert status["running"] and status["active_cmd_id"]
+            assert api(port, TERMINAL + "/exec", "POST", {"command": "pwd"})[0] == 409
+            if stop == "cancel":
+                assert api(port, TERMINAL + "/cancel", "POST", {}) == (
+                    200, {"cancelled": True, "active_cmd_id": status["active_cmd_id"]},
+                )
+            else:
+                studio.shutdown()
+            worker.join(timeout=5)
+            assert not worker.is_alive()
+            assert results and results[0][0] == 200
+            assert results[0][1]["cancelled"] and not results[0][1]["timed_out"]
+            assert results[0][1]["cmd_id"] == status["active_cmd_id"]
+            assert api(port, TERMINAL + "/status")[1]["active_cmd_id"] is None
+            if sys.platform == "darwin":
+                # Linux's PID-namespace IDs are local to bubblewrap.
+                for pid in pids:
+                    for _ in range(200):
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            break
+                        Event().wait(.01)
+                    else:
+                        pytest.fail("Terminal process remained after cancellation")
+        finally:
+            studio.cancel_terminal()
+            worker.join(timeout=5)

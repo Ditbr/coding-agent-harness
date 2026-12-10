@@ -13,16 +13,88 @@ const statusKeys = {
 let session;
 let workspaceRequests = new AbortController();
 let activePanel = "solve";
-let jobs = [];
-let jobsRequest = 0;
-let historyState = "noThreads";
-let runningJob;
+const workspaceStates = new Map();
+let workspace = createWorkspaceState();
 let thread;
-let busy = false;
-let cancelPending = false;
-let diffOpen = false;
+
+const composerFields = [
+  "task", "thinking", "explorer", "repomap", "verification", "compaction",
+  "loop-guard", "solve-strict", "max-steps", "max-cost",
+];
+const restrictedNotices = new Map([
+  ["solve-message", "restrictedSolve"], ["terminal-message", "restrictedTerminal"],
+  ["file-message", "restrictedFiles"], ["discover-message", "restrictedDiscovery"],
+]);
+
+function restrictedWorkspace() {
+  return session?.trustWorkspace === false;
+}
+
+function renderRestrictedNotices() {
+  for (const [id, key] of restrictedNotices) {
+    const anchor = byId(id);
+    const noticeId = id + "-restricted";
+    let notice = byId(noticeId);
+    if (!notice) {
+      notice = translated("p", key, "message");
+      notice.id = noticeId;
+      notice.setAttribute("role", "status");
+      anchor.before(notice);
+    }
+    notice.textContent = t(key);
+    notice.hidden = !restrictedWorkspace();
+  }
+}
+
+function createWorkspaceState() {
+  return {
+    requests: new AbortController(),
+    jobs: [], jobsRequest: 0, historyState: "noThreads", submitting: false,
+    pendingCancels: new Set(),
+    terminal: { status: { cwd: "", running: false }, history: [], index: 0, draft: "" },
+  };
+}
+let sideTab = null;
+let sideSelection = "diff";
+let workspaceListKey;
 let renderedPatch;
 let dashboardOrigin;
+const themeStorageKey = "harness.desktop.theme";
+const themes = new Set(["obsidian", "slate", "forest", "violet", "paper"]);
+const defaultTheme = "obsidian";
+let activeTheme;
+
+function getTheme() {
+  if (activeTheme) return activeTheme;
+  try {
+    const saved = localStorage.getItem(themeStorageKey);
+    if (themes.has(saved)) return saved;
+  } catch {
+    // The theme remains available for this window when storage is blocked.
+  }
+  return defaultTheme;
+}
+
+function applyTheme(themeId) {
+  activeTheme = themes.has(themeId) ? themeId : defaultTheme;
+  try {
+    localStorage.setItem(themeStorageKey, activeTheme);
+  } catch {
+    // Keep the selected theme for this window.
+  }
+  document.documentElement.dataset.theme = activeTheme;
+  for (const button of document.querySelectorAll("[data-theme-choice]")) {
+    button.setAttribute("aria-pressed", String(button.dataset.themeChoice === activeTheme));
+  }
+  syncDashboardTheme();
+}
+
+function bindThemeControls() {
+  applyTheme(getTheme());
+  for (const button of document.querySelectorAll("[data-theme-choice]")) {
+    button.addEventListener("click", () => applyTheme(button.dataset.themeChoice));
+  }
+}
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -53,7 +125,8 @@ function message(id, key, { params, detail, error = false } = {}) {
 
 const localizedErrors = {
   "LLM_API_KEY is not configured": "llmMissing",
-  "A Solve job is already active": "jobConflict",
+  "Too many active Solve jobs": "jobLimitReached",
+  "Desktop service is shutting down": "serviceShuttingDown",
   "task must be nonempty": "taskRequired",
 };
 
@@ -63,9 +136,9 @@ function problem(id, key, error) {
   message(id, known ? localizedErrors[detail] : key, { error: true, detail: known ? "" : detail });
 }
 
-async function api(route, { data, cursor, signal = workspaceRequests.signal } = {}) {
-  if (!session?.token) throw new Error(t("workspaceNeeded"));
-  const headers = { "X-Harness-Token": session.token };
+async function api(route, { data, cursor, signal = workspaceRequests.signal, token = session?.token } = {}) {
+  if (!token) throw new Error(t("workspaceNeeded"));
+  const headers = { "X-Harness-Token": token };
   if (cursor !== undefined) headers["Last-Event-ID"] = String(cursor);
   if (data !== undefined) headers["Content-Type"] = "application/json";
   const response = await fetch("/api/studio/" + route, {
@@ -97,17 +170,17 @@ function tone(status) {
 }
 
 function active(job) {
-  return job && ["running", "cancelling"].includes(job.status);
+  return ["running", "cancelling"].includes(job?.status);
 }
 
 function updateControls() {
-  const working = Boolean(runningJob);
-  byId("choose-workspace").disabled = busy || working || settingsBusy;
-  byId("start").hidden = working;
-  byId("start").disabled = busy || working || !session?.token;
-  byId("stop").hidden = !working;
-  byId("stop").disabled = !working || cancelPending || runningJob.status === "cancelling";
-  byId("stop").title = working ? runningJob.task : "";
+  const currentRunning = active(thread?.snapshot);
+  byId("start").hidden = currentRunning;
+  byId("start").disabled = workspace.submitting || currentRunning || !session?.token || restrictedWorkspace();
+  byId("stop").hidden = !currentRunning;
+  byId("stop").disabled = !currentRunning || workspace.pendingCancels.has(thread.snapshot.job_id)
+    || thread.snapshot.status === "cancelling";
+  byId("stop").title = currentRunning ? thread.snapshot.task : "";
   byId("refresh-dashboard").disabled = !session?.apiBaseUrl;
 }
 
@@ -125,8 +198,8 @@ function renderMetrics(job) {
   }).format(job?.cost_cny ?? 0);
 }
 
-function setPatch(patch = "") {
-  if (renderedPatch === patch) return;
+function setPatch(patch = "", force = false) {
+  if (!force && renderedPatch === patch) return;
   renderedPatch = patch;
   const lines = patch ? patch.replace(/\r?\n$/, "").split(/\r?\n/) : [];
   const nodes = document.createDocumentFragment();
@@ -157,14 +230,6 @@ function setPatch(patch = "") {
   byId("copy-patch").disabled = !patch;
 }
 
-function showDiff(open) {
-  diffOpen = open;
-  byId("diff-drawer").hidden = !open;
-  byId("toggle-diff").setAttribute("aria-expanded", String(open));
-  if (open && active(thread?.snapshot)) scheduleSnapshot(thread, 0);
-  if (!open && byId("diff-drawer").contains(document.activeElement)) byId("toggle-diff").focus();
-}
-
 function jobRoute(job) {
   return "solve/jobs/" + encodeURIComponent(job.job_id);
 }
@@ -174,8 +239,8 @@ function renderHistory() {
   const focused = list.contains(document.activeElement) ? document.activeElement.dataset.job : null;
   const nodes = document.createDocumentFragment();
   let restoreFocus;
-  if (!jobs.length) nodes.append(translated("li", historyState, "muted"));
-  for (const job of jobs) {
+  if (!workspace.jobs.length) nodes.append(translated("li", workspace.historyState, "muted"));
+  for (const job of workspace.jobs) {
     const button = element("button");
     button.type = "button";
     button.dataset.job = job.job_id;
@@ -215,9 +280,11 @@ function renderThreadHeader() {
 
 function updateSnapshot(view, snapshot) {
   if (thread !== view || (!active(view.snapshot) && active(snapshot))) return;
+  if (view.snapshot.status === "cancelling" && snapshot.status === "running") return;
   view.snapshot = { ...view.snapshot, ...snapshot };
   setPatch(view.snapshot.patch);
   renderThreadHeader();
+  updateControls();
 }
 
 function scheduleSnapshot(view, delay = 350) {
@@ -331,7 +398,7 @@ function appendEvent(view, event) {
     const body = element("div", null, "event-body");
     node.append(summary, body);
     card = { node, body, status };
-    node.addEventListener("toggle", () => { if (thread === view) renderStepsBar(); });
+    node.addEventListener("toggle", () => { if (thread?.cards.includes(node)) renderStepsBar(); });
     view.cards.push(node);
     log.append(node);
     if (callKey) view.calls.set(callKey, card);
@@ -424,8 +491,6 @@ async function followThread(view) {
         clearTimeout(view.snapshotTimer);
         updateSnapshot(view, final);
         if (!view.cards.length) byId("events").replaceChildren(translated("p", "noEvents", "empty"));
-        if (runningJob?.job_id === final.job_id) runningJob = null;
-        updateControls();
         if (follow) followBottom(recentLog());
         void refreshJobs();
         return;
@@ -442,6 +507,7 @@ async function followThread(view) {
         retry.remove();
         void followThread(view);
       });
+      view.retry = retry;
       byId("events").append(retry);
       message("solve-message", "eventUnavailable", { error: true });
       return;
@@ -460,8 +526,8 @@ function discardThread() {
   thread = null;
 }
 
-function selectThread(job) {
-  selectTab(tabs[0]);
+function selectThread(job, { preservePanel = false } = {}) {
+  if (!preservePanel) selectTab(tabs[0]);
   if (thread?.snapshot.job_id === job.job_id) return;
   discardThread();
   message("solve-message");
@@ -475,6 +541,7 @@ function selectThread(job) {
   }
   renderThreadHeader();
   renderHistory();
+  updateControls();
   byId("welcome").hidden = Boolean(thread);
   byId("thread").hidden = !thread;
   renderStepsBar();
@@ -491,35 +558,46 @@ function newThread({ preservePanel = false } = {}) {
   byId("solve-form").reset();
   syncComposer(false);
   setPatch();
-  showDiff(false);
   message("solve-message");
   message("diff-message");
   renderThreadHeader();
   renderHistory();
+  updateControls();
   if (activePanel === "solve") byId("task").focus();
 }
 
-async function refreshJobs() {
-  if (!session?.token) return;
-  const request = ++jobsRequest;
-  const signal = workspaceRequests.signal;
+async function refreshJobs(state = workspace, token = session?.token) {
+  if (!token) return;
+  const request = ++state.jobsRequest;
+  const signal = state.requests.signal;
   try {
-    const result = await jsonApi("solve/jobs");
-    if (signal.aborted || request !== jobsRequest) return;
-    jobs = result.jobs;
-    runningJob = jobs.find(active) ?? null;
-    historyState = "noThreads";
-    const selected = jobs.find(job => job.job_id === thread?.snapshot.job_id);
-    if (selected && !thread.done && (active(selected) || !thread.snapshotLoading)) {
-      updateSnapshot(thread, selected);
-      if (!active(selected)) scheduleSnapshot(thread, 0);
+    const result = await jsonApi("solve/jobs", { token, signal });
+    if (signal.aborted || request !== state.jobsRequest) return;
+    state.jobs = result.jobs;
+    state.historyState = "noThreads";
+    if (workspace === state) {
+      const selected = state.jobs.find(job => job.job_id === thread?.snapshot.job_id);
+      if (selected && !thread.done && (active(selected) || !thread.snapshotLoading)) {
+        updateSnapshot(thread, selected);
+        if (!active(selected)) scheduleSnapshot(thread, 0);
+      }
+      updateControls();
+      renderHistory();
     }
-    updateControls();
-    renderHistory();
+    renderWorkspace();
   } catch {
-    if (signal.aborted || request !== jobsRequest || jobs.length) return;
-    historyState = "historyError";
-    renderHistory();
+    if (signal.aborted || request !== state.jobsRequest || state.jobs.length) return;
+    state.historyState = "historyError";
+    if (workspace === state) renderHistory();
+  }
+}
+
+function refreshAllJobs(skip) {
+  for (const { id, token } of session?.workspaces ?? []) {
+    const state = workspaceStates.get(id);
+    if (state && state !== skip && !state.polling) {
+      state.polling = refreshJobs(state, token).finally(() => { state.polling = null; });
+    }
   }
 }
 
@@ -569,6 +647,7 @@ const settingsInputs = new Map();
 let settings;
 let settingsBusy = false;
 let settingsLoading = false;
+let settingsGeneration = 0;
 let probe;
 let gatewayProbe;
 
@@ -639,9 +718,9 @@ function setClear(button, input, clear) {
   renderKeyHints();
 }
 
-function syncComposer(preserve = true, previousSettings) {
+function syncComposer(preserve = true, previousSettings, draftModel) {
   const model = byId("run-model");
-  const old = preserve ? model.value : "";
+  const old = draftModel ?? (preserve ? model.value : "");
   const effective = settings?.llm.model;
   const label = effective ? t("defaultModel", { model: effective }) : t("default");
   const defaultOption = element("option", label);
@@ -691,29 +770,30 @@ function applySettings(snapshot) {
   byId("api-keys").value = "";
   setClear("clear-key", "api-key", false);
   setClear("clear-keys", "api-keys", false);
-  syncComposer(Boolean(previous), previous);
+  syncComposer(Boolean(previous || workspace.view?.composer), previous);
   updateGateway();
 }
 
 function editSettingsControls() {
-  byId("settings-fields").disabled = !settings || settingsBusy;
+  byId("settings-fields").disabled = !settings || settingsBusy || settingsLoading;
   updateControls();
 }
 
 async function loadSettings() {
   if (!session?.token || settingsLoading || settingsBusy) return;
-  const signal = workspaceRequests.signal;
+  const generation = settingsGeneration;
   settingsLoading = true;
+  editSettingsControls();
   message("settings-message", "settingsLoading");
   try {
     const snapshot = await jsonApi("settings");
-    if (signal.aborted) return;
+    if (generation !== settingsGeneration) return;
     applySettings(snapshot);
     message("settings-message");
   } catch (error) {
-    if (!signal.aborted) problem("settings-message", "settingsFailed", error);
+    if (generation === settingsGeneration) problem("settings-message", "settingsFailed", error);
   } finally {
-    if (!signal.aborted) {
+    if (generation === settingsGeneration) {
       settingsLoading = false;
       updateGateway();
       editSettingsControls();
@@ -764,28 +844,31 @@ function clearProbe() {
 }
 
 async function saveSettings(reset = false) {
-  if (!settings || settingsBusy) return;
+  if (!settings || settingsBusy || settingsLoading) return;
   const data = reset ? { reset: true } : readSettingsUpdate();
+  const generation = settingsGeneration;
   settingsBusy = true;
   editSettingsControls();
   message("settings-message", "saving");
   try {
-    const snapshot = await jsonApi("settings", { data });
+    const snapshot = await jsonApi("settings", { data, signal: workspace.requests.signal });
+    if (generation !== settingsGeneration) return;
     gatewayProbe = undefined;
     clearProbe();
     applySettings(snapshot);
     loadedPool = false;
     message("settings-message", reset ? "resetDone" : "saved");
   } catch (error) {
-    problem("settings-message", "saveFailed", error);
+    if (generation === settingsGeneration) problem("settings-message", "saveFailed", error);
   } finally {
     settingsBusy = false;
+    if (generation !== settingsGeneration) await loadSettings();
     editSettingsControls();
   }
 }
 
 async function testConnection() {
-  if (!settings || settingsBusy) return;
+  if (!settings || settingsBusy || settingsLoading) return;
   const fields = ["base_url", "model", "timeout_seconds"].map(key => getSetting("llm", key));
   if (fields.some(input => !input.reportValidity())) return;
   if (["clear-key", "clear-keys"].some(id => byId(id).getAttribute("aria-pressed") === "true")) {
@@ -801,6 +884,7 @@ async function testConnection() {
   const pool = byId("api-keys").value.trim();
   const testKey = key || pool.split(/[,\r\n]/).map(value => value.trim()).find(Boolean);
   if (testKey) data.api_key = testKey;
+  const signal = workspaceRequests.signal;
   const installed = !testKey && !Object.hasOwn(data, "base_url") && !Object.hasOwn(data, "model");
   settingsBusy = true;
   editSettingsControls();
@@ -808,15 +892,20 @@ async function testConnection() {
   probe = { pending: true };
   renderProbe();
   try {
-    probe = await jsonApi("settings/test", { data });
+    const result = await jsonApi("settings/test", { data });
+    if (signal.aborted) return;
+    probe = result;
     if (installed) gatewayProbe = probe.ok;
   } catch (error) {
-    probe = { ok: false, detail: error.detail };
+    if (!signal.aborted) probe = { ok: false, detail: error.detail };
   } finally {
     settingsBusy = false;
+    if (signal.aborted) await loadSettings();
+    else {
+      renderProbe();
+      updateGateway();
+    }
     editSettingsControls();
-    renderProbe();
-    updateGateway();
   }
 }
 
@@ -834,10 +923,14 @@ function openDashboard(force = false) {
   const base = session?.apiBaseUrl;
   frame.hidden = !base;
   message("dashboard-message", base ? null : "workspaceNeeded");
-  if (!base) return;
+  if (!base) {
+    if (dashboardOrigin) frame.removeAttribute("src");
+    dashboardOrigin = undefined;
+    return;
+  }
   const url = new URL("/dashboard", base);
   if (force || url.origin !== dashboardOrigin) {
-    url.search = new URLSearchParams({ lang: getLang(), theme: "dark" });
+    url.search = new URLSearchParams({ lang: getLang(), theme: getTheme() });
     dashboardOrigin = url.origin;
     frame.src = url.href;
   }
@@ -847,6 +940,13 @@ function syncDashboardLanguage() {
   const frame = byId("dashboard-frame");
   if (dashboardOrigin && frame.src) {
     frame.contentWindow?.postMessage({ type: "harness:set-lang", lang: getLang() }, dashboardOrigin);
+  }
+}
+
+function syncDashboardTheme() {
+  const frame = byId("dashboard-frame");
+  if (dashboardOrigin && frame.src) {
+    frame.contentWindow?.postMessage({ type: "harness:set-theme", theme: getTheme() }, dashboardOrigin);
   }
 }
 
@@ -869,7 +969,7 @@ function fillTable(id, rows, columns, emptyKey) {
 
 function editViewControls() {
   const ready = Boolean(session?.token);
-  byId("discover").disabled = !ready || discoveryBusy;
+  byId("discover").disabled = !ready || discoveryBusy || restrictedWorkspace();
   byId("refresh-pool").disabled = !ready || poolBusy;
   byId("preview-gc").disabled = !ready || gcBusy;
   byId("execute-gc").disabled = !ready || gcBusy;
@@ -893,7 +993,7 @@ function renderDiscovery() {
 
 async function discover(event) {
   event.preventDefault();
-  if (!session?.token || discoveryBusy) return;
+  if (!session?.token || discoveryBusy || restrictedWorkspace()) return;
   const signal = workspaceRequests.signal;
   const data = { config_path: byId("hub-config").value.trim(), strict: byId("hub-strict").checked };
   if (!data.config_path) return;
@@ -1015,8 +1115,9 @@ function renderGc() {
 async function collectGarbage(event) {
   event.preventDefault();
   if (!session?.token || gcBusy) return;
-  const signal = workspaceRequests.signal;
   const dryRun = event.submitter?.value !== "execute";
+  if (!dryRun && !window.confirm(t("gcExecuteConfirm"))) return;
+  const signal = workspaceRequests.signal;
   gcBusy = true;
   gcReport = null;
   editViewControls();
@@ -1041,12 +1142,14 @@ async function collectGarbage(event) {
 function selectTab(tab, focus = false) {
   const previous = activePanel;
   activePanel = tab.dataset.panel;
+  if (activePanel !== "solve" && previous === "solve") syncBrowserViewport();
   for (const item of tabs) {
     const selected = item === tab;
     item.setAttribute("aria-selected", String(selected));
     item.tabIndex = selected ? 0 : -1;
     byId(item.dataset.panel).hidden = !selected;
   }
+  if (activePanel === "solve" && previous !== "solve") syncBrowserViewport();
   if (focus) tab.focus();
   if (activePanel === "dashboard") openDashboard();
   if (activePanel === "mcp" && previous !== "mcp" && !byId("client-config").textContent) void generateConfig();
@@ -1055,44 +1158,113 @@ function selectTab(tab, focus = false) {
 }
 
 function renderWorkspace() {
-  const directory = session?.workspaceDir;
-  const name = directory?.split(/[\\/]/).filter(Boolean).at(-1);
-  byId("workspace-name").textContent = name ?? directory ?? t("chooseWorkspace");
-  byId("choose-workspace").title = directory ?? t("chooseWorkspace");
+  const entries = (session?.workspaces ?? []).map(entry => ({
+    ...entry, count: workspaceStates.get(entry.id).jobs.filter(active).length,
+  }));
   byId("shortcut").textContent = t(session?.platform === "darwin" ? "shortcutMac" : "shortcutOther");
+  const key = JSON.stringify([getLang(), session?.activeWorkspaceId, entries.map(({ id, trustWorkspace, count }) =>
+    [id, trustWorkspace, count])]);
+  if (workspaceListKey === key) return;
+  workspaceListKey = key;
+  const list = byId("workspace-list");
+  const focused = list.contains(document.activeElement) ? document.activeElement.dataset : null;
+  const rows = [];
+  let restoreFocus;
+  for (const { id, workspaceDir, trustWorkspace, count } of entries) {
+    const name = workspaceDir.split(/[\\/]/).filter(Boolean).at(-1) ?? workspaceDir;
+    const row = element("li");
+    const select = element("button", null, "workspace-select");
+    select.type = "button";
+    select.dataset.workspace = id;
+    select.title = workspaceDir + " · " + t(trustWorkspace ? "workspaceTrusted" : "workspaceRestricted");
+    select.setAttribute("aria-current", String(id === session.activeWorkspaceId));
+    select.addEventListener("click", () => workspaceAction(() => desktop.selectWorkspace(id)));
+    const dot = element("span", null, "dot");
+    dot.dataset.tone = count ? "warm" : "good";
+    dot.setAttribute("aria-hidden", "true");
+    select.append(dot, element("span", name, "workspace-name"));
+    if (count) {
+      const badge = element("span", String(count), "badge workspace-count");
+      badge.setAttribute("aria-label", t("workspaceRunningCount", { count }));
+      select.append(badge);
+    }
+    const close = element("button", "×", "workspace-close");
+    close.type = "button";
+    close.dataset.closeWorkspace = id;
+    close.title = t("closeWorkspace", { name });
+    close.setAttribute("aria-label", close.title);
+    close.addEventListener("click", () => {
+      const state = workspaceStates.get(id);
+      if (!state) return;
+      if ((state.jobs.some(active) || state.submitting) && !window.confirm(t("closeWorkspaceRunningConfirm"))) return;
+      return workspaceAction(() => desktop.closeWorkspace(id));
+    });
+    row.append(select, close);
+    rows.push(row);
+    if (focused?.workspace === id) restoreFocus = select;
+    if (focused?.closeWorkspace === id) restoreFocus = close;
+  }
+  list.replaceChildren(...rows);
+  restoreFocus?.focus();
 }
 
 async function refreshWorkspace() {
   document.body.dataset.platform = session.platform ?? "";
   renderWorkspace();
+  renderWorkbenchCapabilities();
   editViewControls();
   updateControls();
+  openDashboard();
   if (!session.token) {
     updateGateway();
     return;
   }
   const signal = workspaceRequests.signal;
-  historyState = "historyLoading";
-  renderHistory();
+  const state = workspace;
+  const token = session.token;
+  const firstVisit = !state.visited;
+  state.visited = true;
+  if (firstVisit && !state.jobs.length) {
+    state.historyState = "historyLoading";
+    renderHistory();
+  }
   const status = jsonApi("status").then(result => {
     if (signal.aborted) return;
     byId("hub-config").value = result.default_mcp_config ?? "";
   }).catch(() => {});
-  await Promise.all([loadSettings(), refreshJobs(), status]);
+  await Promise.all([loadSettings(), refreshJobs(state, token), status]);
   if (signal.aborted) return;
-  if (runningJob && !thread) selectThread(runningJob);
-  if (activePanel === "dashboard") openDashboard();
+  const latestActive = state.jobs.find(active);
+  if (firstVisit && latestActive && !thread) selectThread(latestActive, { preservePanel: true });
   if (activePanel === "mcp") void generateConfig();
   if (activePanel === "pool") void refreshPool();
+}
+
+function saveWorkspaceView() {
+  const composer = Object.fromEntries(composerFields.map(id => {
+    const input = byId(id);
+    return [id, input.type === "checkbox" ? input.checked : input.value];
+  }));
+  workspace.view = {
+    composer, model: byId("run-model").value, extrasOpen: byId("run-extras").open,
+    thread, eventNodes: [...byId("events").children], eventScroll: recentLog().scrollTop,
+    sideTab, sideSelection, fileDirectory, fileEntries, currentFile, editingFile,
+    search: byId("file-search").value, editor: byId("file-editor").value,
+    terminalNodes: [...byId("terminal-output").children], terminalInput: byId("terminal-input").value,
+    terminalScroll: byId("terminal-output").scrollTop,
+    browserState, browserError, browserAddressDirty, browserUrl: byId("browser-url").value,
+  };
 }
 
 function resetWorkspaceView() {
   workspaceRequests.abort();
   workspaceRequests = new AbortController();
+  sentBrowserBounds = "";
+  sideSelection = "diff";
+  resetSidePanel();
   discardThread();
-  jobs = [];
-  runningJob = null;
   settings = null;
+  ++settingsGeneration;
   settingsLoading = false;
   gatewayProbe = undefined;
   discoveryBusy = false;
@@ -1116,33 +1288,101 @@ function resetWorkspaceView() {
   renderPool();
   renderGc();
   newThread({ preservePanel: true });
+  byId("run-extras").open = false;
+}
+
+function restoreWorkspaceView() {
+  const view = workspace.view;
+  if (!view) return;
+  for (const [id, value] of Object.entries(view.composer)) {
+    const input = byId(id);
+    if (input.type === "checkbox") input.checked = value;
+    else input.value = value;
+  }
+  syncComposer(true, undefined, view.model);
+  byId("run-extras").open = view.extrasOpen;
+  if (workspace.pendingSelection) {
+    selectThread(workspace.pendingSelection, { preservePanel: true });
+    workspace.pendingSelection = null;
+  } else if (view.thread) {
+    thread = { ...view.thread, abort: new AbortController(), snapshotTimer: null, snapshotLoading: false };
+    byId("events").replaceChildren(...view.eventNodes);
+    view.thread.retry?.remove();
+    byId("welcome").hidden = true;
+    byId("thread").hidden = false;
+    recentLog().scrollTop = view.eventScroll;
+    setPatch(thread.snapshot.patch);
+    renderThreadHeader();
+    renderHistory();
+    renderStepsBar();
+    scheduleSnapshot(thread, 0);
+    if (!thread.done) void followThread(thread);
+  }
+  ({ fileDirectory, fileEntries, currentFile, editingFile, browserState, browserError, browserAddressDirty } = view);
+  byId("file-search").value = view.search;
+  byId("file-editor").value = view.editor;
+  renderFileBreadcrumbs();
+  renderFiles();
+  renderFileViewer();
+  byId("terminal-output").replaceChildren(...view.terminalNodes);
+  byId("terminal-output").scrollTop = view.terminalScroll;
+  byId("terminal-input").value = view.terminalInput;
+  renderTerminalMessage(workspace.terminal);
+  byId("browser-url").value = view.browserUrl;
+  renderBrowserState();
+  sideSelection = view.sideSelection;
+  showSidePanel(view.sideTab);
+  translateWorkspaceOutput();
+}
+
+function applySession(next) {
+  for (const { id } of next.workspaces) {
+    if (!workspaceStates.has(id)) workspaceStates.set(id, createWorkspaceState());
+  }
+  const changed = !session || session.token !== next.token;
+  if (changed && session?.activeWorkspaceId) saveWorkspaceView();
+  session = next;
+  const ids = new Set(next.workspaces.map(({ id }) => id));
+  for (const [id, state] of workspaceStates) {
+    if (ids.has(id)) continue;
+    state.requests.abort();
+    workspaceStates.delete(id);
+  }
+  if (changed) {
+    workspace = workspaceStates.get(next.activeWorkspaceId) ?? createWorkspaceState();
+    resetWorkspaceView();
+    restoreWorkspaceView();
+    void browserCommand("get-state");
+    void refreshWorkspace();
+  } else renderWorkspace();
+  refreshAllJobs(changed ? workspace : undefined);
+}
+
+async function workspaceAction(action) {
+  message("workspace-message");
+  try {
+    applySession(await action());
+  } catch (error) {
+    message("workspace-message", "workspaceFailed", { error: true, detail: error.message });
+    applySession(await desktop.getSession());
+  }
 }
 
 async function changeWorkspace() {
-  if (busy || runningJob || settingsBusy) return;
-  busy = true;
-  updateControls();
   try {
     const directory = await desktop.pickDirectory();
-    if (!directory) return;
-    const next = await desktop.setWorkspace(directory);
-    if (next.token === session?.token && next.workspaceDir === session?.workspaceDir) return;
-    session = next;
-    resetWorkspaceView();
-    await refreshWorkspace();
-    if (activePanel === "solve") message("solve-message", "workspaceChanged");
+    if (directory) await workspaceAction(() => desktop.setWorkspace(directory));
   } catch (error) {
-    if (activePanel !== "solve") selectTab(tabs[0]);
-    problem("solve-message", "workspaceFailed", error);
-  } finally {
-    busy = false;
-    updateControls();
+    message("workspace-message", "workspaceFailed", { error: true, detail: error.message });
   }
 }
 
 async function startSolve(event) {
   event.preventDefault();
-  if (busy || runningJob || !session?.token) return;
+  const state = workspace;
+  const token = session?.token;
+  const signal = state.requests.signal;
+  if (state.submitting || active(thread?.snapshot) || !token || restrictedWorkspace()) return;
   const task = byId("task").value.trim();
   if (!task) {
     message("solve-message", "taskRequired", { error: true });
@@ -1175,46 +1415,841 @@ async function startSolve(event) {
   if (byId("max-cost").value) data.max_cost_usd = byId("max-cost").valueAsNumber;
   if (byId("solve-mcp").value.trim()) data.mcp_config = byId("solve-mcp").value.trim();
 
-  busy = true;
+  state.submitting = true;
   updateControls();
   message("solve-message", "starting");
   try {
-    const job = await jsonApi("solve/start", { data });
-    if (active(job)) runningJob = job;
-    jobs = [job, ...jobs.filter(item => item.job_id !== job.job_id)];
+    const job = await jsonApi("solve/start", { data, token, signal });
+    if (signal.aborted) return;
+    ++state.jobsRequest;
+    state.jobs = [job, ...state.jobs.filter(item => item.job_id !== job.job_id)];
+    renderWorkspace();
+    void refreshJobs(state, token);
+    if (workspace !== state) {
+      state.pendingSelection = job;
+      return;
+    }
     if (byId("task").value.trim() === task) {
       byId("solve-form").reset();
       byId("run-extras").open = false;
       syncComposer(false);
     }
     selectThread(job);
-    void refreshJobs();
   } catch (error) {
-    problem("solve-message", "startFailed", error);
-    void refreshJobs();
+    if (signal.aborted) return;
+    if (workspace === state) problem("solve-message", "startFailed", error);
+    void refreshJobs(state, token);
   } finally {
-    busy = false;
-    updateControls();
+    state.submitting = false;
+    if (workspace === state) updateControls();
   }
 }
 
 async function stopSolve() {
-  if (!runningJob || cancelPending) return;
-  const job = runningJob;
-  cancelPending = true;
+  const state = workspace;
+  const token = session?.token;
+  const signal = state.requests.signal;
+  const job = thread?.snapshot;
+  if (job?.status !== "running" || state.pendingCancels.has(job.job_id)) return;
+  state.pendingCancels.add(job.job_id);
   updateControls();
   try {
-    const snapshot = await jsonApi(jobRoute(job) + "/cancel", { data: {} });
-    if (runningJob?.job_id === job.job_id) runningJob = active(snapshot) ? snapshot : null;
-    if (thread?.snapshot.job_id === job.job_id && !thread.done) updateSnapshot(thread, snapshot);
-    if (active(snapshot)) message("solve-message", "stoppedRequest");
-    void refreshJobs();
+    const snapshot = await jsonApi(jobRoute(job) + "/cancel", { data: {}, token, signal });
+    if (signal.aborted) return;
+    if (workspace === state && thread?.snapshot.job_id === job.job_id && !thread.done) {
+      updateSnapshot(thread, snapshot);
+      if (thread.snapshot.status === "cancelling") message("solve-message", "stoppedRequest");
+    }
+    void refreshJobs(state, token);
   } catch (error) {
-    problem("solve-message", "cancelFailed", error);
+    if (workspace === state && thread?.snapshot.job_id === job.job_id) problem("solve-message", "cancelFailed", error);
   } finally {
-    cancelPending = false;
-    updateControls();
+    state.pendingCancels.delete(job.job_id);
+    if (workspace === state) updateControls();
   }
+}
+
+const sideTabs = ["diff", "files", "terminal", "browser"];
+const sideWidthKey = "harness.desktop.side-width";
+let sideWidth = 480;
+let fileDirectory = "";
+let fileEntries = [];
+let fileListRequest = 0;
+let fileReadRequest = 0;
+let fileSearchTimer;
+let fileAction;
+let currentFile;
+let editingFile = false;
+let fileBusy = false;
+let browserState = {};
+let browserError;
+let sentBrowserBounds = "";
+let browserAddressDirty = false;
+
+function renderWorkbenchCapabilities() {
+  const unsupported = session?.platform === "win32";
+  for (const id of ["file-search", "file-refresh", "file-copy"]) {
+    byId(id).disabled = unsupported;
+  }
+  for (const id of ["file-breadcrumbs", "file-list"]) byId(id).inert = unsupported;
+  setFileBusy(fileBusy);
+  renderTerminalControls();
+  renderRestrictedNotices();
+  for (const id of ["file-message", "terminal-message"]) {
+    if (unsupported) message(id, "posixWorkbenchOnly");
+    else if (messages.get(id)?.key === "posixWorkbenchOnly") message(id);
+  }
+}
+
+function showSidePanel(tab) {
+  const panel = byId("side-panel");
+  const previous = sideTab;
+  const returnFocus = !tab && panel.contains(document.activeElement);
+  sideTab = tab;
+  if (tab) sideSelection = tab;
+  if (tab !== "browser") syncBrowserViewport();
+  panel.hidden = !tab;
+  for (const name of sideTabs) {
+    const selected = name === sideSelection;
+    const button = byId("side-tab-" + name);
+    button.setAttribute("aria-selected", String(selected));
+    button.tabIndex = selected ? 0 : -1;
+    byId("toggle-" + name).setAttribute("aria-expanded", String(name === tab));
+    byId("side-" + name).hidden = !selected;
+  }
+  if (returnFocus && previous) byId("toggle-" + previous).focus();
+  if (tab === "diff" && active(thread?.snapshot)) scheduleSnapshot(thread, 0);
+  if (tab === "files") void refreshFiles();
+  if (tab === "terminal") void refreshTerminalStatus();
+  if (tab === "browser") syncBrowserViewport();
+}
+
+function resizeSidePanel(width, persist = false) {
+  sideWidth = Math.round(Math.min(780, Math.max(360, width)));
+  byId("side-panel").style.setProperty("--side-width", sideWidth + "px");
+  byId("side-resizer").setAttribute("aria-valuenow", String(sideWidth));
+  if (persist) {
+    try {
+      localStorage.setItem(sideWidthKey, String(sideWidth));
+    } catch {
+      // The panel keeps its width for this window.
+    }
+  }
+}
+
+function fileRoute(action, path, query) {
+  const params = new URLSearchParams({ path });
+  if (query) params.set("query", query);
+  return "files/" + action + "?" + params;
+}
+
+function renderFileBreadcrumbs() {
+  const crumbs = byId("file-breadcrumbs");
+  const nodes = document.createDocumentFragment();
+  let path = "";
+  for (const segment of ["", ...fileDirectory.split("/").filter(Boolean)]) {
+    if (segment) {
+      const separator = element("span", "/");
+      separator.setAttribute("aria-hidden", "true");
+      nodes.append(separator);
+      path = [path, segment].filter(Boolean).join("/");
+    }
+    const target = path;
+    const button = segment ? element("button", segment) : translated("button", "workspace");
+    button.type = "button";
+    if (target === fileDirectory) button.setAttribute("aria-current", "location");
+    button.addEventListener("click", () => openDirectory(target));
+    nodes.append(button);
+  }
+  crumbs.replaceChildren(nodes);
+}
+
+function fileIcon(directory) {
+  const namespace = "http://www.w3.org/2000/svg";
+  const icon = document.createElementNS(namespace, "svg");
+  icon.setAttribute("viewBox", "0 0 24 24");
+  icon.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(namespace, "path");
+  path.setAttribute("d", directory ? "M3 7V5h7l2 2h9v12H3Z" : "M6 3h8l4 4v14H6Zm8 0v5h5");
+  icon.append(path);
+  return icon;
+}
+
+function formatFileSize(size) {
+  if (size < 1024) return size + " B";
+  if (size < 1024 * 1024) return (size / 1024).toFixed(1) + " KiB";
+  return (size / (1024 * 1024)).toFixed(1) + " MiB";
+}
+
+function renderFiles() {
+  const list = byId("file-list");
+  const nodes = document.createDocumentFragment();
+  const searching = Boolean(byId("file-search").value.trim());
+  for (const entry of fileEntries) {
+    const directory = entry.kind === "dir";
+    const row = element("li", null, "file-row");
+    row.dataset.selected = String(currentFile?.path === entry.path);
+    const open = element("button", null, "file-open");
+    open.type = "button";
+    open.title = entry.path;
+    open.append(fileIcon(directory), element("span", searching ? entry.path : entry.name, "file-name"));
+    open.addEventListener("click", () => {
+      if (!fileBusy) return directory ? openDirectory(entry.path) : openFile(entry.path);
+    });
+    row.append(open);
+    if (!directory) row.append(element("span", formatFileSize(entry.size), "file-size"));
+    for (const [key, action] of [["renameFile", "rename"], ["deleteFile", "delete"]]) {
+      const button = translated("button", key, action === "delete" ? "remove" : undefined);
+      button.type = "button";
+      button.disabled = restrictedWorkspace();
+      button.addEventListener("click", () => startFileAction(action, entry));
+      row.append(button);
+    }
+    nodes.append(row);
+  }
+  if (!fileEntries.length) nodes.append(translated("li", "noFiles", "side-empty"));
+  list.replaceChildren(nodes);
+}
+
+async function refreshFiles({ clearMessage = true } = {}) {
+  if (session?.platform === "win32") return;
+  clearTimeout(fileSearchTimer);
+  const request = ++fileListRequest;
+  const query = byId("file-search").value.trim();
+  renderFileBreadcrumbs();
+  if (clearMessage) message("file-message");
+  if (!session?.token) {
+    message("file-message", "workspaceNeeded");
+    return;
+  }
+  try {
+    const result = await jsonApi(fileRoute("list", fileDirectory, query));
+    if (request !== fileListRequest) return;
+    fileDirectory = result.path;
+    fileEntries = result.entries.filter(({ name, path }) =>
+      !dotenvName(name) && !path.split("/").some(dotenvName)).sort(
+      (a, b) => Number(b.kind === "dir") - Number(a.kind === "dir") ||
+        a.name.localeCompare(b.name, getLang(), { numeric: true }),
+    );
+    renderFileBreadcrumbs();
+    renderFiles();
+  } catch (error) {
+    if (request === fileListRequest) problem("file-message", "fileListFailed", error);
+  }
+}
+
+function openDirectory(path) {
+  if (fileBusy || session?.platform === "win32") return;
+  fileDirectory = path;
+  fileEntries = [];
+  renderFiles();
+  byId("file-search").value = "";
+  closeFileAction();
+  return refreshFiles();
+}
+
+function renderFileAction() {
+  if (!fileAction) return;
+  const { action, entry } = fileAction;
+  const key = {
+    write: "fileName", mkdir: "folderName", rename: "renameFileLabel",
+    delete: entry?.kind === "dir" ? "deleteFolderLabel" : "deleteFileLabel",
+  }[action];
+  byId("file-action-label").textContent = t(key, { name: entry?.name });
+}
+
+function startFileAction(action, entry) {
+  if (fileBusy || session?.platform === "win32" || restrictedWorkspace()) return;
+  fileAction = { action, entry };
+  const field = byId("file-action-name");
+  byId("file-action").hidden = false;
+  field.hidden = action === "delete";
+  field.required = action !== "delete";
+  field.value = action === "rename" ? entry.name : "";
+  renderFileAction();
+  message("file-message");
+  if (field.hidden) byId("file-action-cancel").focus();
+  else {
+    field.focus();
+    field.select();
+  }
+}
+
+function closeFileAction() {
+  fileAction = undefined;
+  byId("file-action").hidden = true;
+}
+
+function dotenvName(name) {
+  return name.toLowerCase().startsWith(".env");
+}
+
+function validFilename(name) {
+  return name.trim() && !/[\/\\\x00-\x1f]/.test(name) &&
+    !/^(?:\.{1,2}|\.git)$/i.test(name) && !dotenvName(name);
+}
+
+async function submitFileAction(event) {
+  event.preventDefault();
+  if (!fileAction || fileBusy || session?.platform === "win32" || restrictedWorkspace()) return;
+  const { action, entry } = fileAction;
+  const name = byId("file-action-name").value;
+  if (action !== "delete" && !validFilename(name)) {
+    message("file-message", "fileNameInvalid", { error: true });
+    return;
+  }
+  const parent = entry ? entry.path.split("/").slice(0, -1).join("/") : fileDirectory;
+  const path = [parent, name].filter(Boolean).join("/");
+  if (action === "rename" && path === entry.path) {
+    closeFileAction();
+    return;
+  }
+  const signal = workspaceRequests.signal;
+  ++fileReadRequest;
+  setFileBusy(true);
+  try {
+    if (action === "write" || action === "mkdir") {
+      const { entries } = await jsonApi(fileRoute("list", parent));
+      if (signal.aborted) return;
+      if (entries.some(item => item.name === name)) {
+        message("file-message", "fileExists", { error: true });
+        return;
+      }
+    }
+    let result;
+    if (action === "write") {
+      // The write API replaces existing files. Publish a new file via exclusive rename.
+      const temporary = [parent, ".harness-workbench-" + crypto.randomUUID()].filter(Boolean).join("/");
+      await jsonApi("files/write", { data: { path: temporary, content: "" } });
+      if (signal.aborted) return;
+      try {
+        result = await jsonApi("files/rename", { data: { path: temporary, new_path: path } });
+      } catch (error) {
+        if (!signal.aborted) await jsonApi("files/delete", { data: { path: temporary } }).catch(() => {});
+        throw error;
+      }
+    } else {
+      const data = action === "rename" ? { path: entry.path, new_path: path }
+        : { path: action === "delete" ? entry.path : path };
+      result = await jsonApi("files/" + action, { data });
+    }
+    if (signal.aborted) return;
+    closeFileAction();
+    if (entry && currentFile && (currentFile.path === entry.path || currentFile.path.startsWith(entry.path + "/"))) {
+      if (action === "rename") {
+        currentFile.path = result.path + currentFile.path.slice(entry.path.length);
+        renderFileViewer();
+      } else {
+        currentFile = undefined;
+        editingFile = false;
+        renderFileViewer();
+      }
+    }
+    await refreshFiles();
+    if (!signal.aborted && action === "write" && !editingFile) await openFile(result.path);
+  } catch (error) {
+    if (!signal.aborted) problem("file-message", "fileActionFailed", error);
+  } finally {
+    if (!signal.aborted) setFileBusy(false);
+  }
+}
+
+function setFileBusy(busy) {
+  fileBusy = busy;
+  for (const id of ["file-new", "folder-new", "file-action-name", "file-action-submit", "file-action-cancel", "file-edit", "file-save", "file-editor"]) {
+    byId(id).disabled = busy || session?.platform === "win32" || restrictedWorkspace();
+  }
+  updateControls();
+}
+
+function unavailableFile(file) {
+  if (file?.is_binary) return "fileBinary";
+  if (file?.truncated) return "fileTruncated";
+  if (file?.content?.includes("[redacted]")) return "fileRedacted";
+  return null;
+}
+
+function renderFileViewer() {
+  const file = currentFile;
+  const notice = unavailableFile(file);
+  byId("file-empty").hidden = Boolean(file);
+  byId("file-view-toolbar").hidden = !file;
+  byId("file-current").textContent = file?.path ?? "";
+  byId("file-current").title = file?.path ?? "";
+  byId("file-edit").hidden = !file || Boolean(notice);
+  byId("file-edit").dataset.i18n = editingFile ? "cancelAction" : "editFile";
+  byId("file-edit").textContent = t(byId("file-edit").dataset.i18n);
+  byId("file-save").hidden = !editingFile;
+  byId("file-editor").hidden = !editingFile;
+  const view = byId("file-code");
+  view.hidden = !file || file.is_binary || editingFile;
+  view.replaceChildren();
+  if (!view.hidden) {
+    const lines = file.content.split("\n");
+    const numbers = element("pre", lines.map((_, index) => index + 1).join("\n"), "line-number");
+    numbers.setAttribute("aria-hidden", "true");
+    view.append(numbers, element("pre", file.content + "\n", "code-text"));
+  }
+  message("file-notice", notice);
+}
+
+async function openFile(path) {
+  if (session?.platform === "win32") return;
+  if (editingFile && currentFile?.path === path) return;
+  if (editingFile) {
+    message("file-message", "fileFinishEdit", { error: true });
+    return;
+  }
+  const request = ++fileReadRequest;
+  message("file-message");
+  try {
+    const file = await jsonApi(fileRoute("read", path));
+    if (request !== fileReadRequest) return;
+    currentFile = file;
+    renderFileViewer();
+    renderFiles();
+  } catch (error) {
+    if (request !== fileReadRequest) return;
+    currentFile = undefined;
+    renderFileViewer();
+    renderFiles();
+    if (error.detail === "File exceeds 512 KiB") message("file-message", "fileTooLarge", { error: true });
+    else problem("file-message", "fileReadFailed", error);
+  }
+}
+
+function toggleFileEditor() {
+  if (!currentFile || unavailableFile(currentFile) || fileBusy || session?.platform === "win32" || restrictedWorkspace()) return;
+  editingFile = !editingFile;
+  ++fileReadRequest;
+  const editor = byId("file-editor");
+  if (editingFile) editor.value = currentFile.content;
+  renderFileViewer();
+  if (editingFile) editor.focus();
+  else editor.value = "";
+}
+
+async function saveFile() {
+  if (!editingFile || fileBusy || !currentFile || session?.platform === "win32" || restrictedWorkspace()) return;
+  const file = currentFile;
+  const signal = workspaceRequests.signal;
+  let content = byId("file-editor").value;
+  if (file.content.replace(/\r\n?/g, "\n") === content) content = file.content;
+  else if (file.content.includes("\r\n") && !/[^\r]\n|^\n/.test(file.content)) content = content.replace(/\n/g, "\r\n");
+  setFileBusy(true);
+  try {
+    const latest = await jsonApi(fileRoute("read", file.path));
+    if (signal.aborted) return;
+    if (latest.content !== file.content || latest.mtime !== file.mtime || unavailableFile(latest)) {
+      message("file-message", "fileChanged", { error: true });
+      return;
+    }
+    const saved = await jsonApi("files/write", { data: { path: file.path, content } });
+    if (signal.aborted) return;
+    currentFile = { ...file, ...saved, content };
+    editingFile = false;
+    byId("file-editor").value = "";
+    renderFileViewer();
+    message("file-message", "fileSaved");
+    await refreshFiles({ clearMessage: false });
+  } catch (error) {
+    if (!signal.aborted) problem("file-message", "fileActionFailed", error);
+  } finally {
+    if (!signal.aborted) {
+      setFileBusy(false);
+      if (!editingFile && sideTab === "files" && activePanel === "solve") byId("file-edit").focus();
+    }
+  }
+}
+
+function renderTerminalControls() {
+  const { terminal } = workspace;
+  const unsupported = session?.platform === "win32";
+  const running = terminal.status.running || Boolean(terminal.run);
+  byId("terminal-cwd").textContent = terminal.status.cwd || ".";
+  byId("terminal-run").hidden = running;
+  byId("terminal-stop").hidden = !running;
+  byId("terminal-stop").disabled = unsupported || terminal.stopping;
+  byId("terminal-clear").disabled = unsupported;
+  const executionDisabled = unsupported || restrictedWorkspace();
+  for (const id of ["terminal-input", "terminal-run"]) byId(id).disabled = executionDisabled;
+  for (const button of document.querySelectorAll("[data-terminal-command]")) button.disabled = executionDisabled || running;
+}
+
+async function refreshTerminalStatus({ quiet = false } = {}) {
+  if (session?.platform === "win32") return;
+  if (!session?.token) {
+    message("terminal-message", "workspaceNeeded");
+    return;
+  }
+  const { terminal, requests } = workspace;
+  const signal = requests.signal;
+  const token = session?.token;
+  const run = terminal.run;
+  try {
+    const status = await jsonApi("terminal/status", { token, signal });
+    if (signal.aborted || run !== terminal.run) return;
+    terminal.status = status;
+    if (terminal === workspace.terminal) renderTerminalControls();
+  } catch (error) {
+    if (!signal.aborted && !quiet && terminal === workspace.terminal) problem("terminal-message", "terminalStatusFailed", error);
+  }
+}
+
+function clearTerminal() {
+  byId("terminal-output").replaceChildren(translated("p", "terminalEmpty", "side-empty"));
+}
+
+function scrollTerminal() {
+  const log = byId("terminal-output");
+  log.scrollTop = log.scrollHeight;
+}
+
+async function runTerminal(command) {
+  command = command.trim();
+  const { terminal, requests } = workspace;
+  const signal = requests.signal;
+  const token = session?.token;
+  if (!command || terminal.run || terminal.status.running || !token || session.platform === "win32" || restrictedWorkspace()) return;
+  const input = byId("terminal-input");
+  input.value = "";
+  if (terminal.history.at(-1) !== command) {
+    terminal.history.push(command);
+    if (terminal.history.length > 100) terminal.history.shift();
+  }
+  terminal.index = terminal.history.length;
+  terminal.draft = "";
+  terminal.error = null;
+  renderTerminalMessage(terminal);
+
+  const log = byId("terminal-output");
+  if (log.firstElementChild?.className === "side-empty") log.replaceChildren();
+  const entry = element("article", null, "terminal-entry");
+  const header = element("header");
+  const commandNode = element("code", "$ " + command);
+  const badge = translated("span", "terminalRunning", "badge");
+  badge.dataset.tone = "warm";
+  header.append(commandNode, badge);
+  entry.append(header);
+  log.append(entry);
+  terminal.run = entry;
+  renderTerminalControls();
+  scrollTerminal();
+  try {
+    const result = await jsonApi("terminal/exec", { data: { command }, token, signal });
+    if (signal.aborted) return;
+    terminal.status = { cwd: result.cwd, running: false };
+    commandNode.textContent = "$ " + result.command;
+    delete badge.dataset.i18n;
+    badge.dataset.exitCode = result.exit_code;
+    badge.textContent = t("exitCode", { code: result.exit_code });
+    badge.dataset.tone = result.exit_code === 0 ? "good" : "bad";
+    header.append(element("span", result.duration_ms + " ms", "muted"));
+    for (const [flag, key] of [["truncated", "terminalTruncated"], ["timed_out", "terminalTimedOut"], ["cancelled", "cancelled"]]) {
+      if (result[flag]) header.append(translated("span", key, "badge"));
+    }
+    if (result.output) entry.append(element("pre", result.output));
+  } catch (error) {
+    if (signal.aborted) return;
+    badge.dataset.i18n = "error";
+    badge.dataset.tone = "bad";
+    badge.textContent = t("error");
+    terminal.error = error;
+    if (terminal === workspace.terminal) renderTerminalMessage(terminal);
+  } finally {
+    if (!signal.aborted) {
+      terminal.run = undefined;
+      if (terminal === workspace.terminal) {
+        renderTerminalControls();
+        scrollTerminal();
+        void refreshTerminalStatus({ quiet: true });
+      }
+    }
+  }
+}
+
+async function stopTerminal() {
+  const { terminal, requests } = workspace;
+  if (session?.platform === "win32" || terminal.stopping || (!terminal.run && !terminal.status.running)) return;
+  const signal = requests.signal;
+  const token = session?.token;
+  const run = terminal.run;
+  terminal.stopping = true;
+  renderTerminalControls();
+  try {
+    // A stop immediately after Run can reach the server before it has registered the command.
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const result = await jsonApi("terminal/cancel", { data: {}, token, signal });
+      if (signal.aborted || result.cancelled || !run || run !== terminal.run) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+      if (signal.aborted || run !== terminal.run) break;
+    }
+    if (!signal.aborted && terminal === workspace.terminal) await refreshTerminalStatus({ quiet: true });
+  } catch (error) {
+    if (!signal.aborted && terminal === workspace.terminal) problem("terminal-message", "terminalStopFailed", error);
+  } finally {
+    if (!signal.aborted) {
+      terminal.stopping = false;
+      if (terminal === workspace.terminal) renderTerminalControls();
+    }
+  }
+}
+
+function renderTerminalMessage(terminal) {
+  if (terminal.error) problem("terminal-message", "terminalRunFailed", terminal.error);
+  else message("terminal-message");
+}
+
+function browseTerminalHistory(event) {
+  const { terminal } = workspace;
+  if (event.isComposing || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
+  if (!terminal.history.length) return;
+  event.preventDefault();
+  const input = byId("terminal-input");
+  if (terminal.index === terminal.history.length) terminal.draft = input.value;
+  terminal.index = Math.min(terminal.history.length, Math.max(0,
+    terminal.index + (event.key === "ArrowUp" ? -1 : 1)));
+  input.value = terminal.history[terminal.index] ?? terminal.draft;
+  input.setSelectionRange(input.value.length, input.value.length);
+}
+
+function normalizeBrowserUrl(value) {
+  value = value.trim();
+  if (!value || value.includes("\\")) return null;
+  const loopback = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?=[:/?#]|$)/i.test(value);
+  const hostWithPort = /^(?:localhost|[\w-]+(?:\.[\w-]+)+|\[[\da-f:]+\]):\d+(?=[/?#]|$)/i.test(value);
+  const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(value) && !hostWithPort;
+  try {
+    const url = new URL(hasScheme ? value : (loopback ? "http://" : "https://") + value);
+    return ["http:", "https:"].includes(url.protocol) ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function renderBrowserState() {
+  const { url, title, loading, canGoBack, canGoForward, error } = browserState;
+  const problem = browserError ?? error;
+  const status = byId("browser-status");
+  status.textContent = problem ? t(problem) : loading ? t("browserLoading") : title || url || "";
+  status.title = status.textContent;
+  status.classList.toggle("error", Boolean(problem));
+  byId("browser-back").disabled = !canGoBack;
+  byId("browser-forward").disabled = !canGoForward;
+  byId("browser-reload").disabled = !url;
+  byId("browser-reload").hidden = Boolean(loading);
+  byId("browser-stop").hidden = !loading;
+  if (!browserAddressDirty) byId("browser-url").value = url ?? "";
+}
+
+async function browserCommand(action, fields) {
+  if (!desktop?.browser || !session?.token) return;
+  const workspaceId = session.activeWorkspaceId;
+  try {
+    const state = await desktop.browser({ action, workspaceId, ...fields });
+    if (action === "get-state" && workspaceId === session.activeWorkspaceId && state?.workspaceId === workspaceId) {
+      browserState = state;
+      renderBrowserState();
+    }
+  } catch {
+    if (workspaceId === session.activeWorkspaceId && activePanel === "solve" && sideTab === "browser" && action !== "hide") {
+      browserError = "browserLoadFailed";
+      renderBrowserState();
+    }
+  }
+}
+
+function syncBrowserViewport() {
+  if (activePanel !== "solve" || sideTab !== "browser") {
+    if (sentBrowserBounds) {
+      sentBrowserBounds = "";
+      void browserCommand("hide");
+    }
+    return;
+  }
+  const { x, y, width, height } = byId("browser-viewport").getBoundingClientRect();
+  if (!width || !height) {
+    if (sentBrowserBounds) {
+      sentBrowserBounds = "";
+      void browserCommand("hide");
+    }
+    return;
+  }
+  const key = [x, y, width, height, window.devicePixelRatio].join(",");
+  if (key === sentBrowserBounds) return;
+  sentBrowserBounds = key;
+  void browserCommand("bounds", { x, y, width, height });
+}
+
+function navigateBrowser(value) {
+  const url = normalizeBrowserUrl(value);
+  if (!url) {
+    browserError = "browserInvalidUrl";
+    renderBrowserState();
+    return;
+  }
+  browserError = undefined;
+  browserAddressDirty = false;
+  syncBrowserViewport();
+  return browserCommand("navigate", { url });
+}
+
+function resetSidePanel() {
+  showSidePanel(null);
+  ++fileListRequest;
+  ++fileReadRequest;
+  clearTimeout(fileSearchTimer);
+  fileDirectory = "";
+  fileEntries = [];
+  currentFile = undefined;
+  editingFile = false;
+  closeFileAction();
+  setFileBusy(false);
+  byId("file-search").value = byId("file-editor").value = "";
+  renderFileBreadcrumbs();
+  renderFiles();
+  renderFileViewer();
+  byId("terminal-input").value = "";
+  clearTerminal();
+  renderTerminalControls();
+  browserState = {};
+  browserError = undefined;
+  browserAddressDirty = false;
+  renderBrowserState();
+  message("file-message");
+  message("terminal-message");
+}
+
+function bindSidePanel() {
+  for (const name of sideTabs) {
+    byId("toggle-" + name).addEventListener("click", () => showSidePanel(sideTab === name ? null : name));
+    byId("side-tab-" + name).addEventListener("click", () => showSidePanel(name));
+  }
+  byId("side-tabs").addEventListener("keydown", event => {
+    const index = sideTabs.indexOf(sideTab);
+    const next = {
+      ArrowLeft: (index + sideTabs.length - 1) % sideTabs.length,
+      ArrowRight: (index + 1) % sideTabs.length,
+      Home: 0, End: sideTabs.length - 1,
+    }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    showSidePanel(sideTabs[next]);
+    byId("side-tab-" + sideTabs[next]).focus();
+  });
+  byId("close-side").addEventListener("click", () => showSidePanel(null));
+
+  const resizer = byId("side-resizer");
+  try {
+    const saved = Number(localStorage.getItem(sideWidthKey));
+    if (saved >= 360 && saved <= 780) resizeSidePanel(saved);
+  } catch {
+    // Use the default width when storage is unavailable.
+  }
+  let start;
+  resizer.addEventListener("pointerdown", event => {
+    if (event.button !== 0) return;
+    start = { x: event.clientX, width: byId("side-panel").getBoundingClientRect().width };
+    resizer.setPointerCapture(event.pointerId);
+  });
+  resizer.addEventListener("pointermove", event => {
+    if (!start || !resizer.hasPointerCapture(event.pointerId)) return;
+    if (event.clientX === start.x) return;
+    resizeSidePanel(start.width + start.x - event.clientX);
+    syncBrowserViewport();
+  });
+  resizer.addEventListener("lostpointercapture", () => {
+    start = undefined;
+    resizeSidePanel(sideWidth, true);
+  });
+  resizer.addEventListener("keydown", event => {
+    const width = {
+      ArrowLeft: sideWidth + 16, ArrowRight: sideWidth - 16, Home: 360, End: 780,
+    }[event.key];
+    if (width === undefined) return;
+    event.preventDefault();
+    resizeSidePanel(width, true);
+    syncBrowserViewport();
+  });
+
+  byId("file-search").addEventListener("input", () => {
+    clearTimeout(fileSearchTimer);
+    ++fileListRequest;
+    fileSearchTimer = setTimeout(refreshFiles, 160);
+  });
+  byId("file-refresh").addEventListener("click", () => refreshFiles());
+  byId("file-new").addEventListener("click", () => startFileAction("write"));
+  byId("folder-new").addEventListener("click", () => startFileAction("mkdir"));
+  byId("file-action").addEventListener("submit", submitFileAction);
+  byId("file-action-cancel").addEventListener("click", closeFileAction);
+  byId("file-edit").addEventListener("click", toggleFileEditor);
+  byId("file-save").addEventListener("click", saveFile);
+  byId("side-files").addEventListener("keydown", event => {
+    if (event.isComposing || !(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "s" || !editingFile) return;
+    event.preventDefault();
+    void saveFile();
+  });
+  byId("file-copy").addEventListener("click", async () => {
+    if (!currentFile) return;
+    try {
+      await desktop.copyText(currentFile.path);
+      message("file-message", "copiedPath");
+    } catch (error) {
+      problem("file-message", "copyFailed", error);
+    }
+  });
+
+  byId("terminal-form").addEventListener("submit", event => {
+    event.preventDefault();
+    return runTerminal(byId("terminal-input").value);
+  });
+  byId("terminal-input").addEventListener("keydown", browseTerminalHistory);
+  byId("terminal-stop").addEventListener("click", stopTerminal);
+  byId("terminal-clear").addEventListener("click", clearTerminal);
+  for (const button of document.querySelectorAll("[data-terminal-command]")) {
+    button.addEventListener("click", () => runTerminal(button.dataset.terminalCommand));
+  }
+
+  byId("browser-form").addEventListener("submit", event => {
+    event.preventDefault();
+    return navigateBrowser(byId("browser-url").value);
+  });
+  byId("browser-url").addEventListener("input", () => { browserAddressDirty = true; });
+  for (const action of ["back", "forward", "reload", "stop"]) {
+    byId("browser-" + action).addEventListener("click", () => {
+      browserAddressDirty = false;
+      browserError = undefined;
+      renderBrowserState();
+      return browserCommand(action);
+    });
+  }
+  for (const button of document.querySelectorAll("[data-browser-url]")) {
+    button.addEventListener("click", () => navigateBrowser(button.dataset.browserUrl));
+  }
+  byId("browser-dashboard").addEventListener("click", () => {
+    if (session?.apiBaseUrl) {
+      const url = new URL("/dashboard", session.apiBaseUrl);
+      url.search = new URLSearchParams({ lang: getLang(), theme: getTheme() });
+      return navigateBrowser(url.href);
+    }
+    browserError = "workspaceNeeded";
+    renderBrowserState();
+  });
+  const unsubscribe = desktop?.onBrowserState(state => {
+    if (state.workspaceId !== session?.activeWorkspaceId) return;
+    browserState = state;
+    browserError = undefined;
+    renderBrowserState();
+  });
+  const observer = new ResizeObserver(syncBrowserViewport);
+  observer.observe(byId("browser-viewport"));
+  observer.observe(byId("side-panel"));
+  window.addEventListener("resize", syncBrowserViewport);
+  window.addEventListener("pagehide", () => {
+    observer.disconnect();
+    unsubscribe?.();
+    void browserCommand("hide");
+  }, { once: true });
 }
 
 function changeLanguage(lang) {
@@ -1222,6 +2257,12 @@ function changeLanguage(lang) {
   applyDomTranslations();
   renderStepsBar();
   syncDashboardLanguage();
+  renderFileAction();
+  renderFileBreadcrumbs();
+  renderFiles();
+  if (!renderedPatch) setPatch("", true);
+  renderRestrictedNotices();
+  renderBrowserState();
   byId("lang-zh").setAttribute("aria-pressed", String(getLang() === "zh-CN"));
   byId("lang-en").setAttribute("aria-pressed", String(getLang() === "en"));
   renderWorkspace();
@@ -1234,25 +2275,31 @@ function changeLanguage(lang) {
   renderPool();
   renderGc();
   for (const id of messages.keys()) renderMessage(id);
+  translateWorkspaceOutput();
+}
+
+function translateWorkspaceOutput() {
   const log = byId("events");
+  applyDomTranslations(log);
+  applyDomTranslations(byId("terminal-output"));
   for (const node of log.querySelectorAll("[data-step]")) node.textContent = t("stepNumber", { step: node.dataset.step });
   for (const node of log.querySelectorAll("[data-calls]")) node.textContent = t("toolCalls", { names: node.dataset.calls });
-  for (const node of log.querySelectorAll("[data-exit-code]")) node.textContent = t("exitCode", { code: node.dataset.exitCode });
+  for (const node of document.querySelectorAll("[data-exit-code]")) node.textContent = t("exitCode", { code: node.dataset.exitCode });
 }
 
 buildSettings();
+bindThemeControls();
 setPatch();
 renderDiscovery();
 renderPool();
 changeLanguage(getLang());
+bindSidePanel();
 
 byId("lang-zh").addEventListener("click", () => changeLanguage("zh-CN"));
 byId("lang-en").addEventListener("click", () => changeLanguage("en"));
 byId("gateway").addEventListener("click", () => selectTab(byId("tab-settings"), true));
 byId("choose-workspace").addEventListener("click", changeWorkspace);
 byId("new-thread").addEventListener("click", newThread);
-byId("toggle-diff").addEventListener("click", () => showDiff(!diffOpen));
-byId("close-diff").addEventListener("click", () => showDiff(false));
 byId("copy-patch").addEventListener("click", async () => {
   try {
     await desktop.copyText(renderedPatch);
@@ -1292,7 +2339,10 @@ for (const [button, input, target] of [
   });
 }
 bindStepControls();
-byId("dashboard-frame").addEventListener("load", syncDashboardLanguage);
+byId("dashboard-frame").addEventListener("load", () => {
+  syncDashboardLanguage();
+  syncDashboardTheme();
+});
 byId("refresh-dashboard").addEventListener("click", () => openDashboard(true));
 byId("discover-form").addEventListener("submit", discover);
 for (const id of ["client-access", "client-format"]) byId(id).addEventListener("change", generateConfig);
@@ -1341,8 +2391,7 @@ byId("tabs").addEventListener("keydown", event => {
 
 async function initialize() {
   try {
-    session = await desktop.getSession();
-    await refreshWorkspace();
+    applySession(await desktop.getSession());
   } catch (error) {
     message("solve-message", "backendUnavailable", { error: true });
     byId("connection").textContent = t("backendUnavailable");
@@ -1350,4 +2399,7 @@ async function initialize() {
 }
 
 void initialize();
-setInterval(refreshJobs, 3000);
+setInterval(() => {
+  refreshAllJobs();
+  if (activePanel === "solve" && sideTab === "terminal" && !workspace.terminal.run) void refreshTerminalStatus({ quiet: true });
+}, 3000);

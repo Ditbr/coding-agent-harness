@@ -398,17 +398,45 @@ def test_cli_pool_gc_json_applies_max_age(monkeypatch, capsys):
     ]
 
 
+@pytest.mark.parametrize(("flags", "load_dotenv", "restricted"), [
+    ([], True, False), (["--no-workspace-dotenv"], False, False), (["--restricted"], True, True),
+])
+def test_cli_desktop_serve_workspace_dotenv(monkeypatch, tmp_path, flags, load_dotenv, restricted):
+    service = Mock()
+    serve = Mock()
+    monkeypatch.setattr(cli, "DesktopStudioService", service)
+    monkeypatch.setattr(cli, "serve_desktop", serve)
+    assert cli.main(["desktop", "serve", "--repo", str(tmp_path), *flags]) == 0
+    service.assert_called_once_with(
+        tmp_path, Path("runs"), settings_path=None, load_workspace_dotenv=load_dotenv, restricted=restricted,
+    )
+    assert serve.call_args.kwargs["service"] is service.return_value
+
+
 def test_cli_dashboard_serve(monkeypatch, tmp_path):
     serve = Mock()
     monkeypatch.setattr(cli, "serve_dashboard", serve)
     assert cli.main(["dashboard", "serve"]) == 0
-    serve.assert_called_once_with(Path("runs"), host="127.0.0.1", port=8765, open_browser=False)
+    serve.assert_called_once_with(Path("runs"), host="127.0.0.1", port=8765, open_browser=False, allow_remote=False)
     serve.reset_mock()
 
     assert cli.main([
         "dashboard", "serve", "--runs-dir", str(tmp_path), "--host", "::1", "--port", "0", "--open",
     ]) == 0
-    serve.assert_called_once_with(tmp_path, host="::1", port=0, open_browser=True)
+    serve.assert_called_once_with(tmp_path, host="::1", port=0, open_browser=True, allow_remote=False)
+
+
+def test_cli_dashboard_requires_opt_in_for_remote_bind(monkeypatch, tmp_path, capsys):
+    from harness.dashboard.server import ThreadingHTTPServer
+
+    serve_forever = Mock()
+    monkeypatch.setattr(ThreadingHTTPServer, "serve_forever", serve_forever)
+    args = ["dashboard", "serve", "--runs-dir", str(tmp_path), "--host", "0.0.0.0", "--port", "0"]
+    assert cli.main(args) == 2
+    assert "non-loopback host without allow_remote=True" in capsys.readouterr().err
+    serve_forever.assert_not_called()
+    assert cli.main([*args, "--allow-remote"]) == 0
+    serve_forever.assert_called_once_with()
 
 
 def test_cli_dashboard_export(monkeypatch, tmp_path, capsys):

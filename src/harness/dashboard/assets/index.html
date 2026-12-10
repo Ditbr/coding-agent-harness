@@ -7,6 +7,11 @@
 <style>
   :root {
     color-scheme: light;
+    --header-ink: #fff; --tooltip-bg: var(--header); --tooltip-ink: var(--header-ink);
+    --heatmap-low: hsl(168 50% 94%); --heatmap-high: hsl(168 50% 52%);
+    --heatmap-ink: var(--chart-ink);
+    --event-border: #bed1dc; --thinking-border: #a79bd0; --action-border: #75aebd;
+    --observation-border: #79b9a2; --compaction-border: #d2a75c;
     --ink: #172535; --muted: #526477; --line: #d8e2ea; --paper: #fff;
     --canvas: #f3f6f9; --accent: #145d70; --teal: #00806c; --red: #a52f48;
     --header: #142938; --brand-icon: #73d7c2; --source: #b7cbd5;
@@ -26,7 +31,7 @@
     --failure-5: #b4592e; --failure-6: #ad4961;
     font: 14px/1.5 system-ui, sans-serif;
   }
-  :root[data-theme="dark"] {
+  :root:is([data-theme="obsidian"], [data-theme="dark"], [data-theme="slate"], [data-theme="forest"], [data-theme="violet"]) {
     color-scheme: dark;
     --ink: #e7e9ee; --muted: #aeb6c4; --line: #2b3442;
     --paper: #161a21; --canvas: #0d0f12; --accent: #d97757;
@@ -46,10 +51,79 @@
     --replay-command: #e0a372; --failure-1: #76a8df; --failure-2: #64bf9f;
     --failure-3: #77c7e2; --failure-4: #ac9bdd; --failure-5: #e39770;
     --failure-6: #d97e9c;
+    --heatmap-low: #2d211e; --heatmap-high: #704633; --heatmap-ink: #f6efe9;
+    --event-border: var(--axis); --thinking-border: var(--failure-4); --action-border: var(--replay-tokens);
+    --observation-border: var(--replay-cache); --compaction-border: var(--replay-command);
+  }
+  :root[data-theme="slate"] {
+    --canvas: #0b0f17; --header: #101724; --paper: #151e2d; --accent: #5b9cff;
+    --ink: #e8effc; --muted: #aabbd1; --line: #34445c; --axis: #697e9b; --grid: #384861;
+    --brand-icon: var(--accent); --source: var(--muted); --nav-ink: #c3d2e9;
+    --nav-active: #263d60; --pressed: #243859; --pressed-line: #577dac; --pressed-ink: #bcd7ff;
+    --focus: #9ac2ff; --heading-bg: #1c283a; --heading-ink: #d3e1f6; --selected: #20314a;
+    --chart-ink: #c0cee2; --chart-focus: #d2e5ff; --badge-bg: #25344c; --badge-ink: #d3e1f6;
+    --code-bg: #101724; --hunk-bg: #233753; --hunk-ink: #bdd7ff; --step-active: #1c2b42;
+    --step-border: #4f6687; --chart-dot-edge: var(--paper); --heatmap-empty: var(--badge-bg);
+    --heatmap-low: #1b2a44; --heatmap-high: #375e91; --heatmap-ink: #f4f8ff;
+    --frontier: var(--accent); --other-run: #85d8e6; --replay-tokens: #8bb9ff;
+    --replay-cache: #69d8bd; --replay-command: #e3b279; --failure-1: #82aff2;
+    --failure-2: #69d8bd; --failure-3: #76c9e5; --failure-4: #a9a2f4;
+    --failure-5: #e1ac78; --failure-6: #ea9db3;
+  }
+  :root[data-theme="forest"] {
+    --canvas: #0a100e; --header: #101a16; --paper: #15231d; --accent: #34d399;
+    --ink: #e5f2ea; --muted: #a7c3b4; --line: #344c41; --axis: #668474; --grid: #344d41;
+    --brand-icon: var(--accent); --source: var(--muted); --nav-ink: #c2d9ca;
+    --nav-active: #234738; --pressed: #214437; --pressed-line: #4b8a71; --pressed-ink: #b2f0d4;
+    --focus: #83e4bb; --heading-bg: #1b2d25; --heading-ink: #d3e9dc; --selected: #20382d;
+    --chart-ink: #bdd8c9; --chart-focus: #ccffe8; --badge-bg: #283e34; --badge-ink: #d3e9dc;
+    --code-bg: #101a16; --hunk-bg: #243a3d; --hunk-ink: #aee1e5; --step-active: #1c3128;
+    --step-border: #50715f; --chart-dot-edge: var(--paper); --heatmap-empty: var(--badge-bg);
+    --heatmap-low: #1b3028; --heatmap-high: #28664d; --heatmap-ink: #f1fbf6;
+    --frontier: var(--accent); --other-run: #b7d18c; --replay-tokens: #8dbfe5;
+    --replay-cache: #53d5a6; --replay-command: #dbbb7d; --failure-1: #8dbfe5;
+    --failure-2: #53d5a6; --failure-3: #80cbc5; --failure-4: #b9a7df;
+    --failure-5: #dbbb7d; --failure-6: #de9ba3;
+  }
+  :root[data-theme="violet"] {
+    --canvas: #0e0c15; --header: #171222; --paper: #1d172b; --accent: #a78bfa;
+    --ink: #efe9f9; --muted: #bdb2d0; --line: #423653; --axis: #7c6b95; --grid: #423850;
+    --brand-icon: var(--accent); --source: var(--muted); --nav-ink: #d5c9ea;
+    --nav-active: #41305e; --pressed: #3f2d5d; --pressed-line: #8167aa; --pressed-ink: #e1d0ff;
+    --focus: #cbbaff; --heading-bg: #282039; --heading-ink: #e3d7f3; --selected: #332644;
+    --chart-ink: #d4c7e8; --chart-focus: #eee0ff; --badge-bg: #352a49; --badge-ink: #e3d7f3;
+    --code-bg: #171222; --hunk-bg: #372e50; --hunk-ink: #d8caff; --step-active: #2e213f;
+    --step-border: #665281; --chart-dot-edge: var(--paper); --heatmap-empty: var(--badge-bg);
+    --heatmap-low: #2b2140; --heatmap-high: #624887; --heatmap-ink: #fbf5ff;
+    --frontier: var(--accent); --other-run: #87cce6; --replay-tokens: #beabff;
+    --replay-cache: #71d2be; --replay-command: #f0ab91; --failure-1: #b1a2f1;
+    --failure-2: #71d2be; --failure-3: #87cce6; --failure-4: #db9fe0;
+    --failure-5: #f0ab91; --failure-6: #e68fb1;
+  }
+  :root[data-theme="paper"] {
+    color-scheme: light;
+    --canvas: #f6f4ef; --header: #edeae2; --paper: #ffffff; --accent: #c85e3a;
+    --accent-ink: #873921; --ink: #1c1b18; --muted: #545047; --line: #d2c9bb;
+    --header-ink: var(--ink); --tooltip-bg: #352820; --tooltip-ink: #fff7ef;
+    --brand-icon: var(--accent-ink); --source: var(--muted); --nav-ink: #494238;
+    --nav-active: #e8ccc0; --pressed: #f4e1d7; --pressed-line: #b17761; --pressed-ink: var(--accent-ink);
+    --focus: var(--accent-ink); --heading-bg: #f2eee5; --heading-ink: #494238; --selected: #f8e8df;
+    --chart-ink: #51473c; --axis: #958578; --grid: #e1d7c8; --chart-focus: var(--accent-ink);
+    --badge-bg: #eee7db; --badge-ink: #494238; --pass-bg: #dcefe0; --pass-ink: #185634;
+    --fail-bg: #f6e1de; --fail-ink: #852528; --red: var(--fail-ink); --code-bg: #f3f0e9;
+    --diff-numbers: #62594e; --diff-add-bg: #e3f4e7; --diff-remove-bg: #fbe6e2;
+    --hunk-bg: #eee7f7; --hunk-ink: #57367f; --step-border: #b59a85; --step-active: #fff3e9;
+    --mark: #f5d484; --frontier: #9e4428; --other-run: #526b8c; --heatmap-empty: var(--badge-bg);
+    --heatmap-low: #f9ece4; --heatmap-high: #df9c7f; --heatmap-ink: #38211a;
+    --replay-tokens: #95462c; --replay-cache: #206b54; --replay-command: #5c4b8c;
+    --failure-1: #965438; --failure-2: #39755e; --failure-3: #467397; --failure-4: #7761a3;
+    --failure-5: #9a691d; --failure-6: #9b4b64;
+    --event-border: #a99985; --thinking-border: #9982ba; --action-border: #6b91a7;
+    --observation-border: #6e9a80; --compaction-border: #b48b49;
   }
   * { box-sizing: border-box; }
   body { margin: 0; color: var(--ink); background: var(--canvas); }
-  header { background: var(--header); color: white; }
+  header { background: var(--header); color: var(--header-ink); }
   .shell { max-width: 1440px; margin: auto; padding-inline: clamp(14px, 3vw, 42px); }
   .masthead { display: flex; align-items: center; justify-content: space-between; gap: 18px; flex-wrap: wrap; padding-block: 16px; }
   .brand { display: flex; align-items: center; gap: 10px; font-size: 17px; font-weight: 700; }
@@ -59,10 +133,10 @@
   .languages { display: inline-flex; border: 1px solid var(--axis); border-radius: 7px; padding: 2px; }
   .languages button { color: var(--nav-ink); background: transparent; border-color: transparent; min-height: 26px; padding: 2px 7px; font-size: 12px; }
   .languages button + button { border-inline-start-color: var(--axis); }
-  .languages button[aria-pressed="true"] { background: var(--nav-active); color: white; }
+  .languages button[aria-pressed="true"] { background: var(--nav-active); color: var(--header-ink); }
   nav { display: flex; gap: 8px; flex-wrap: wrap; }
   nav button { background: transparent; border-color: transparent; color: var(--nav-ink); }
-  nav button:hover, nav button[aria-current="page"] { background: var(--nav-active); color: white; }
+  nav button:hover, nav button[aria-current="page"] { background: var(--nav-active); color: var(--header-ink); }
   main { padding-block: 24px 60px; }
   h1, h2, h3, p { margin: 0; }
   h1 { font-size: clamp(24px, 4vw, 34px); line-height: 1.2; letter-spacing: -.025em; }
@@ -106,6 +180,7 @@
   .chart svg { display: block; max-width: 100%; height: auto; font: 12px system-ui, sans-serif; overflow: visible; }
   .chart .wide svg { max-width: none; }
   .chart text { fill: var(--chart-ink); }
+  .chart .heatmap-value { fill: var(--heatmap-ink); }
   .axis { stroke: var(--axis); }
   .gridline { stroke: var(--grid); }
   .chart [tabindex] { cursor: help; }
@@ -114,11 +189,11 @@
   .legend { font-size: 12px; color: var(--muted); margin-top: 8px; }
   .legend span { display: inline-flex; align-items: center; gap: 5px; }
   .swatch { width: 10px; height: 10px; border-radius: 2px; }
-  #tooltip { position: fixed; z-index: 2; pointer-events: none; max-width: min(380px, 90vw); padding: 6px 10px; border-radius: 6px; color: white; background: var(--header); font-size: 12px; overflow-wrap: anywhere; }
+  #tooltip { position: fixed; z-index: 2; pointer-events: none; max-width: min(380px, 90vw); padding: 6px 10px; border-radius: 6px; color: var(--tooltip-ink); background: var(--tooltip-bg); font-size: 12px; overflow-wrap: anywhere; }
   .pill { display: inline-block; padding: 2px 7px; border-radius: 5px; background: var(--badge-bg); color: var(--badge-ink); font-size: 12px; font-weight: 650; }
   .pill.pass { background: var(--pass-bg); color: var(--pass-ink); }
   .pill.fail { background: var(--fail-bg); color: var(--fail-ink); }
-  .instance-choice { border: 0; color: var(--accent); text-align: left; min-height: 28px; padding: 1px 0; background: transparent; }
+  .instance-choice { border: 0; color: var(--accent-ink, var(--accent)); text-align: left; min-height: 28px; padding: 1px 0; background: transparent; }
   .instance-choice:hover { text-decoration: underline; }
   #matrix { max-height: 33rem; }
   #matrix th { position: sticky; top: 0; }
@@ -143,17 +218,17 @@
   .step-card.active { border-color: var(--accent); background: var(--step-active); }
   .step-card > summary .summary-line { display: inline-flex; vertical-align: middle; }
   .step-card[open] > summary { margin-bottom: 8px; }
-  .event { border-left: 2px solid #bed1dc; padding-left: 9px; margin-block: 7px; }
-  .thinking { border-color: #a79bd0; }
-  .action { border-color: #75aebd; }
-  .observation { border-color: #79b9a2; }
-  .compaction { border-color: #d2a75c; }
+  .event { border-left: 2px solid var(--event-border); padding-left: 9px; margin-block: 7px; }
+  .thinking { border-color: var(--thinking-border); }
+  .action { border-color: var(--action-border); }
+  .observation { border-color: var(--observation-border); }
+  .compaction { border-color: var(--compaction-border); }
   .explorer { padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px; margin-top: 8px; }
   .explorer .event { margin-left: 6px; }
   mark { background: var(--mark); color: inherit; }
-  :root[data-theme="dark"] .masthead { padding-block: 12px; }
-  :root[data-theme="dark"] main { padding-block-start: 18px; }
-  :root[data-theme="dark"] .padded { padding: 12px; }
+  :root[data-theme] .masthead { padding-block: 12px; }
+  :root[data-theme] main { padding-block-start: 18px; }
+  :root[data-theme] .padded { padding: 12px; }
   @media (max-width: 780px) { .chart-grid, .two-up { grid-template-columns: minmax(0, 1fr); } }
   @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }
 </style>
@@ -572,8 +647,9 @@ const requestedLang = params.get("lang");
 let language = supported(requestedLang) ? requestedLang : supported(savedLang) ? savedLang
   : /^zh(?:-|$)/i.test(navigator.language) ? "zh-CN" : "en";
 const t = (key, values = {}) => I18N[language][key].replace(/\{(\w+)\}/g, (_, name) => values[name]);
-const dark = params.get("theme") === "dark";
-if (dark) document.documentElement.dataset.theme = "dark";
+const themes = new Set(["obsidian", "dark", "slate", "forest", "violet", "paper"]);
+const requestedTheme = params.get("theme");
+if (themes.has(requestedTheme)) document.documentElement.dataset.theme = requestedTheme;
 
 const $ = id => document.getElementById(id);
 const em = "—";
@@ -791,9 +867,19 @@ function visibleRuns() {
     && (!$("hide-controls").checked || run.kind !== "control"));
 }
 
+function selectedOverviewRuns(visible) {
+  return visible.filter(run => state.selected.has(run.run_id)).sort((a, b) => {
+    const left = a[state.sort], right = b[state.sort];
+    if (left == null) return right == null ? 0 : 1;
+    if (right == null) return -1;
+    const order = typeof left === "string" ? left.localeCompare(right) : left - right;
+    return (state.descending ? -order : order) || a.run_id.localeCompare(b.run_id);
+  });
+}
+
 function renderOverview() {
   const visible = visibleRuns();
-  const runs = visible.filter(run => state.selected.has(run.run_id));
+  const runs = selectedOverviewRuns(visible);
   $("run-count").textContent = t("selectedRuns", {selected: runs.length, total: visible.length});
   const options = $("run-options");
   options.replaceChildren();
@@ -813,14 +899,11 @@ function renderOverview() {
     label.append(check, dom("span", run.run_id));
     options.append(label);
   }
-  runs.sort((a, b) => {
-    const left = a[state.sort], right = b[state.sort];
-    if (left == null) return right == null ? 0 : 1;
-    if (right == null) return -1;
-    const order = typeof left === "string" ? left.localeCompare(right) : left - right;
-    return (state.descending ? -order : order) || a.run_id.localeCompare(b.run_id);
-  });
   renderOverviewTable(runs);
+  renderOverviewCharts(runs);
+}
+
+function renderOverviewCharts(runs) {
   renderPareto(runs);
   renderTaxonomy(runs);
   renderHeatmap(runs);
@@ -956,12 +1039,11 @@ function renderHeatmap(runs) {
       const counts = own(run.by_repo, repo);
       const rate = run.has_score && counts?.total ? counts.resolved / counts.total : null;
       const x = labelWidth + col * cellWidth;
-      const fill = rate === null ? "var(--heatmap-empty)" : dark
-        ? "hsl(163 36% " + (18 + rate * 16) + "%)"
-        : "hsl(168 50% " + (94 - rate * 42) + "%)";
+      const fill = rate === null ? "var(--heatmap-empty)"
+        : "color-mix(in hsl, var(--heatmap-low), var(--heatmap-high) " + rate * 100 + "%)";
       const group = svg("g", {});
       const rect = svg("rect", {x, y, width: cellWidth - 5, height: cellHeight - 4, rx: 3, fill});
-      group.append(rect, svg("text", {x: x + (cellWidth - 5) / 2, y: y + 16, "text-anchor": "middle"}, percent(rate)));
+      group.append(rect, svg("text", {x: x + (cellWidth - 5) / 2, y: y + 16, "text-anchor": "middle", class: "heatmap-value"}, percent(rate)));
       interactive(group, repo + " · " + run.run_id + " · " + (rate === null ? t("unscored") :
         t("heatmapPassed", {resolved: counts.resolved, total: counts.total, rate: percent(rate)})), () => compareFromHeatmap(run, repo));
       chart.append(group);
@@ -1589,9 +1671,21 @@ function setLanguage(next) {
 for (const button of document.querySelectorAll("[data-lang]")) {
   button.addEventListener("click", () => setLanguage(button.dataset.lang));
 }
+function setTheme(theme) {
+  const root = document.documentElement;
+  if (!themes.has(theme) || root.dataset.theme === theme) return;
+  root.dataset.theme = theme;
+  $("tooltip").hidden = true;
+  if (!$("startup").hidden) return;
+  if (state.view === "overview") renderOverviewCharts(selectedOverviewRuns(visibleRuns()));
+  if (state.view === "replay" && !$("replay-content").hidden) renderReplayChart();
+}
+
 window.addEventListener("message", event => {
-  if (window.parent === window || event.source !== window.parent || event.data?.type !== "harness:set-lang") return;
-  setLanguage(event.data.lang);
+  if (window.parent === window || event.source !== window.parent) return;
+  if (event.origin !== "harness-studio://workbench" && event.origin !== window.location.origin) return;
+  if (event.data?.type === "harness:set-lang") setLanguage(event.data.lang);
+  if (event.data?.type === "harness:set-theme") setTheme(event.data.theme);
 });
 
 async function start() {

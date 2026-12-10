@@ -24,11 +24,16 @@ from .service import DesktopStudioService, SolveConflictError, _Redactor
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 _MAX_BODY = 256 * 1024
+_MAX_WRITE_BODY = 560 * 1024
 _STUDIO = "/api/studio/"
 _JOBS = _STUDIO + "solve/jobs"
 _SETTINGS = _STUDIO + "settings"
 _SETTINGS_TEST = _SETTINGS + "/test"
+_FILES = _STUDIO + "files/"
+_TERMINAL = _STUDIO + "terminal/"
+_FILE_WRITE = _FILES + "write"
 _HEARTBEAT = 10.0
+_DESKTOP_DASHBOARD_CSP = _CSP.replace("frame-ancestors 'none'", "frame-ancestors harness-studio://workbench")
 
 
 class _RequestError(Exception):
@@ -42,17 +47,26 @@ def _target(requestline: str) -> tuple[str, dict[str, list[str]]]:
     if len(parts) not in (2, 3):
         raise ValueError("Invalid request target")
     target = parts[1]
-    _check_path(target)
     if (not target.startswith("/") or target.startswith("//")
             or "#" in target or _BAD_ESCAPE.search(target)):
         raise ValueError("Expected a valid local request path")
     raw_path, _, raw_query = target.partition("?")
+    _check_path(raw_path)
     path = unquote(raw_path, errors="strict")
     _check_path(path)
     if path.startswith("//"):
         raise ValueError("Invalid request path")
-    _check_path(unquote(raw_query, errors="strict"))
+    if not path.startswith(_FILES):
+        _check_path(raw_query)
+        _check_path(unquote(raw_query, errors="strict"))
     return path, parse_qs(raw_query, keep_blank_values=True, errors="strict")
+
+
+def _file_query(query: dict[str, list[str]], key: str, *, required: bool = False) -> str:
+    values = query.get(key, [] if required else [""])
+    if len(values) != 1 or (required and not values[0]):
+        raise ValueError(f"Expected one {key} parameter")
+    return values[0]
 
 
 def _query_bool(query: dict[str, list[str]], key: str) -> bool:
@@ -119,7 +133,7 @@ def create_desktop_server(
             self.send_header("Content-Length", str(len(body)))
             self.send_header("X-Content-Type-Options", "nosniff")
             if content_type == "text/html":
-                self.send_header("Content-Security-Policy", _CSP)
+                self.send_header("Content-Security-Policy", _DESKTOP_DASHBOARD_CSP)
             else:
                 self.send_header("Cache-Control", "no-store")
             if code == 405:
@@ -167,7 +181,7 @@ def create_desktop_server(
                 if not token or not hmac.compare_digest(candidate, token):
                     raise _RequestError(401, "Invalid or missing X-Harness-Token")
 
-        def _body(self) -> dict[str, Any]:
+        def _body(self, limit: int = _MAX_BODY) -> dict[str, Any]:
             if "Transfer-Encoding" in self.headers:
                 raise _RequestError(400, "Transfer-Encoding is not supported")
             if self.headers.defects:
@@ -176,8 +190,8 @@ def create_desktop_server(
             if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0]):
                 raise _RequestError(400, "Expected one valid Content-Length")
             digits = lengths[0].lstrip("0") or "0"
-            if len(digits) > len(str(_MAX_BODY)) or int(digits) > _MAX_BODY:
-                raise _RequestError(413, "Request body exceeds 256 KiB")
+            if len(digits) > len(str(limit)) or int(digits) > limit:
+                raise _RequestError(413, f"Request body exceeds {limit // 1024} KiB")
             length = int(digits)
             try:
                 data = self.rfile.read(length)
@@ -188,7 +202,7 @@ def create_desktop_server(
             if not data:
                 return {}
             try:
-                payload = parse_json(data, _MAX_BODY)
+                payload = parse_json(data, limit)
             except MCPProtocolError:
                 raise _RequestError(400, "Invalid JSON body") from None
             if not isinstance(payload, dict):
@@ -200,10 +214,17 @@ def create_desktop_server(
                 path, query = _target(self.requestline)
                 self._check_host()
                 is_studio = path.startswith(_STUDIO)
+                is_workbench = path.startswith((_FILES, _TERMINAL))
                 if is_studio:
-                    self._authenticate(required=path in (_SETTINGS, _SETTINGS_TEST))
-                body = self._body() if self.command == "POST" else {}
-                if is_studio:
+                    self._authenticate(required=is_workbench or path in (_SETTINGS, _SETTINGS_TEST))
+                has_body = self.command == "POST" or (
+                    is_workbench and ("Content-Length" in self.headers or "Transfer-Encoding" in self.headers)
+                )
+                limit = _MAX_WRITE_BODY if path == _FILE_WRITE and self.command == "POST" else _MAX_BODY
+                body = self._body(limit) if has_body else {}
+                if is_workbench:
+                    self._workbench(path, query, body)
+                elif is_studio:
                     self._studio(path, query, body)
                 elif self.command in ("GET", "HEAD"):
                     self._dashboard(path, query)
@@ -215,6 +236,8 @@ def create_desktop_server(
                 self._error(exc.status, str(exc))
             except SolveConflictError as exc:
                 self._error(409, str(exc))
+            except PermissionError as exc:
+                self._error(403, _Redactor(studio._secrets()).text(str(exc)))
             except KeyError:
                 self.send_error(404)
             except TypeError:
@@ -226,6 +249,37 @@ def create_desktop_server(
                 self.send_error(500)
 
         do_GET = do_HEAD = do_POST = _dispatch
+
+        def _workbench(self, path: str, query: dict[str, list[str]], body: dict[str, Any]) -> None:
+            if self.command in ("GET", "HEAD"):
+                if path == _FILES + "list":
+                    self._json(200, studio.list_files(
+                        _file_query(query, "path"), query=_file_query(query, "query"),
+                    ))
+                elif path == _FILES + "read":
+                    self._json(200, studio.read_file(_file_query(query, "path", required=True)))
+                elif path == _TERMINAL + "status":
+                    self._json(200, studio.terminal_status())
+                else:
+                    self.send_error(404)
+            elif self.command == "POST":
+                if path.startswith(_FILES) and "path" in body and "rel_path" not in body:
+                    body["rel_path"] = body.pop("path")
+                actions: dict[str, Callable[..., dict[str, Any]]] = {
+                    _FILE_WRITE: studio.write_file,
+                    _FILES + "mkdir": studio.create_directory,
+                    _FILES + "rename": studio.rename_path,
+                    _FILES + "delete": studio.delete_path,
+                    _TERMINAL + "exec": studio.exec_terminal,
+                    _TERMINAL + "cancel": studio.cancel_terminal,
+                }
+                action = actions.get(path)
+                if action is None:
+                    self.send_error(404)
+                else:
+                    self._json(200, action(**body))
+            else:
+                self.send_error(405)
 
         def _dashboard(self, path: str, query: dict[str, list[str]]) -> None:
             if path in {"/", "/index.html", "/dashboard", "/dashboard/"}:
@@ -347,7 +401,7 @@ def create_desktop_server(
             cursor = self.headers.get("Last-Event-ID", "0")
             if not re.fullmatch(r"[0-9]{1,18}", cursor):
                 raise ValueError("Invalid Last-Event-ID")
-            events = studio.subscribe_events(job_id, after=int(cursor), heartbeat=_HEARTBEAT)
+            events, snapshot = studio._subscribe_job(job_id, after=int(cursor), heartbeat=_HEARTBEAT)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache, no-store")
@@ -362,7 +416,7 @@ def create_desktop_server(
                 else:
                     self.wfile.write(f"id: {sequence}\ndata: ".encode() + _json_bytes(event) + b"\n\n")
                 self.wfile.flush()
-            self.wfile.write(b"event: done\ndata: " + _json_bytes(studio.get_job(job_id)) + b"\n\n")
+            self.wfile.write(b"event: done\ndata: " + _json_bytes(snapshot()) + b"\n\n")
             self.wfile.flush()
 
     server = _DesktopServer(host, port, Handler, studio)

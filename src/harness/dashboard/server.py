@@ -14,7 +14,9 @@ from urllib.parse import parse_qs, unquote
 
 from .loader import DashboardStore
 
-_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'"
+_CSP = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
+)
 _BAD_ESCAPE = re.compile(r"%(?![0-9a-fA-F]{2})")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
@@ -37,9 +39,11 @@ def _parameter(query: dict[str, list[str]], key: str) -> str:
 
 
 def create_dashboard_server(
-    runs_dir: Path, *, host: str = "127.0.0.1", port: int = 8765
+    runs_dir: Path, *, host: str = "127.0.0.1", port: int = 8765, allow_remote: bool = False,
 ) -> ThreadingHTTPServer:
     """Bind a server with an indexed registry and lazily loaded instance details."""
+    if host not in ("127.0.0.1", "localhost", "::1") and not allow_remote:
+        raise ValueError("Refusing to bind unauthenticated dashboard to a non-loopback host without allow_remote=True")
     store = DashboardStore(runs_dir)
     html = _read_index().encode()
 
@@ -141,10 +145,11 @@ def create_dashboard_server(
 
 
 def serve_dashboard(
-    runs_dir: Path, *, host: str = "127.0.0.1", port: int = 8765, open_browser: bool = False
+    runs_dir: Path, *, host: str = "127.0.0.1", port: int = 8765, open_browser: bool = False,
+    allow_remote: bool = False,
 ) -> None:
     """Serve until interrupted, optionally opening the bound address in a browser."""
-    with create_dashboard_server(runs_dir, host=host, port=port) as server:
+    with create_dashboard_server(runs_dir, host=host, port=port, allow_remote=allow_remote) as server:
         url_host = f"[{host}]" if ":" in host else host
         url = f"http://{url_host}:{server.server_port}/"
         print(f"Dashboard {url}", flush=True)

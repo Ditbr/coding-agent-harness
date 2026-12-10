@@ -90,6 +90,15 @@ def request(port, target, method="GET"):
         connection.close()
 
 
+def test_remote_bind_requires_explicit_opt_in(tmp_path):
+    runs_dir = tmp_path / "runs"
+    with pytest.raises(ValueError, match="non-loopback host without allow_remote=True"):
+        create_dashboard_server(runs_dir, host="0.0.0.0", port=0)
+    with create_dashboard_server(runs_dir, host="0.0.0.0", port=0, allow_remote=True) as server:
+        assert server.server_address == ("0.0.0.0", server.server_port)
+        assert server.server_port > 0
+
+
 def test_http_routes_are_read_only_and_lazy(runs, monkeypatch):
     calls = []
     original = DashboardStore.load_instance_detail
@@ -106,6 +115,7 @@ def test_http_routes_are_read_only_and_lazy(runs, monkeypatch):
         assert headers["X-Content-Type-Options"] == "nosniff"
         assert headers["Content-Security-Policy"] == (
             "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'"
+            "; frame-ancestors 'none'"
         )
         assert b"Ablation Overview" in html
         assert not re.search(rb"(?:src|href)\s*=\s*['\"](?:https?:)?//", html)
@@ -158,6 +168,55 @@ def test_dashboard_is_bilingual_and_self_contained(runs):
     assert all(key in keys[0] for key in re.findall(r'data-i18n(?:-[a-z-]+)?="(\w+)"', html))
     assert "innerHTML" not in html
     assert not re.search(r"\b(?:src|href)\s*=|@import|\burl\s*\(", html, re.IGNORECASE)
+
+
+def test_dashboard_theme_queries_serve_self_contained_palettes(runs):
+    themes = {
+        "obsidian": ("#0d0f12", "#d97757"),
+        "dark": ("#0d0f12", "#d97757"),
+        "slate": ("#0b0f17", "#5b9cff"),
+        "forest": ("#0a100e", "#34d399"),
+        "violet": ("#0e0c15", "#a78bfa"),
+        "paper": ("#f6f4ef", "#c85e3a"),
+    }
+    with running_server(runs) as port:
+        code, _, default = request(port, "/")
+        assert code == 200
+        for theme, (canvas, accent) in themes.items():
+            code, _, body = request(port, "/?" + urlencode({"lang": "en", "theme": theme}))
+            assert code == 200
+            assert body == default
+            selector = rf':root\[data-theme="{theme}"\]'
+            if theme in {"obsidian", "dark"}:
+                selector = rf':root:is\([^)]*\[data-theme="{theme}"\][^)]*\)'
+            palette = re.search(selector + r"\s*\{([^}]+)\}", body.decode())
+            assert palette is not None
+            for token, color in (("canvas", canvas), ("accent", accent)):
+                assert f"--{token}: {color}" in palette[1]
+            for token in ("heatmap-low", "heatmap-high", "frontier", "replay-cache"):
+                assert f"--{token}:" in palette[1]
+    html = default.decode()
+    assert re.search(r":root\s*\{\s*color-scheme: light;", html)
+    assert "<html lang=\"en\">" in html
+    assert 'const requestedTheme = params.get("theme");' in html
+    assert 'event.data?.type === "harness:set-theme"' in html
+
+
+def test_dashboard_message_listener_checks_parent_and_allowed_origins(runs):
+    with running_server(runs) as port:
+        code, _, body = request(port, "/")
+    assert code == 200
+    listener = re.search(
+        r'window\.addEventListener\("message", event => \{(.*?)\n\}\);', body.decode(), re.DOTALL,
+    )
+    assert listener is not None
+    source_check, origin_check, language, theme = listener[1].strip().splitlines()
+    assert "event.source !== window.parent) return;" in source_check
+    assert origin_check.strip() == (
+        'if (event.origin !== "harness-studio://workbench" && event.origin !== window.location.origin) return;'
+    )
+    assert "setLanguage(event.data.lang)" in language
+    assert "setTheme(event.data.theme)" in theme
 
 
 def test_http_rejects_unsafe_routes_and_non_read_methods(runs):

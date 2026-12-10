@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { readFile, readdir, mkdtemp, rm, stat } from "node:fs/promises";
+import { randomBytes, webcrypto } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { readFile, readdir, mkdtemp, rm, stat, mkdir, writeFile, realpath } from "node:fs/promises";
 import { createServer } from "node:http";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -83,7 +85,7 @@ test("renderer uses a restrictive CSP and the preload exposes only approved IPC"
   const [main, preload, markup, renderer] = await Promise.all([
     read("main.js"), read("preload.js"), read("renderer/index.html"), read("renderer/app.js"),
   ]);
-  assert.doesNotMatch(renderer, /innerHTML/);
+  assert.doesNotMatch(renderer, /innerHTML|outerHTML|insertAdjacentHTML|window\.prompt/);
   assert.doesNotMatch(main, /\/(?:Users|home)\/[^/'"\s]+|[a-z]:\\+Users\\+[^\\'"\s]+/i);
   assert.match(main, /contextIsolation:\s*true/);
   assert.match(main, /sandbox:\s*true/);
@@ -94,11 +96,16 @@ test("renderer uses a restrictive CSP and the preload exposes only approved IPC"
   assert.match(markup, /Content-Security-Policy/);
   assert.match(markup, /script-src 'self'/);
   assert.doesNotMatch(markup, /unsafe-inline|https?:\/\/(?!127\.0\.0\.1)/);
+  assert.match(preload, /process\.isMainFrame && location\.href === "harness-studio:\/\/workbench\/index\.html"/);
+  assert.match(preload, /ipcRenderer\.on\("harness:browser-state", receive\)/);
+  assert.match(preload, /ipcRenderer\.removeListener\("harness:browser-state", receive\)/);
+  assert.match(main, /event\.sender !== window\.webContents/);
+  assert.match(main, /event\.senderFrame !== window\.webContents\.mainFrame \|\| event\.senderFrame\.url !== studioUrl/);
   assert.match(preload, /contextBridge\.exposeInMainWorld\("harnessDesktop"/);
   const exposed = [...preload.matchAll(/ipcRenderer\.invoke\("(harness:[\w-]+)"/g)].map(match => match[1]);
   assert.deepEqual(exposed, [
     "harness:get-session", "harness:pick-directory", "harness:pick-file",
-    "harness:copy-text", "harness:set-workspace",
+    "harness:copy-text", "harness:set-workspace", "harness:select-workspace", "harness:close-workspace", "harness:browser",
   ]);
 });
 
@@ -106,7 +113,7 @@ test("all renderer scripts construct DOM without HTML injection or dynamic execu
   const scripts = (await readdir(path.join(desktopDir, "renderer"))).filter(file => file.endsWith(".js"));
   assert.ok(scripts.includes("i18n.js") && scripts.includes("app.js"));
   for (const file of scripts) {
-    assert.doesNotMatch(await read("renderer/" + file), /\b(?:innerHTML|outerHTML|insertAdjacentHTML|eval)\b|\bnew\s+Function\b/, file);
+    assert.doesNotMatch(await read("renderer/" + file), /\b(?:innerHTML|outerHTML|insertAdjacentHTML|eval)\b|\bnew\s+Function\b|\bprompt\s*\(/, file);
   }
 });
 
@@ -133,6 +140,10 @@ test("both dictionaries have identical nonempty keys and interpolation parameter
   for (const key of Object.keys(chinese)) {
     for (const table of [chinese, english]) assert.ok(typeof table[key] === "string" && table[key].trim(), key);
     assert.deepEqual(parameters(chinese[key]), parameters(english[key]), key);
+  }
+  for (const key of ["theme", "appearance", "appearanceHelp", "themeObsidian", "themeSlate",
+    "themeForest", "themeViolet", "themePaper"]) {
+    assert.ok(chinese[key]?.trim() && english[key]?.trim(), key);
   }
   assert.equal(i18n.getLang(), "zh-CN");
   assert.equal(i18n.t("stepNumber", { step: 4 }), "第 4 步");
@@ -178,7 +189,119 @@ test("all HTML localization attributes resolve offline and switch in place", asy
   assert.equal(i18nContext(source, "en-US", storage).i18n.getLang(), "zh-CN");
 });
 
-test("Solve process controls and Dashboard language sync work offline", async () => {
+const themePalettes = [
+  ["obsidian", "#0d0f12", "#d97757"], ["slate", "#0b0f17", "#5b9cff"],
+  ["forest", "#0a100e", "#34d399"], ["violet", "#0e0c15", "#a78bfa"],
+  ["paper", "#f6f4ef", "#c85e3a"],
+];
+
+test("Dashboard accepts whitelisted parent themes and redraws the active charts", async () => {
+  const html = await readFile(path.join(root, "src/harness/dashboard/assets/index.html"), "utf8");
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+  assert.ok(script?.includes("\nstart();"));
+  function dashboard(search = "") {
+    const nodes = new Map();
+    const calls = [];
+    const listeners = new Map();
+    const parent = {};
+    const location = { search, origin: "http://127.0.0.1:49152" };
+    const documentElement = { dataset: {} };
+    const getElementById = id => {
+      if (id === "dashboard-static-data") return null;
+      if (!nodes.has(id)) nodes.set(id, {
+        value: "", hidden: id !== "startup", querySelectorAll: () => [], addEventListener() {},
+      });
+      return nodes.get(id);
+    };
+    const state = runInNewContext(script.replace("\nstart();", `
+      renderOverviewCharts = runs => record("overview", runs.map(run => run.run_id).join(","));
+      renderReplayChart = () => record("replay");
+      state;
+    `), {
+      window: { parent, location, addEventListener: (name, handler) => listeners.set(name, handler) },
+      document: { documentElement, getElementById, querySelectorAll: () => [], addEventListener() {} },
+      navigator: { language: "en" }, location, URLSearchParams,
+      record: (...args) => calls.push(args),
+    });
+    const send = (theme, source = parent, type = "harness:set-theme", origin = "harness-studio://workbench") =>
+      listeners.get("message")({ source, origin, data: { type, theme } });
+    return { state, documentElement, send, calls, getElementById };
+  }
+  assert.equal(dashboard().documentElement.dataset.theme, undefined);
+  assert.equal(dashboard("?theme=unknown").documentElement.dataset.theme, undefined);
+  for (const id of ["dark", ...themePalettes.map(([theme]) => theme)]) {
+    assert.equal(dashboard("?theme=" + id).documentElement.dataset.theme, id);
+  }
+  const { state, documentElement, send, calls, getElementById } = dashboard("?theme=slate");
+  state.runs = [{ run_id: "included", group: "fixture" }, { run_id: "excluded", group: "other" }];
+  state.selected = new Set(["included", "excluded"]);
+  getElementById("group").value = "fixture";
+  send("paper", {});
+  send("paper", undefined, "unknown");
+  send("paper", undefined, undefined, "https://example.invalid");
+  send("__proto__");
+  assert.equal(documentElement.dataset.theme, "slate");
+  send("paper");
+  assert.equal(documentElement.dataset.theme, "paper");
+  assert.deepEqual(calls, []);
+  getElementById("startup").hidden = true;
+  send("forest");
+  assert.deepEqual(calls, [["overview", "included"]]);
+  assert.equal(getElementById("group").value, "fixture");
+  assert.equal(state.selected.size, 2);
+  state.view = "compare";
+  state.verdict = "gain";
+  getElementById("compare-search").value = "fixture comparison";
+  send("obsidian");
+  assert.equal(state.view, "compare");
+  assert.equal(state.verdict, "gain");
+  assert.equal(getElementById("compare-search").value, "fixture comparison");
+  assert.equal(calls.length, 1);
+  state.view = "replay";
+  state.activeStep = 4;
+  getElementById("replay-tool").value = "fixture tool";
+  getElementById("replay-content").hidden = false;
+  send("violet");
+  assert.equal(documentElement.dataset.theme, "violet");
+  assert.deepEqual(calls.at(-1), ["replay"]);
+  assert.equal(state.view, "replay");
+  assert.equal(state.activeStep, 4);
+  assert.equal(getElementById("replay-tool").value, "fixture tool");
+});
+
+test("desktop themes define complete palettes and matching picker controls", async () => {
+  const [css, html] = await Promise.all([read("renderer/styles.css"), read("renderer/index.html")]);
+  const luminance = hex => hex.slice(1).match(/../g).map(channel => {
+    const value = parseInt(channel, 16) / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  }).reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index], 0);
+  const contrast = (left, right) => {
+    const a = luminance(left) + 0.05;
+    const b = luminance(right) + 0.05;
+    return Math.max(a, b) / Math.min(a, b);
+  };
+  for (const [id, canvas, accent] of themePalettes) {
+    const palette = css.match(new RegExp(`:root\\[data-theme="${id}"\\] \\{([^}]+)`))?.[1] ?? "";
+    const colors = Object.fromEntries([...palette.matchAll(/--([\w-]+): (#[0-9a-f]{6});/g)]
+      .map(([, key, value]) => [key, value]));
+    assert.equal(colors.canvas, canvas);
+    assert.equal(colors.accent, accent);
+    for (const background of ["canvas", "sidebar", "surface", "input"]) {
+      for (const foreground of ["text", "muted", "accent-ink", "green", "red", "violet"]) {
+        assert.ok(contrast(colors[foreground], colors[background]) >= 4.5, `${id}: ${foreground}/${background}`);
+      }
+    }
+    assert.ok(contrast(colors["primary-ink"], accent) >= 4.5, id);
+    assert.ok(contrast(colors["control-line"], colors.input) >= 3, id);
+    const buttons = html.match(new RegExp(`<button type="button" data-theme-choice="${id}"[^>]+>`, "g"));
+    assert.equal(buttons?.length, 2, id);
+    assert.ok(buttons.every(button => button.includes(`aria-pressed="${id === "obsidian"}"`)));
+    assert.match(buttons[0], /data-i18n-aria="theme\w+" data-i18n-title="theme\w+"/);
+    if (id === "paper") assert.match(palette, /color-scheme: light/);
+  }
+});
+
+test("Solve controls and Dashboard preferences sync offline", async t => {
   const [source, renderer] = await Promise.all([read("renderer/i18n.js"), read("renderer/app.js")]);
   const { i18n } = i18nContext(source, "zh-CN");
   const nodes = new Map();
@@ -188,17 +311,26 @@ test("Solve process controls and Dashboard language sync work offline", async ()
     children: [],
     dataset: {},
     attributes: new Map(),
-    classList: { toggle() {} },
+    classList: { add() {}, toggle() {} },
     listeners: new Map(),
+    style: { setProperty(name, value) { this[name] = value; } },
+    value: "",
     open: false,
     hidden: false,
+    disabled: false,
     append(...children) { this.children.push(...children); },
+    before(node) { nodes.set(node.id, node); },
     replaceChildren(...children) { this.children = children; },
+    get firstElementChild() { return this.children[0]; },
+    contains(node) { return this.children.includes(node); },
     addEventListener(type, listener) { this.listeners.set(type, listener); },
     setAttribute(name, value) { this.attributes.set(name, value); },
+    getAttribute(name) { return this.attributes.get(name); },
     querySelector(tag) { return this.children.find(child => child.tag === tag); },
     querySelectorAll() { return []; },
     focus() {},
+    select() {},
+    setSelectionRange() {},
   });
   const byId = id => {
     if (!nodes.has(id)) nodes.set(id, element());
@@ -206,27 +338,97 @@ test("Solve process controls and Dashboard language sync work offline", async ()
   };
   const frame = byId("dashboard-frame");
   frame.contentWindow = { postMessage: (data, origin) => posts.push({ ...data, origin }) };
+  byId("browser-viewport").getBoundingClientRect = () => ({ x: 610, y: 168, width: 480, height: 520 });
+  const themeKey = "harness.desktop.theme";
+  const storage = new Map();
+  const themeButtons = themePalettes.flatMap(([id]) => Array.from({ length: 2 }, () => {
+    const button = element("button");
+    button.dataset.themeChoice = id;
+    return button;
+  }));
+  const terminalPreset = element("button");
+  terminalPreset.dataset.terminalCommand = "git status";
   const context = {
-    window: { HarnessI18n: i18n },
+    window: { HarnessI18n: i18n, addEventListener() {} },
     document: {
-      getElementById: byId, querySelectorAll: () => [], createElement: tag => element(tag),
+      documentElement: { dataset: {} },
+      body: { dataset: {} },
+      getElementById: id => id.endsWith("-restricted") ? nodes.get(id) : byId(id), querySelectorAll: selector => {
+        if (selector === "[data-theme-choice]") return themeButtons;
+        if (selector === "[data-terminal-command]") return [terminalPreset];
+        if (selector === "#tabs [role=tab]") {
+          return ["solve", "dashboard"].map(panel => {
+            const tab = byId("tab-" + panel);
+            tab.dataset.panel = panel;
+            return tab;
+          });
+        }
+        return [];
+      },
+      createElement: tag => element(tag), createElementNS: (_namespace, tag) => element(tag),
       createTextNode: text => ({ textContent: text }),
+      createDocumentFragment: () => element("fragment"),
     },
-    AbortController, URL, URLSearchParams, clearTimeout,
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    AbortController, URL, URLSearchParams, clearTimeout, setTimeout, crypto: webcrypto,
+    ResizeObserver: class { observe() {} },
   };
   // Exercise the renderer without issuing startup API requests or mounting unrelated panels.
-  const fixture = runInNewContext(renderer.slice(0, renderer.indexOf("\nbuildSettings();")) + `
-    renderWorkspace = renderThreadHeader = renderHistory = renderKeyHints = renderProbe =
-      updateGateway = syncComposer = renderPool = renderGc = selectTab = setPatch =
+  const bindings = renderer.slice(renderer.indexOf('byId("choose-workspace").addEventListener'),
+    renderer.indexOf("\nfor (const [button, input, target]"));
+  const gcBinding = renderer.split("\n").find(line => line.includes('addEventListener("submit", collectGarbage)'));
+  assert.ok(gcBinding);
+  const interval = renderer.slice(renderer.lastIndexOf("setInterval("));
+  const setup = renderer.slice(0, renderer.indexOf("\nbuildSettings();")) + bindings + "\n" + gcBinding + `
+    renderThreadHeader = renderKeyHints = renderProbe =
+      updateGateway = renderPool = renderGc =
       scheduleSnapshot = followThread = () => {};
+    if (!exerciseSettings) loadSettings = async () => {};
+    buildSettings();
+    for (const id of ["repomap", "verification", "compaction", "loop-guard", "solve-strict"]) byId(id).type = "checkbox";
+    byId("solve-form").reset = () => {
+      for (const id of [...composerFields, "run-model", "solve-mcp"]) {
+        byId(id).value = "";
+        byId(id).checked = false;
+      }
+    };
+    ${interval}
     bindStepControls();
-    session = { apiBaseUrl: "http://127.0.0.1:49152" };
+    bindThemeControls();
+    session = { apiBaseUrl: "http://127.0.0.1:49152", token: "synthetic-renderer-token", activeWorkspaceId: "fixture-a" };
+    renderWorkbenchCapabilities();
     ({
-      changeLanguage, openDashboard, syncDashboardLanguage,
+      changeLanguage, openDashboard, syncDashboardLanguage, getTheme, applyTheme, syncDashboardTheme,
       selectThread: job_id => selectThread({job_id, status: "success"}),
       append: event => appendEvent(thread, event),
+      refreshJobs, applySession, bindSidePanel, showSidePanel, selectTab, resizeSidePanel,
+      saveSettings, getSetting, discover, submitFileAction, saveFile, setPatch,
+      settingsState: () => ({ busy: settingsBusy, generation: settingsGeneration }),
+      fixtureSettings: model => ({
+        ...Object.fromEntries(settingsGroups.map(([, section]) => [section, {}])),
+        llm: { model }, model_presets: [model],
+      }),
+      jobs: id => [...workspaceStates.get(id).jobs],
+      setRestricted: () => {
+        session.trustWorkspace = false;
+        renderWorkbenchCapabilities();
+        editViewControls();
+      },
+      setPlatform: platform => { session.platform = platform; renderWorkbenchCapabilities(); },
     });
-  `, context);
+  `;
+  const openWindow = globals => runInNewContext(setup, {
+    ...context, setInterval() {}, exerciseSettings: false, ...globals,
+  });
+  const fixture = openWindow();
+  const assertTheme = theme => {
+    assert.equal(context.document.documentElement.dataset.theme, theme);
+    assert.equal(storage.get(themeKey), theme);
+    for (const button of themeButtons) {
+      assert.equal(button.attributes.get("aria-pressed"), String(button.dataset.themeChoice === theme));
+    }
+  };
+  assertTheme("obsidian");
 
   fixture.selectThread("fixture-first");
   fixture.append({ step: 1, event_type: "action", payload: { tool: "fixture_read", call_id: "fixture-call" } });
@@ -272,7 +474,7 @@ test("Solve process controls and Dashboard language sync work offline", async ()
   const url = new URL(frame.src);
   assert.equal(url.pathname, "/dashboard");
   assert.equal(url.searchParams.get("lang"), "zh-CN");
-  assert.equal(url.searchParams.get("theme"), "dark");
+  assert.equal(url.searchParams.get("theme"), "obsidian");
   fixture.changeLanguage("en");
   assert.equal(byId("steps-count").textContent, "Execution steps · 2");
   assert.equal(byId("hidden-steps-count").textContent, "Hidden steps · 1");
@@ -284,7 +486,17 @@ test("Solve process controls and Dashboard language sync work offline", async ()
   assert.equal(frame.src, url.href);
   fixture.openDashboard(true);
   assert.equal(new URL(frame.src).searchParams.get("lang"), "en");
-
+  const initialSrc = frame.src;
+  for (const [index, [id]] of themePalettes.entries()) {
+    themeButtons[index * 2 + index % 2].listeners.get("click")();
+    assertTheme(id);
+    assert.equal(frame.src, initialSrc);
+    assert.deepEqual(posts.at(-1), { type: "harness:set-theme", theme: id, origin: url.origin });
+  }
+  fixture.syncDashboardTheme();
+  assert.deepEqual(posts.at(-1), { type: "harness:set-theme", theme: "paper", origin: url.origin });
+  fixture.openDashboard(true);
+  assert.equal(new URL(frame.src).searchParams.get("theme"), "paper");
   click("restore-hidden-steps");
   assert.equal(first.hidden, false);
   assert.equal(byId("restore-hidden-steps").hidden, true);
@@ -294,6 +506,840 @@ test("Solve process controls and Dashboard language sync work offline", async ()
   assert.equal(log.hidden, false);
   assert.equal(byId("steps-count").textContent, "Execution steps · 0");
   assert.equal(byId("hidden-steps-count").hidden, true);
+  assert.equal(openWindow().getTheme(), "paper");
+  assertTheme("paper");
+  fixture.applyTheme("__proto__");
+  assertTheme("obsidian");
+  storage.set(themeKey, "unrecognized");
+  assert.equal(openWindow().getTheme(), "obsidian");
+  assertTheme("obsidian");
+
+  await t.test("new and historical threads can submit while another thread runs", async () => {
+    const first = { job_id: "a", task: "Synthetic task A", status: "running" };
+    const history = { job_id: "history", task: "Completed task", status: "finished" };
+    const second = { job_id: "b", task: "Synthetic task B", status: "running" };
+    const serverJobs = [first, history];
+    const requests = [];
+    const { promise: cancelling, resolve: finishCancel } = Promise.withResolvers();
+    const fixture = openWindow({
+      fetch: async (route, { method, body }) => {
+        requests.push({ route, method, body });
+        let data;
+        if (route === "/api/studio/solve/jobs" && method === "GET") data = serverJobs;
+        else if (route === "/api/studio/solve/start" && method === "POST") {
+          if (serverJobs.includes(second)) {
+            return { ok: false, status: 409, json: async () => ({ error: "Too many active Solve jobs" }) };
+          }
+          assert.equal(JSON.parse(body).task, second.task);
+          serverJobs.unshift(second);
+          return { ok: true, json: async () => ({ ...second }) };
+        } else if (route === "/api/studio/solve/jobs/a/cancel" && method === "POST") {
+          await cancelling;
+          first.status = "cancelling";
+          return { ok: true, json: async () => ({ ...first }) };
+        } else assert.fail("Unexpected request " + route);
+        return { ok: true, json: async () => ({ jobs: data.map(job => ({ ...job })) }) };
+      },
+    });
+    const form = byId("solve-form");
+    form.reset = () => { byId("task").value = ""; };
+    const submit = task => {
+      byId("task").value = task;
+      return form.listeners.get("submit")({ preventDefault() {} });
+    };
+    const threadButton = id => byId("recent-jobs").children[0].children
+      .map(row => row.children[0]).find(button => button.dataset.job === id);
+    const select = id => threadButton(id).listeners.get("click")();
+    const checkSend = () => {
+      assert.equal(byId("start").hidden, false);
+      assert.equal(byId("start").disabled, false);
+      assert.equal(byId("stop").hidden, true);
+      assert.equal(byId("choose-workspace").disabled, false);
+    };
+
+    await fixture.refreshJobs();
+    select(history.job_id);
+    checkSend();
+    select(first.job_id);
+    assert.equal(byId("start").hidden, true);
+    assert.equal(byId("stop").hidden, false);
+    click("new-thread");
+    checkSend();
+    await submit(second.task);
+    assert.equal(byId("start").hidden, true);
+    assert.equal(byId("stop").title, second.task);
+    for (const job of [first, second]) {
+      assert.equal(threadButton(job.job_id).children[0].dataset.tone, "warm");
+    }
+
+    select(first.job_id);
+    const stopped = click("stop");
+    assert.equal(byId("stop").disabled, true);
+    select(second.job_id);
+    assert.equal(byId("stop").disabled, false);
+    assert.equal(byId("stop").title, second.task);
+    finishCancel();
+    await stopped;
+    await fixture.refreshJobs();
+    assert.equal(byId("stop").disabled, false);
+    select(first.job_id);
+    assert.equal(byId("stop").disabled, true);
+    assert.deepEqual(requests.filter(request => request.method === "POST").map(({ route }) => route),
+      ["/api/studio/solve/start", "/api/studio/solve/jobs/a/cancel"]);
+
+    click("new-thread");
+    await submit("At capacity");
+    checkSend();
+    assert.equal(byId("solve-message").textContent, i18n.t("jobLimitReached"));
+  });
+  await t.test("open workspaces switch while Solve and Terminal continue in the background", async () => {
+    const alpha = { id: "alpha", workspaceDir: "/fixture/alpha", apiBaseUrl: "http://127.0.0.1:49153", token: "a".repeat(64), trustWorkspace: true };
+    const beta = { id: "beta", workspaceDir: "/fixture/beta", apiBaseUrl: "http://127.0.0.1:49154", token: "b".repeat(64), trustWorkspace: false };
+    const opened = [alpha, beta];
+    const snapshot = active => ({ ...active, activeWorkspaceId: active.id, platform: "linux", workspaces: [...opened] });
+    const first = { job_id: "first", task: "Alpha job", status: "running" };
+    const second = { job_id: "second", task: "Beta job", status: "running" };
+    const confirmations = [];
+    const requests = [];
+    let accept = false;
+    let finishTerminal;
+    const terminal = new Promise(resolve => { finishTerminal = resolve; });
+    const vm = openWindow({
+      fetch: async (route, { headers }) => {
+        const isAlpha = headers["X-Harness-Token"] === alpha.token;
+        requests.push([route, isAlpha]);
+        const json = async () => {
+          if (route.endsWith("solve/jobs")) return { jobs: [isAlpha ? first : second] };
+          if (route.endsWith("terminal/exec")) return terminal;
+          if (route.endsWith("terminal/status")) return { cwd: isAlpha ? "alpha-dir" : "beta-dir", running: false };
+          return {};
+        };
+        return { ok: true, json };
+      },
+      window: { ...context.window, confirm: text => { confirmations.push(text); return accept; }, harnessDesktop: {
+        onBrowserState() {},
+        pickDirectory: async () => beta.workspaceDir,
+        setWorkspace: async () => snapshot(beta),
+        selectWorkspace: async id => snapshot(opened.find(item => item.id === id)),
+        closeWorkspace: async id => {
+          opened.splice(opened.findIndex(item => item.id === id), 1);
+          return snapshot(alpha);
+        },
+      } },
+    });
+    vm.bindSidePanel();
+    vm.applySession(snapshot(alpha));
+    await delay(0);
+    vm.selectThread(first.job_id);
+    assert.equal(byId("choose-workspace").disabled, false);
+    const rows = () => byId("workspace-list").children;
+    assert.deepEqual(rows().map(row => row.children[0].children[1].textContent), ["alpha", "beta"]);
+    assert.equal(rows()[1].children[0].title, beta.workspaceDir + " · " + i18n.t("workspaceRestricted"));
+    assert.ok(rows().every(row => row.children[0].children[2].textContent === "1"));
+    assert.ok(requests.some(([route, isAlpha]) => route.endsWith("solve/jobs") && !isAlpha));
+    click("toggle-terminal");
+    const input = byId("terminal-input");
+    const submit = () => byId("terminal-form").listeners.get("submit")({ preventDefault() {} });
+    input.value = "fixture command";
+    const pending = submit();
+    await click("choose-workspace");
+    await delay(0);
+    vm.selectThread(second.job_id);
+    assert.equal(rows()[1].children[0].attributes.get("aria-current"), "true");
+    finishTerminal({ command: "fixture command", output: "alpha output", cwd: "alpha-dir", exit_code: 0, duration_ms: 1 });
+    await pending;
+    await rows()[0].children[0].listeners.get("click")();
+    assert.equal(byId("side-terminal").hidden, false);
+    assert.equal(byId("terminal-output").children[0].children.at(-1).textContent, "alpha output");
+    assert.equal(byId("terminal-cwd").textContent, "alpha-dir");
+    assert.equal(byId("recent-jobs").children[0].children[0].children[0].attributes.get("aria-current"), "true");
+    assert.match(frame.src, /^http:\/\/127\.0\.0\.1:49153\/dashboard/);
+    const closeBeta = () => rows()[1].children[1].listeners.get("click")();
+    await closeBeta();
+    assert.equal(rows().length, 2);
+    accept = true;
+    await closeBeta();
+    assert.equal(rows().length, 1);
+    assert.deepEqual(confirmations, Array(2).fill(i18n.t("closeWorkspaceRunningConfirm")));
+  });
+
+  function workspaceFixture(...ids) {
+    const workspaces = ids.map((id, index) => ({
+      id, workspaceDir: "/fixture/" + id, token: "fixture-" + id,
+      apiBaseUrl: "http://127.0.0.1:" + (49200 + index), trustWorkspace: true,
+    }));
+    return id => ({ ...workspaces.find(entry => entry.id === id), activeWorkspaceId: id, platform: "linux", workspaces });
+  }
+
+  await t.test("restricted mode retains reads, Diff, Dashboard and preview while blocking mutations", async () => {
+    const requests = [];
+    const browserActions = [];
+    const fixture = openWindow({
+      fetch: async (route, { method }) => {
+        requests.push([route, method]);
+        return { ok: true, json: async () => {
+          if (route.includes("files/list")) return { path: "", entries: [
+            { name: "fixture.txt", path: "fixture.txt", kind: "file", size: 4 },
+          ] };
+          if (route.includes("files/read")) return { path: "fixture.txt", content: "read only" };
+          return { running: false };
+        } };
+      },
+      window: { ...context.window, harnessDesktop: {
+        browser: async ({ action }) => { browserActions.push(action); }, onBrowserState() {},
+      } },
+    });
+    fixture.bindSidePanel();
+    fixture.setRestricted();
+    fixture.changeLanguage("zh-CN");
+    fixture.showSidePanel("files");
+    await delay(0);
+    const row = byId("file-list").children[0].children[0];
+    await row.children[0].listeners.get("click")();
+    assert.match(byId("file-code").children[1].textContent, /read only/);
+    assert.equal(row.children[0].disabled, false);
+    assert.ok(row.children.slice(2).every(button => button.disabled));
+    for (const id of ["start", "terminal-input", "terminal-run", "file-new", "folder-new", "file-edit",
+      "file-save", "file-editor", "file-action-submit", "discover"]) assert.equal(byId(id).disabled, true, id);
+    for (const id of ["file-search", "file-refresh", "refresh-dashboard"]) assert.equal(byId(id).disabled, false, id);
+    assert.equal(terminalPreset.disabled, true);
+    for (const [id, key] of [["solve", "restrictedSolve"], ["terminal", "restrictedTerminal"],
+      ["file", "restrictedFiles"], ["discover", "restrictedDiscovery"]]) {
+      const notice = byId(id + "-message-restricted");
+      assert.equal(notice.hidden, false);
+      assert.equal(notice.textContent, i18n.t(key));
+    }
+    const event = { preventDefault() {} };
+    byId("task").value = "fixture task";
+    byId("terminal-input").value = "fixture command";
+    byId("hub-config").value = "fixture.json";
+    await byId("solve-form").listeners.get("submit")(event);
+    await byId("terminal-form").listeners.get("submit")(event);
+    await terminalPreset.listeners.get("click")();
+    click("file-new");
+    click("folder-new");
+    click("file-edit");
+    row.children[2].listeners.get("click")();
+    row.children[3].listeners.get("click")();
+    await fixture.submitFileAction(event);
+    await fixture.saveFile();
+    await fixture.discover(event);
+    assert.equal(byId("file-action").hidden, true);
+    assert.equal(byId("file-editor").hidden, true);
+    assert.deepEqual(requests.map(([, method]) => method), ["GET", "GET"]);
+    fixture.showSidePanel("diff");
+    assert.equal(byId("side-diff").hidden, false);
+    fixture.showSidePanel("browser");
+    assert.equal(byId("side-browser").hidden, false);
+    assert.equal(browserActions.at(-1), "bounds");
+    fixture.openDashboard();
+    assert.equal(new URL(frame.src).pathname, "/dashboard");
+    fixture.changeLanguage("en");
+    assert.match(byId("file-message-restricted").textContent, /read-only/);
+  });
+
+  await t.test("switching workspaces restores only the allowlisted Solve draft fields", async () => {
+    const snapshot = workspaceFixture("alpha", "beta");
+    const fixture = openWindow({ fetch: async () => ({ ok: true, json: async () => ({ jobs: [] }) }) });
+    fixture.applySession(snapshot("alpha"));
+    const fields = {
+      task: "Alpha draft", "run-model": "fixture-one-off", thinking: "enabled",
+      explorer: "tool", "max-steps": "11", "max-cost": "0.25",
+    };
+    const toggles = ["repomap", "verification", "compaction", "loop-guard", "solve-strict"];
+    for (const [id, value] of Object.entries(fields)) byId(id).value = value;
+    for (const id of toggles) byId(id).checked = true;
+    byId("run-extras").open = true;
+    byId("api-key").value = "synthetic-only-key";
+    byId("api-keys").value = "synthetic-only-pool";
+    byId("solve-mcp").value = "fixture-local-config.json";
+    fixture.applySession(snapshot("beta"));
+    for (const id of [...Object.keys(fields), "api-key", "api-keys", "solve-mcp"]) assert.equal(byId(id).value, "", id);
+    for (const id of toggles) assert.equal(byId(id).checked, false, id);
+    assert.equal(byId("run-extras").open, false);
+    byId("task").value = "Beta draft";
+    fixture.applySession(snapshot("alpha"));
+    for (const [id, value] of Object.entries(fields)) assert.equal(byId(id).value, value, id);
+    for (const id of toggles) assert.equal(byId(id).checked, true, id);
+    assert.equal(byId("run-extras").open, true);
+    for (const id of ["api-key", "api-keys", "solve-mcp"]) assert.equal(byId(id).value, "", id);
+    fixture.applySession(snapshot("beta"));
+    assert.equal(byId("task").value, "Beta draft");
+    assert.equal(byId("run-extras").open, false);
+  });
+
+  await t.test("settings save and reset stay serialized and refresh the newest workspace generation", async () => {
+    const snapshot = workspaceFixture("alpha", "beta", "gamma");
+    const writes = [];
+    const reads = [];
+    const pendingSave = Promise.withResolvers();
+    const pendingRead = Promise.withResolvers();
+    const pendingReset = Promise.withResolvers();
+    const reply = json => ({ ok: true, json: async () => json });
+    let shared = "before-save";
+    const fixture = openWindow({
+      exerciseSettings: true,
+      fetch: async (route, { method, headers, body }) => {
+        if (!route.endsWith("/settings")) return reply({ jobs: [] });
+        const token = headers["X-Harness-Token"];
+        if (method === "POST") {
+          const data = JSON.parse(body);
+          writes.push({ token, reset: data.reset });
+          if (data.reset) {
+            await pendingReset.promise;
+            shared = "reset-default";
+          } else {
+            await pendingSave.promise;
+            shared = "saved-model";
+          }
+          return reply(fixture.fixtureSettings(token + "-write-response"));
+        }
+        reads.push(token);
+        if (token === "fixture-beta") await pendingRead.promise;
+        return reply(fixture.fixtureSettings(shared));
+      },
+    });
+    fixture.applySession(snapshot("alpha"));
+    await delay(0);
+    assert.equal(fixture.getSetting("llm", "model").value, "before-save");
+    const save = fixture.saveSettings();
+    const generation = fixture.settingsState().generation;
+    fixture.applySession(snapshot("beta"));
+    assert.ok(fixture.settingsState().generation > generation);
+    assert.equal(fixture.settingsState().busy, true);
+    assert.equal(byId("settings-fields").disabled, true);
+    await fixture.saveSettings(true);
+    assert.deepEqual(writes, [{ token: "fixture-alpha", reset: undefined }]);
+    assert.deepEqual(reads, ["fixture-alpha"]);
+
+    pendingSave.resolve();
+    await delay(0);
+    assert.deepEqual(reads, ["fixture-alpha", "fixture-beta"]);
+    await fixture.saveSettings(true);
+    assert.equal(writes.length, 1);
+    fixture.applySession(snapshot("gamma"));
+    await delay(0);
+    assert.equal(fixture.getSetting("llm", "model").value, "saved-model");
+    shared = "stale-beta-value";
+    pendingRead.resolve();
+    await save;
+    assert.equal(fixture.getSetting("llm", "model").value, "saved-model");
+
+    const reset = fixture.saveSettings(true);
+    fixture.applySession(snapshot("alpha"));
+    await fixture.saveSettings();
+    assert.deepEqual(writes.at(-1), { token: "fixture-gamma", reset: true });
+    assert.equal(writes.length, 2);
+    pendingReset.resolve();
+    await reset;
+    assert.equal(fixture.getSetting("llm", "model").value, "reset-default");
+    assert.equal(fixture.settingsState().busy, false);
+    assert.equal(byId("settings-fields").disabled, false);
+  });
+
+  await t.test("3-second polling covers background workspaces and discards out-of-order replies", async t => {
+    t.mock.timers.enable({ apis: ["setInterval"] });
+    const snapshot = workspaceFixture("alpha", "beta");
+    const pending = [];
+    const fixture = openWindow({
+      setInterval,
+      fetch: async (route, { headers }) => {
+        if (!route.endsWith("/solve/jobs")) return { ok: true, json: async () => ({}) };
+        const { promise, resolve } = Promise.withResolvers();
+        pending.push({ token: headers["X-Harness-Token"], resolve });
+        return promise;
+      },
+    });
+    const finish = (request, id) => request.resolve({
+      ok: true, json: async () => ({ jobs: [{ job_id: id, status: "finished" }] }),
+    });
+    fixture.applySession(snapshot("alpha"));
+    for (const request of pending) finish(request, "initial");
+    await delay(0);
+    assert.equal(pending.length, 2);
+    t.mock.timers.tick(2999);
+    assert.equal(pending.length, 2);
+    t.mock.timers.tick(1);
+    assert.deepEqual(pending.slice(2).map(({ token }) => token), ["fixture-alpha", "fixture-beta"]);
+    t.mock.timers.tick(3000);
+    assert.equal(pending.length, 4);
+
+    fixture.applySession(snapshot("beta"));
+    assert.equal(pending.length, 5);
+    finish(pending[4], "beta-new");
+    finish(pending[2], "alpha-background");
+    await delay(0);
+    finish(pending[3], "beta-stale");
+    await delay(0);
+    assert.equal(fixture.jobs("alpha")[0].job_id, "alpha-background");
+    assert.equal(fixture.jobs("beta")[0].job_id, "beta-new");
+  });
+
+  await t.test("language switching redraws Diff and Files empty states and the breadcrumb root", () => {
+    const fixture = openWindow();
+    const texts = () => ["diff", "file-list", "file-breadcrumbs"].map(id =>
+      byId(id).children[0].children[0].textContent);
+    fixture.changeLanguage("zh-CN");
+    assert.deepEqual(texts(), [i18n.t("noPatch"), i18n.t("noFiles"), i18n.t("workspace")]);
+    const previous = byId("diff").children[0];
+    fixture.changeLanguage("en");
+    assert.deepEqual(texts(), [i18n.t("noPatch"), i18n.t("noFiles"), i18n.t("workspace")]);
+    assert.notEqual(byId("diff").children[0], previous);
+    fixture.setPatch("@@ fixture @@\n+line");
+    const patch = byId("diff").children[0];
+    fixture.changeLanguage("zh-CN");
+    assert.equal(byId("diff").children[0], patch);
+    fixture.changeLanguage("en");
+  });
+
+  await t.test("side workbench lists, searches, edits and manages workspace files", async () => {
+    const files = new Map([["fixture.txt", "first\nsecond"], ["assets", null],
+      [".envrc", ""], [".env-backup", ""], [".ENVlocal", null], [".envrc/nested", ""]]);
+    const requests = [];
+    const vm = openWindow({
+      fetch: async (route, { body }) => {
+        const url = new URL(route, "http://fixture.invalid");
+        const action = url.pathname.split("/").at(-1);
+        const data = body ? JSON.parse(body) : Object.fromEntries(url.searchParams);
+        requests.push({ action, data });
+        let result;
+        if (action === "list") {
+          const names = [...files].filter(([name]) => !data.query || name.includes(data.query));
+          result = { path: data.path, entries: names.map(([name, content]) => ({
+            path: name, name, kind: content === null ? "dir" : "file", size: content?.length,
+          })) };
+        } else if (action === "read") {
+          const content = files.get(data.path);
+          result = { path: data.path, content, size: content.length, mtime: 1, is_binary: false, truncated: false };
+        } else if (action === "write") {
+          files.set(data.path, data.content);
+          result = { path: data.path, size: data.content.length, mtime: 2 };
+        } else if (action === "mkdir") {
+          files.set(data.path, null);
+          result = { path: data.path };
+        } else if (action === "rename") {
+          files.set(data.new_path, files.get(data.path));
+          files.delete(data.path);
+          result = { path: data.new_path };
+        } else if (action === "delete") {
+          files.delete(data.path);
+          result = { deleted: data.path };
+        } else assert.fail("Unexpected request " + route);
+        return { ok: true, json: async () => result };
+      },
+    });
+    vm.bindSidePanel();
+    click("toggle-files");
+    await delay(0);
+    const rows = () => byId("file-list").children[0].children;
+    const openEntry = name => rows().find(row => row.children[0].title === name).children[0].listeners.get("click")();
+    assert.deepEqual(rows().map(row => row.children[0].title), ["assets", "fixture.txt"]);
+    assert.equal(byId("toggle-files").attributes.get("aria-expanded"), "true");
+    await openEntry("fixture.txt");
+    assert.equal(byId("file-code").children[0].textContent, "1\n2");
+    assert.equal(byId("file-code").children[1].textContent, "first\nsecond\n");
+    click("file-edit");
+    byId("file-editor").value = "updated";
+    byId("side-files").listeners.get("keydown")({ key: "s", metaKey: true, preventDefault() {} });
+    await delay(0);
+    assert.equal(files.get("fixture.txt"), "updated");
+    assert.equal(byId("file-editor").hidden, true);
+
+    byId("file-search").value = "fix";
+    byId("file-search").listeners.get("input")();
+    await delay(180);
+    assert.equal(requests.at(-1).data.query, "fix");
+    assert.equal(rows().length, 1);
+    const action = byId("file-action");
+    const submit = () => action.listeners.get("submit")({ preventDefault() {} });
+    rows()[0].children[2].listeners.get("click")();
+    assert.equal(byId("file-action-name").value, "fixture.txt");
+    byId("file-action-name").value = "renamed.txt";
+    await submit();
+    assert.equal(byId("file-current").textContent, "renamed.txt");
+
+    byId("file-search").value = "";
+    await click("file-refresh");
+    click("folder-new");
+    const countBefore = requests.length;
+    byId("file-action-name").value = ".Env-backup";
+    await submit();
+    assert.equal(requests.length, countBefore);
+    assert.equal(byId("file-message").textContent, i18n.t("fileNameInvalid"));
+    byId("file-action-name").value = "subfolder";
+    await submit();
+    assert.equal(files.get("subfolder"), null);
+    click("file-new");
+    byId("file-action-name").value = "new.txt";
+    await submit();
+    assert.equal(files.get("new.txt"), "");
+    assert.equal(byId("file-current").textContent, "new.txt");
+    rows().find(row => row.children[0].title === "new.txt").children.at(-1).listeners.get("click")();
+    assert.ok(files.has("new.txt"));
+    await submit();
+    assert.equal(files.has("new.txt"), false);
+    vm.resizeSidePanel(950, true);
+    assert.equal(byId("side-resizer").attributes.get("aria-valuenow"), "780");
+    assert.equal(storage.get("harness.desktop.side-width"), "780");
+  });
+
+  await t.test("terminal uses one running command, supports history and cancels through the API", async () => {
+    const commands = [];
+    const pending = Promise.withResolvers();
+    const vm = openWindow({
+      fetch: async (route, { body }) => {
+        let result;
+        if (route.endsWith("/status")) result = { cwd: "fixture", running: false };
+        else if (route.endsWith("/exec")) {
+          const { command } = JSON.parse(body);
+          commands.push(command);
+          await pending.promise;
+          result = { cwd: "fixture", command, exit_code: 130, duration_ms: 47,
+            output: "fixture output", cancelled: true, truncated: true };
+        } else if (route.endsWith("/cancel")) {
+          commands.push("cancel");
+          pending.resolve();
+          result = { cancelled: true };
+        } else assert.fail("Unexpected request " + route);
+        return { ok: true, json: async () => result };
+      },
+    });
+    vm.bindSidePanel();
+    click("toggle-terminal");
+    await delay(0);
+    assert.equal(byId("terminal-cwd").textContent, "fixture");
+    const input = byId("terminal-input");
+    input.value = "git status";
+    const submission = byId("terminal-form").listeners.get("submit")({ preventDefault() {} });
+    assert.equal(byId("terminal-stop").hidden, false);
+    await click("terminal-stop");
+    await submission;
+    assert.deepEqual(commands, ["git status", "cancel"]);
+    const [header, output] = byId("terminal-output").children.at(-1).children;
+    assert.equal(header.children[1].dataset.tone, "bad");
+    assert.equal(header.children[1].dataset.exitCode, 130);
+    assert.equal(header.children[2].textContent, "47 ms");
+    assert.equal(output.textContent, "fixture output");
+    input.value = "draft";
+    input.listeners.get("keydown")({ key: "ArrowUp", preventDefault() {} });
+    assert.equal(input.value, "git status");
+    input.listeners.get("keydown")({ key: "ArrowDown", preventDefault() {} });
+    assert.equal(input.value, "draft");
+    click("terminal-clear");
+    assert.equal(byId("terminal-output").children.length, 1);
+  });
+
+  await t.test("browser syncs native bounds and hides when leaving the Browser or Solve", async () => {
+    const calls = [];
+    let receive;
+    const vm = openWindow({
+      window: { ...context.window, harnessDesktop: {
+        browser: async command => calls.push({ ...command }),
+        onBrowserState: listener => { receive = listener; },
+      } },
+    });
+    vm.bindSidePanel();
+    click("toggle-browser");
+    assert.deepEqual(calls.at(-1), { action: "bounds", workspaceId: "fixture-a", x: 610, y: 168, width: 480, height: 520 });
+    const address = byId("browser-url");
+    const submit = () => byId("browser-form").listeners.get("submit")({ preventDefault() {} });
+    address.value = "localhost:3000";
+    await submit();
+    assert.deepEqual(calls.at(-1), { action: "navigate", workspaceId: "fixture-a", url: "http://localhost:3000/" });
+    address.value = "example.com";
+    await submit();
+    assert.deepEqual(calls.at(-1), { action: "navigate", workspaceId: "fixture-a", url: "https://example.com/" });
+    const previous = calls.length;
+    address.value = "file:///fixture";
+    await submit();
+    assert.equal(calls.length, previous);
+    receive({ workspaceId: "fixture-b", title: "Ignored Preview" });
+    assert.notEqual(byId("browser-status").textContent, "Ignored Preview");
+    receive({ workspaceId: "fixture-a", title: "Fixture Preview", canGoBack: true, canGoForward: true, url: "https://example.com/" });
+    assert.equal(byId("browser-status").textContent, "Fixture Preview");
+    await click("browser-back");
+    await click("browser-forward");
+    await click("browser-reload");
+    await click("browser-stop");
+    assert.deepEqual(calls.slice(-4).map(call => call.action), ["back", "forward", "reload", "stop"]);
+    click("side-tab-diff");
+    assert.deepEqual(calls.at(-1), { action: "hide", workspaceId: "fixture-a" });
+    click("toggle-browser");
+    click("toggle-browser");
+    assert.deepEqual(calls.at(-1), { action: "hide", workspaceId: "fixture-a" });
+    click("toggle-browser");
+    vm.selectTab(byId("tab-dashboard"));
+    assert.deepEqual(calls.at(-1), { action: "hide", workspaceId: "fixture-a" });
+    vm.selectTab(byId("tab-solve"));
+    assert.equal(calls.at(-1).action, "bounds");
+    click("close-side");
+    assert.deepEqual(calls.at(-1), { action: "hide", workspaceId: "fixture-a" });
+  });
+
+  await t.test("Windows keeps Files and Terminal tabs readable without making POSIX requests", async () => {
+    const requests = [];
+    const browser = [];
+    const vm = openWindow({
+      fetch: async route => { requests.push(route); throw new Error("Unexpected request"); },
+      window: { ...context.window, harnessDesktop: {
+        browser: async command => { browser.push(command.action); }, onBrowserState() {},
+      } },
+    });
+    vm.setPlatform("win32");
+    vm.bindSidePanel();
+    click("toggle-files");
+    assert.equal(byId("side-files").hidden, false);
+    assert.equal(byId("file-message").hidden, false);
+    assert.equal(byId("file-message").textContent, i18n.t("posixWorkbenchOnly"));
+    for (const id of ["file-search", "file-new", "folder-new", "file-refresh", "file-copy", "file-edit",
+      "file-action-name", "file-action-submit", "file-action-cancel", "file-editor", "file-save"]) {
+      assert.equal(byId(id).disabled, true, id);
+    }
+    await click("file-refresh");
+    click("file-new");
+    assert.equal(byId("file-action").hidden, true);
+    click("side-tab-terminal");
+    assert.equal(byId("side-terminal").hidden, false);
+    assert.equal(byId("terminal-message").hidden, false);
+    vm.changeLanguage("en");
+    assert.match(byId("terminal-message").textContent, /only on macOS and Linux/);
+    for (const id of ["terminal-input", "terminal-run", "terminal-stop", "terminal-clear"]) {
+      assert.equal(byId(id).disabled, true, id);
+    }
+    assert.equal(terminalPreset.disabled, true);
+    byId("terminal-input").value = "git status";
+    await byId("terminal-form").listeners.get("submit")({ preventDefault() {} });
+    await terminalPreset.listeners.get("click")();
+    await click("terminal-stop");
+    assert.deepEqual(requests, []);
+    click("side-tab-diff");
+    assert.equal(byId("side-diff").hidden, false);
+    click("side-tab-browser");
+    assert.equal(byId("side-browser").hidden, false);
+    assert.equal(browser.at(-1), "bounds");
+    vm.setPlatform("linux");
+    assert.equal(byId("file-message").hidden, true);
+    assert.equal(byId("terminal-message").hidden, true);
+    assert.equal(byId("file-refresh").disabled, false);
+    assert.equal(byId("terminal-run").disabled, false);
+  });
+
+  await t.test("garbage collection previews without confirmation and only executes after confirmation", async () => {
+    const requests = [];
+    const confirmations = [];
+    let confirmed = false;
+    openWindow({
+      window: { ...context.window, confirm: prompt => { confirmations.push(prompt); return confirmed; } },
+      fetch: async (route, { body }) => {
+        requests.push({ route, data: body ? JSON.parse(body) : undefined });
+        return { ok: true, json: async () => ({}) };
+      },
+    });
+    byId("max-age").valueAsNumber = 1800;
+    const submit = value => byId("gc-form").listeners.get("submit")({ preventDefault() {}, submitter: { value } });
+    await submit("execute");
+    assert.deepEqual(requests, []);
+    assert.deepEqual(confirmations, [i18n.t("gcExecuteConfirm")]);
+    await submit("preview");
+    assert.equal(confirmations.length, 1);
+    confirmed = true;
+    await submit("execute");
+    assert.deepEqual(confirmations, [i18n.t("gcExecuteConfirm"), i18n.t("gcExecuteConfirm")]);
+    assert.deepEqual(requests.map(({ route }) => route), ["/api/studio/pool/gc", "/api/studio/pool/gc", "/api/studio/pool/status"]);
+    assert.deepEqual(requests.slice(0, 2).map(({ data }) => data), [
+      { dry_run: true, max_age: 1800 }, { dry_run: false, max_age: 1800 },
+    ]);
+  });
+});
+
+test("workspace trust controls launcher choice, dotenv loading, and duplicate opens", async () => {
+  const main = await read("main.js");
+  const require = createRequire(import.meta.url);
+  const workspace = "/fixture/workspace";
+  const other = "/fixture/other";
+  const dev = "/fixture/dev";
+  const launcher = workspace + "/.venv/bin/coding-harness";
+  const installed = "/fixture/bin/coding-harness";
+  const previous = "/fixture/trusted/coding-harness";
+  const explicit = "/fixture/explicit/coding-harness";
+  const aliased = "/fixture/alias/coding-harness";
+  const envFile = workspace + "/.env";
+  const settings = "/fixture/user-data/settings.json";
+  const directories = new Set([workspace, other, dev]);
+  const files = new Map([[envFile, [
+    "LLM_MODEL=fixture-model", "HARNESS_MAX_STEPS=4", "SANDBOX_IMAGE=fixture", "DOCKER_CONTEXT=fixture",
+    "HARNESS_DESKTOP_TOKEN=ignored-fixture-token", "PYTHONPATH=/fixture/ignored",
+  ].join("\n")], [settings, JSON.stringify({ workspaceDir: workspace, executable: previous })]]);
+  const executables = new Set([launcher, installed, previous, explicit, aliased]);
+  const env = { PATH: "/fixture/bin", HARNESS_DESKTOP_TOKEN: "inherited-fixture-token" };
+  const reads = [];
+  const prompts = [];
+  const launches = [];
+  const processCommands = [];
+  const children = new Map();
+  const app = new EventEmitter();
+  let skipDotenv = false;
+  let answer = 2;
+  const missing = () => Object.assign(new Error("Missing fixture"), { code: "ENOENT" });
+  const fs = {
+    realpath: async file => {
+      if (file === aliased) return launcher;
+      if (directories.has(file) || executables.has(file) || file === workspace + "/.venv") return file;
+      throw missing();
+    },
+    stat: async file => ({ isFile: () => executables.has(file), isDirectory: () => directories.has(file) }),
+    lstat: async file => { if (!files.has(file)) throw missing(); },
+    access: async file => { if (!executables.has(file)) throw missing(); },
+    readFile: async file => {
+      reads.push(file);
+      if (!files.has(file)) throw missing();
+      return files.get(file);
+    },
+    mkdir: async () => {},
+    writeFile: async (file, contents) => files.set(file, contents),
+    rename: async (file, destination) => files.set(destination, files.get(file)),
+    unlink: async file => files.delete(file),
+  };
+  Object.assign(app, {
+    isPackaged: false, whenReady: () => new Promise(() => {}), getPath: () => path.posix.dirname(settings),
+    commandLine: { hasSwitch: name => name === "no-workspace-dotenv" && skipDotenv },
+    quit() { app.emit("fixture-quit"); },
+  });
+  const { findExecutable, setWorkspace, descendants, currentSession, closeWorkspace, initializeWorkspace } = runInNewContext(main +
+    "\n({ findExecutable, setWorkspace, descendants, currentSession, closeWorkspace, initializeWorkspace });", {
+    __dirname: dev + "/desktop", setTimeout, clearTimeout,
+    process: {
+      platform: "linux", env, on() {},
+      kill(group, signal) {
+        const child = children.get(-group);
+        if (!child && group !== -456) throw Object.assign(new Error("Missing group"), { code: "ESRCH" });
+        if (!child || signal === 0) return;
+        child.signalCode = signal;
+        children.delete(-group);
+        child.emit("close");
+      },
+    },
+    require: name => {
+      if (name === "electron") return {
+        app, protocol: { registerSchemesAsPrivileged() {} },
+        dialog: { showMessageBox: async options => { prompts.push(options); return { response: answer }; } },
+      };
+      if (name === "node:fs/promises") return fs;
+      if (name === "node:path") return path.posix;
+      if (name === "node:child_process") return {
+        execFile(command, args, options, callback) {
+          processCommands.push({ command, args: [...args], timeout: options.timeout });
+          callback(null, "456 123 456\n789 456 456\n");
+        },
+        spawn(executable, args, options) {
+          launches.push({ executable, args: [...args], env: options.env });
+          const child = Object.assign(new EventEmitter(), {
+            pid: 1000 + launches.length, exitCode: null, signalCode: null,
+            stdout: Object.assign(new EventEmitter(), { setEncoding() { return this; }, resume() {} }),
+          });
+          children.set(child.pid, child);
+          queueMicrotask(() => child.stdout.emit("data", JSON.stringify({
+            host: "127.0.0.1", port: 49000, pid: child.pid, url: "http://127.0.0.1:49000",
+          }) + "\n"));
+          return child;
+        },
+      };
+      return require(name);
+    },
+  });
+  const trusted = { allowWorkspaceVenv: true };
+  const restricted = { allowWorkspaceVenv: false };
+  env.HARNESS_BIN = explicit;
+  assert.equal(await findExecutable(workspace, previous, trusted), explicit);
+  delete env.HARNESS_BIN;
+  assert.equal(await findExecutable(workspace, previous, trusted), previous);
+  assert.equal(await findExecutable(workspace, null, trusted), installed);
+  env.PATH = "/fixture/alias:" + path.posix.dirname(launcher);
+  assert.equal(await findExecutable(workspace, aliased, restricted), null);
+  env.PATH = "";
+  assert.equal(await findExecutable(workspace, null, trusted), launcher);
+  assert.equal(await findExecutable(workspace, null, restricted), null);
+
+  assert.equal((await setWorkspace(workspace, true)).token, null);
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts[0].detail.includes(launcher));
+  assert.equal(prompts[0].defaultId, 2);
+  assert.equal(launches.length, 0);
+  answer = 1;
+  assert.equal((await setWorkspace(workspace, true)).token, null);
+  assert.equal(launches.length, 0);
+  env.PATH = "/fixture/bin";
+  const opened = await setWorkspace(workspace, true);
+  assert.ok(opened.token);
+  assert.equal(prompts.length, 3);
+  assert.equal(launches[0].executable, installed);
+  assert.ok(launches[0].args.includes("--no-workspace-dotenv"));
+  assert.ok(launches[0].args.includes("--restricted"));
+  assert.equal(reads.includes(envFile), false);
+  for (const key of ["LLM_MODEL", "HARNESS_MAX_STEPS", "SANDBOX_IMAGE", "DOCKER_CONTEXT"]) {
+    assert.equal(Object.hasOwn(launches[0].env, key), false, key);
+  }
+  assert.equal(launches[0].env.HARNESS_DESKTOP_TOKEN, opened.token);
+  assert.deepEqual(JSON.parse(files.get(settings)).trustedWorkspaces, []);
+
+  const second = await setWorkspace(other, true);
+  assert.equal(second.workspaces.length, 2);
+  assert.equal((await setWorkspace(workspace, true)).token, opened.token);
+  assert.equal(launches.length, 2);
+  await closeWorkspace(opened.activeWorkspaceId);
+  assert.equal(currentSession().activeWorkspaceId, second.activeWorkspaceId);
+  answer = 0;
+  await setWorkspace(workspace, true);
+  assert.equal(prompts.length, 4);
+  assert.deepEqual(JSON.parse(files.get(settings)).trustedWorkspaces, [workspace]);
+  assert.equal(launches.at(-1).args.includes("--no-workspace-dotenv"), false);
+  assert.equal(launches.at(-1).args.includes("--restricted"), false);
+  assert.equal(launches.at(-1).env.LLM_MODEL, "fixture-model");
+  assert.equal(Object.hasOwn(launches.at(-1).env, "PYTHONPATH"), false);
+  await setWorkspace(other, true);
+  await setWorkspace(workspace, true);
+  assert.equal(prompts.length, 4);
+  assert.equal(launches.length, 3);
+  assert.deepEqual([...await descendants(123)], [-456]);
+  assert.deepEqual(processCommands.at(-1), { command: "ps", args: ["-ax", "-o", "pid=,ppid=,pgid="], timeout: 2000 });
+
+  files.set(dev + "/.env", "LLM_MODEL=development-fixture");
+  await setWorkspace(dev, false);
+  assert.equal(launches.at(-1).env.LLM_MODEL, "development-fixture");
+  assert.equal(launches.at(-1).args.includes("--no-workspace-dotenv"), false);
+  await setWorkspace(other, false);
+  const devEnvReads = reads.filter(file => file === dev + "/.env").length;
+  await closeWorkspace(currentSession().workspaces.find(item => item.workspaceDir === dev).id);
+  skipDotenv = true;
+  await setWorkspace(dev, false);
+  assert.ok(launches.at(-1).args.includes("--no-workspace-dotenv"));
+  assert.equal(reads.filter(file => file === dev + "/.env").length, devEnvReads);
+  for (const { id } of currentSession().workspaces) await closeWorkspace(id);
+  files.set(settings, JSON.stringify({
+    openWorkspaces: [other, workspace, dev],
+    activeWorkspaceDir: dev,
+    executable: launcher,
+    trustedWorkspaces: [],
+  }));
+  const workspaceEnvReads = reads.filter(file => file === envFile).length;
+  const restoration = launches.length;
+  await initializeWorkspace();
+  assert.equal(currentSession().workspaceDir, dev);
+  assert.deepEqual([...currentSession().workspaces].map(item => item.workspaceDir), [other, workspace, dev]);
+  assert.equal(launches[restoration].executable, installed);
+  assert.equal(prompts.length, 4);
+  assert.equal(reads.filter(file => file === envFile).length, workspaceEnvReads);
+  for (const suffix of ["one", "two", "three", "four"]) directories.add("/fixture/" + suffix);
+  for (const suffix of ["one", "two", "three"]) await setWorkspace("/fixture/" + suffix, true);
+  await assert.rejects(setWorkspace("/fixture/four", true), /Close a workspace/);
+  await setWorkspace(dev, true);
+  assert.equal(currentSession().workspaces.length, 6);
+
+  const finished = new Promise(resolve => app.once("fixture-quit", resolve));
+  app.emit("before-quit", { preventDefault() {} });
+  await finished;
+  assert.equal(children.size, 0);
+  assert.equal(currentSession().workspaceDir, dev);
 });
 
 test("Studio proxy allows only declared APIs and serves translations alongside the renderer", async () => {
@@ -303,11 +1349,13 @@ test("Studio proxy allows only declared APIs and serves translations alongside t
   const route = runInNewContext(literal);
   const id = "ab".repeat(16);
   for (const allowed of ["status", "settings", "settings/test", "solve/start", "solve/jobs", "solve/jobs/" + id,
-    "solve/jobs/" + id + "/events", "solve/jobs/" + id + "/cancel", "mcp/discover", "mcp/config-example", "pool/status", "pool/gc"]) {
+    "solve/jobs/" + id + "/events", "solve/jobs/" + id + "/cancel", "mcp/discover", "mcp/config-example", "pool/status", "pool/gc",
+    "files/list", "files/read", "files/write", "files/mkdir", "files/rename", "files/delete",
+    "terminal/status", "terminal/exec", "terminal/cancel"]) {
     assert.ok(route.test("/api/studio/" + allowed), allowed);
   }
   for (const denied of ["settings/", "settings/reset", "settings/test/extra", "settings%2ftest", "solve/jobs/", "solve/jobs/cancel",
-    "solve/jobs/" + id.toUpperCase(), "solve/jobs/" + id + "/extra", "solve/jobs/" + id.slice(1), "../settings", "pool/unknown"]) {
+    "solve/jobs/" + id.toUpperCase(), "solve/jobs/" + id + "/extra", "solve/jobs/" + id.slice(1), "../settings", "pool/unknown", "files/exec", "files/read/extra", "terminal/shell", "terminal/exec/extra"]) {
     assert.equal(route.test("/api/studio/" + denied), false, denied);
   }
   assert.match(main, /\["\/i18n\.js", "text\/javascript; charset=utf-8"\]/);
@@ -315,6 +1363,175 @@ test("Studio proxy allows only declared APIs and serves translations alongside t
   assert.match(launch, /"--settings-file",\s*path\.join\(app\.getPath\("userData"\), "harness-config\.json"\)/);
   assert.match(main, /titleBarStyle: "hiddenInset"/);
   assert.match(main, /platform: process\.platform/);
+});
+
+test("proxy applies the 560 KiB limit only to POST files/write", async () => {
+  const main = await read("main.js");
+  const requestBody = runInNewContext(
+    main.slice(main.indexOf("async function requestBody("), main.indexOf("async function proxyStudio(")) + "\nrequestBody",
+    { Buffer, URL },
+  );
+  function request(route, method, length) {
+    return {
+      url: "harness-studio://workbench/api/studio/" + route,
+      method,
+      async *bodyChunks() {
+        yield Buffer.alloc(length - 1);
+        yield Buffer.alloc(1);
+      },
+      get body() { return this.bodyChunks(); },
+    };
+  }
+  for (const [route, method, max] of [
+    ["files/write?fixture=1", "POST", 560 * 1024],
+    ["files/write", "GET", 256 * 1024],
+    ["files/read", "POST", 256 * 1024],
+    ["terminal/exec", "POST", 256 * 1024],
+  ]) {
+    assert.equal((await requestBody(request(route, method, max))).length, max);
+    assert.equal(await requestBody(request(route, method, max + 1)), null);
+  }
+});
+
+test("native preview denies permissions and non-web navigation and cleans up the isolated view", async () => {
+  const main = await read("main.js");
+  const contents = new EventEmitter();
+  const loads = [];
+  const stateEvents = [];
+  const visibility = [];
+  const bounds = [];
+  const registered = new Map();
+  let options;
+  let popup;
+  let permissionCheck;
+  let permissionRequest;
+  let attached;
+  let closed;
+  let partition;
+  let reloads = 0;
+  let stops = 0;
+  const history = [];
+  Object.assign(contents, {
+    loadURL: async url => loads.push(url),
+    getURL: () => loads.at(-1),
+    getTitle: () => "Fixture page",
+    isLoadingMainFrame: () => false,
+    isCrashed: () => false,
+    navigationHistory: {
+      canGoBack: () => true, canGoForward: () => true,
+      goBack: () => history.push("back"), goForward: () => history.push("forward"),
+    },
+    reload: () => reloads++,
+    stop: () => stops++,
+    close: () => { closed = true; },
+    setWindowOpenHandler: listener => { popup = listener; },
+  });
+  const mainFrame = { url: "harness-studio://workbench/index.html" };
+  const owner = {
+    webContents: {
+      mainFrame, getZoomFactor: () => 1,
+      send: (channel, state) => stateEvents.push({ channel, ...state }),
+    },
+    isDestroyed: () => false,
+    getContentSize: () => [1000, 720],
+    contentView: {
+      addChildView: view => { attached = view; },
+      removeChildView: view => {
+        assert.equal(view, attached);
+        attached = undefined;
+      },
+    },
+  };
+  const { destroyPreview, activate } = runInNewContext(
+    main.slice(main.indexOf("function previewUrl("), main.indexOf("function createWindow(")) +
+    main.slice(main.indexOf("function registerIpc("), main.indexOf("app.whenReady()")) +
+    "\nregisterIpc(); ({ destroyPreview, activate: id => { hidePreview(); activeWorkspaceId = id; sendBrowserState(id); } });",
+    {
+      window: owner, URL, previews: new Map(), configuredPreviewSessions: new WeakSet(),
+      activeWorkspaceId: "fixture-a", workspaces: new Map([["fixture-a", {}], ["fixture-b", {}]]),
+      quitting: false, studioUrl: mainFrame.url,
+      ipcMain: { handle: (channel, listener) => registered.set(channel, listener) },
+      session: { fromPartition: name => {
+        partition = name;
+        return {
+          setPermissionCheckHandler: listener => { permissionCheck = listener; },
+          setPermissionRequestHandler: listener => { permissionRequest = listener; },
+          setDisplayMediaRequestHandler() {},
+          async clearStorageData() { assert.equal(closed, true); },
+          on() {},
+        };
+      } },
+      WebContentsView: class {
+        constructor(preferences) {
+          options = preferences;
+          this.webContents = contents;
+        }
+        setVisible(value) { visibility.push(value); }
+        setBounds(value) { bounds.push({ ...value }); }
+      },
+    },
+  );
+  const handler = registered.get("harness:browser");
+  assert.throws(() => handler({ sender: owner.webContents, senderFrame: { ...mainFrame } }, { action: "get-state" }));
+  assert.throws(() => handler({ sender: {}, senderFrame: mainFrame }, { action: "get-state" }));
+  const command = (action, fields) => handler({ sender: owner.webContents, senderFrame: mainFrame }, { action, workspaceId: "fixture-a", ...fields });
+  assert.equal(command("get-state").url, "");
+  assert.equal(attached, undefined);
+  command("bounds", { x: 570.3, y: 110, width: 500, height: 700 });
+  assert.equal(partition, "harness-browser-fixture-a");
+  assert.deepEqual({ ...options.webPreferences }, {
+    partition, contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true,
+  });
+  assert.equal(permissionCheck(), false);
+  permissionRequest(null, "geolocation", granted => assert.equal(granted, false));
+  assert.deepEqual(bounds.at(-1), { x: 571, y: 110, width: 429, height: 610 });
+
+  for (const url of ["file:///fixture", "javascript:alert(1)", "data:text/plain,fixture",
+    "harness-studio://workbench/index.html", "about:blank"]) {
+    assert.equal(command("navigate", { url }).error, "browserInvalidUrl");
+    assert.equal(popup({ url }).action, "deny");
+    for (const event of ["will-navigate", "will-frame-navigate", "will-redirect"]) {
+      let prevented = false;
+      contents.emit(event, { url, preventDefault: () => { prevented = true; } });
+      assert.ok(prevented, event);
+    }
+  }
+  assert.deepEqual(loads, []);
+  assert.equal(command("navigate", { url: "http://localhost:3000" }).url, "http://localhost:3000/");
+  assert.equal(popup({ url: "https://example.invalid/fixture" }).action, "deny");
+  assert.deepEqual(loads, ["http://localhost:3000/", "https://example.invalid/fixture"]);
+  assert.equal(visibility.at(-1), true);
+  command("back");
+  command("forward");
+  command("reload");
+  command("stop");
+  assert.deepEqual(history, ["back", "forward"]);
+  assert.equal(reloads, 1);
+  assert.equal(stops, 1);
+  contents.emit("page-title-updated");
+  assert.deepEqual(stateEvents.at(-1), {
+    channel: "harness:browser-state", workspaceId: "fixture-a", url: loads.at(-1), title: "Fixture page", loading: false,
+    canGoBack: true, canGoForward: true, error: null,
+  });
+  command("hide");
+  assert.equal(visibility.at(-1), false);
+  popup({ url: "https://example.invalid/hidden" });
+  assert.equal(loads.length, 2);
+  activate("fixture-b");
+  assert.equal(visibility.at(-1), false);
+  assert.equal(command("get-state", { workspaceId: "fixture-b" }).url, "");
+  const firstView = attached;
+  command("bounds", { workspaceId: "fixture-b", x: 100, y: 100, width: 200, height: 200 });
+  assert.equal(partition, "harness-browser-fixture-b");
+  assert.notEqual(attached, firstView);
+  await destroyPreview("fixture-b");
+  activate("fixture-a");
+  assert.equal(command("get-state").url, loads.at(-1));
+  attached = firstView;
+  await destroyPreview("fixture-a");
+  assert.equal(attached, undefined);
+  assert.equal(closed, true);
+  assert.equal(command("get-state").url, "");
 });
 
 function readyLine(child) {
@@ -372,7 +1589,7 @@ test("real Harness handshake, token enforcement, Dashboard, and SIGTERM cleanup"
     "desktop", "serve", "--host", "127.0.0.1", "--port", "0",
     "--repo", workspace, "--runs-dir", path.join(workspace, "runs"),
     "--settings-file", settingsFile,
-    "--token-env", "HARNESS_DESKTOP_TOKEN", "--print-ready-json",
+    "--token-env", "HARNESS_DESKTOP_TOKEN", "--print-ready-json", "--no-workspace-dotenv",
   ], {
     cwd: workspace, detached: true, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
     env: { ...env, HARNESS_DESKTOP_TOKEN: token },
@@ -451,6 +1668,23 @@ test("real Harness handshake, token enforcement, Dashboard, and SIGTERM cleanup"
     assert.equal(reset.status, 200);
     assert.deepEqual(await reset.json(), original);
 
+    const terminal = await get("/api/studio/terminal/status", { headers });
+    assert.equal(terminal.status, 200);
+    assert.deepEqual(await terminal.json(), { cwd: "", running: false, active_cmd_id: null });
+    const largeText = "x".repeat(300 * 1024);
+    const file = await post("files/write", { path: "fixture.txt", content: largeText });
+    assert.equal(file.status, 200);
+    assert.equal((await file.json()).size, largeText.length);
+    const listed = await get("/api/studio/files/list?query=fixture", { headers });
+    assert.equal(listed.status, 200);
+    assert.deepEqual((await listed.json()).entries.map(entry => entry.path), ["fixture.txt"]);
+    const opened = await get("/api/studio/files/read?path=fixture.txt", { headers });
+    assert.equal(opened.status, 200);
+    assert.equal((await opened.json()).content, largeText);
+    const removed = await post("files/delete", { path: "fixture.txt" });
+    assert.equal(removed.status, 200);
+    await removed.body.cancel();
+
     const dashboard = await get("/dashboard", { headers });
     assert.equal(dashboard.status, 200);
     assert.match(await dashboard.text(), /Overview[\s\S]*Compare[\s\S]*Replay/i);
@@ -467,5 +1701,122 @@ test("real Harness handshake, token enforcement, Dashboard, and SIGTERM cleanup"
     if (processGroup && groupExists(processGroup)) process.kill(processGroup, "SIGKILL");
     await closed;
     await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test("real workspace pool routes tokens, shares settings, and stops backend process groups independently", { timeout: 15000 }, async () => {
+  const temporary = await mkdtemp(path.join(tmpdir(), "harness-workspace-pool-"));
+  const directories = ["alpha", "beta"].map(name => path.join(temporary, name));
+  const app = new EventEmitter();
+  const appData = path.join(temporary, "user-data");
+  const stopped = new Promise(resolve => { app.quit = resolve; });
+  Object.assign(app, {
+    isPackaged: true, getPath: () => appData, whenReady: () => new Promise(() => {}),
+    commandLine: { hasSwitch: () => true },
+  });
+  const require = createRequire(import.meta.url);
+  const executable = windows ? path.join(root, ".venv", "Scripts", "coding-harness.exe")
+    : path.join(root, ".venv", "bin", "coding-harness");
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+    !/^(?:LLM_|HARNESS_|SANDBOX_|DOCKER_CONTEXT$)/i.test(name)));
+  const pool = runInNewContext(await read("main.js") + "\n({ setWorkspace, selectWorkspace, closeWorkspace, proxyStudio, workspaces });", {
+    __dirname: desktopDir, setTimeout, clearTimeout, Buffer, Request, Response, URL, AbortSignal,
+    process: { platform: process.platform, env: { ...env, HARNESS_BIN: executable }, kill: process.kill, on() {} },
+    require: name => name === "electron" ? { app, protocol: { registerSchemesAsPrivileged() {} } } : require(name),
+  });
+  const studio = "harness-studio://workbench";
+  const request = (route, token, { origin = studio, data } = {}) => {
+    const url = new URL(studio + "/api/studio/" + route);
+    const headers = token ? { "X-Harness-Token": token } : {};
+    const req = new Request(url, data ? { method: "POST", headers, body: JSON.stringify(data) } : { headers });
+    return pool.proxyStudio(Object.assign(req, { initiatorOrigin: origin }), url);
+  };
+  const group = child => windows ? child.pid : -child.pid;
+  const quit = () => app.emit("before-quit", { preventDefault() {} });
+  const waitForBoth = Promise.withResolvers();
+  const gatewayReplies = [];
+  const gateway = createServer((request, response) => {
+    request.resume();
+    request.once("end", () => {
+      gatewayReplies.push(response);
+      if (gatewayReplies.length === 2) waitForBoth.resolve(true);
+    });
+  });
+  await new Promise(resolve => gateway.listen(0, "127.0.0.1", resolve));
+  try {
+    await Promise.all(directories.map(async (dir, index) => {
+      await mkdir(dir);
+      await writeFile(path.join(dir, index === 0 ? "alpha.txt" : "beta.txt"), "fixture");
+    }));
+    await mkdir(appData);
+    await writeFile(path.join(appData, "settings.json"), JSON.stringify({ trustedWorkspaces: await Promise.all(directories.map(dir => realpath(dir))) }));
+    const alpha = await pool.setWorkspace(directories[0], true);
+    const beta = await pool.setWorkspace(directories[1], true);
+    assert.notEqual(alpha.token, beta.token);
+    assert.notEqual(alpha.apiBaseUrl, beta.apiBaseUrl);
+    assert.equal(beta.workspaces.length, 2);
+    assert.equal((await pool.selectWorkspace(alpha.activeWorkspaceId)).token, alpha.token);
+    const [a, b] = await Promise.all([request("files/list", alpha.token), request("files/list", beta.token)]);
+    if (!windows) {
+      assert.deepEqual((await a.json()).entries.map(entry => entry.path), ["alpha.txt"]);
+      assert.deepEqual((await b.json()).entries.map(entry => entry.path), ["beta.txt"]);
+    } else {
+      await a.body.cancel();
+      await b.body.cancel();
+    }
+    assert.equal((await request("solve/jobs", "f".repeat(64))).status, 401);
+    assert.equal((await request("solve/jobs", null)).status, 401);
+    assert.equal((await request("solve/jobs", alpha.token, { origin: "https://example.invalid" })).status, 403);
+    const crossToken = await fetch(beta.apiBaseUrl + "/api/studio/solve/jobs", { headers: { "X-Harness-Token": alpha.token } });
+    assert.equal(crossToken.status, 401);
+    await crossToken.body.cancel();
+    const saved = await request("settings", alpha.token, {
+      data: { llm: {
+        model: "synthetic-model", api_key: "synthetic-fixture-key",
+        base_url: "http://127.0.0.1:" + gateway.address().port + "/v1", timeout_seconds: 5,
+      } },
+    });
+    assert.equal(saved.status, 200);
+    assert.equal((await saved.json()).llm.model, "synthetic-model");
+    assert.equal((await (await request("settings", beta.token)).json()).llm.model, "synthetic-model");
+
+    const started = await Promise.all([
+      request("solve/start", alpha.token, { data: { task: "Solve fixture alpha", max_steps: 1 } }),
+      request("solve/start", beta.token, { data: { task: "Solve fixture beta", max_steps: 1 } }),
+    ]);
+    assert.ok(started.every(response => response.status === 202));
+    const [alphaJob, betaJob] = await Promise.all(started.map(response => response.json()));
+    assert.ok(await Promise.race([waitForBoth.promise, delay(3500, false, { ref: false })]), "Both Solve jobs must reach the local gateway");
+    const jobs = async token => (await (await request("solve/jobs", token)).json()).jobs;
+    assert.deepEqual((await jobs(alpha.token)).map(({ job_id, status }) => [job_id, status]), [[alphaJob.job_id, "running"]]);
+    assert.deepEqual((await jobs(beta.token)).map(({ job_id, status }) => [job_id, status]), [[betaJob.job_id, "running"]]);
+    assert.equal((await request("solve/jobs/" + alphaJob.job_id, beta.token)).status, 404);
+    const alphaChild = pool.workspaces.get(alpha.activeWorkspaceId).child;
+    const betaChild = pool.workspaces.get(beta.activeWorkspaceId).child;
+    gatewayReplies.forEach(response => {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ choices: [{ index: 0, message: { role: "assistant", content: "Fixture response" }, finish_reason: "stop" }] }));
+    });
+    const remaining = await pool.closeWorkspace(alpha.activeWorkspaceId);
+    assert.equal(groupExists(group(alphaChild)), false);
+    assert.equal(groupExists(group(betaChild)), true);
+    assert.equal(remaining.activeWorkspaceId, beta.activeWorkspaceId);
+    assert.equal((await request("solve/jobs", alpha.token)).status, 401);
+    assert.deepEqual((await jobs(beta.token)).map(({ job_id }) => job_id), [betaJob.job_id]);
+    const reopened = await pool.setWorkspace(directories[0], true);
+    const reopenedChild = pool.workspaces.get(reopened.activeWorkspaceId).child;
+    assert.notEqual(reopened.token, alpha.token);
+    quit();
+    await stopped;
+    for (const child of [betaChild, reopenedChild]) {
+      assert.equal(groupExists(child.pid), false);
+      assert.equal(groupExists(group(child)), false);
+    }
+  } finally {
+    gateway.closeAllConnections();
+    await new Promise(resolve => gateway.close(resolve));
+    quit();
+    await stopped;
+    await rm(temporary, { recursive: true, force: true });
   }
 });

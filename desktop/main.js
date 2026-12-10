@@ -1,6 +1,6 @@
 "use strict";
 
-const { app, BrowserWindow, clipboard, dialog, ipcMain, protocol, session } = require("electron");
+const { app, BrowserWindow, WebContentsView, clipboard, dialog, ipcMain, protocol, session } = require("electron");
 const { execFile, spawn } = require("node:child_process");
 const crypto = require("node:crypto");
 const { constants } = require("node:fs");
@@ -16,20 +16,37 @@ const studioOrigin = scheme + "://workbench";
 const studioUrl = studioOrigin + "/index.html";
 const windows = process.platform === "win32";
 const cliName = windows ? "coding-harness.exe" : "coding-harness";
+const developmentRepo = !app.isPackaged ? path.resolve(__dirname, "..") : null;
 const files = new Map([
   ["/index.html", "text/html; charset=utf-8"],
   ["/styles.css", "text/css; charset=utf-8"],
   ["/i18n.js", "text/javascript; charset=utf-8"],
   ["/app.js", "text/javascript; charset=utf-8"],
 ]);
-const studioRoute = /^\/api\/studio\/(?:status|settings(?:\/test)?|solve\/(?:start|jobs(?:\/[a-f0-9]{32}(?:\/(?:events|cancel))?)?)|mcp\/(?:discover|config-example)|pool\/(?:status|gc))$/;
+const studioRoute = /^\/api\/studio\/(?:status|settings(?:\/test)?|solve\/(?:start|jobs(?:\/[a-f0-9]{32}(?:\/(?:events|cancel))?)?)|files\/(?:list|read|write|mkdir|rename|delete)|terminal\/(?:status|exec|cancel)|mcp\/(?:discover|config-example)|pool\/(?:status|gc))$/;
 protocol.registerSchemesAsPrivileged([{
   scheme,
   privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
 }]);
 
 let window;
-let backend;
+const MAX_WORKSPACES = 6;
+const workspaces = new Map();
+const previews = new Map();
+const closingWorkspaces = new Set();
+const workspaceCleanups = new Map();
+let workspaceCommit;
+const configuredPreviewSessions = new WeakSet();
+let activeWorkspaceId = null;
+let workspaceSettings;
+let settingsWrites = Promise.resolve();
+let backendSettings = Promise.resolve();
+
+function withBackendSettings(operation) {
+  const result = backendSettings.then(operation);
+  backendSettings = result.catch(() => {});
+  return result;
+}
 let changingWorkspace = false;
 let quitting = false;
 let shutdownComplete = false;
@@ -47,12 +64,24 @@ async function readSettings() {
   }
 }
 
-async function saveWorkspace(workspaceDir, executable) {
+function persistWorkspaces(selectedId = activeWorkspaceId) {
+  const snapshot = {
+    openWorkspaces: [...workspaces.values()].map(instance => instance.workspaceDir),
+    activeWorkspaceDir: workspaces.get(selectedId)?.workspaceDir ?? null,
+    executable: workspaceSettings.executable,
+    trustedWorkspaces: [...workspaceSettings.trustedWorkspaces],
+  };
+  const write = settingsWrites.then(() => saveWorkspaceSettings(snapshot));
+  settingsWrites = write.catch(() => {});
+  return write;
+}
+
+async function saveWorkspaceSettings(snapshot) {
   const file = settingsFile();
   const temporary = file + "." + crypto.randomUUID() + ".tmp";
   await fs.mkdir(path.dirname(file), { recursive: true });
   try {
-    await fs.writeFile(temporary, JSON.stringify({ workspaceDir, executable }, null, 2) + "\n", {
+    await fs.writeFile(temporary, JSON.stringify(snapshot, null, 2) + "\n", {
       mode: 0o600, flag: "wx",
     });
     await fs.rename(temporary, file);
@@ -74,46 +103,69 @@ async function resolveDirectory(value) {
   throw new Error("工作区目录不存在或无法访问。");
 }
 
-async function findExecutable(workspaceDir, previousExecutable) {
-  const pathEntries = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+function workspaceLauncher(workspaceDir) {
+  return path.join(workspaceDir, ".venv", windows ? "Scripts" : "bin", cliName);
+}
+
+function insideDirectory(directory, file) {
+  const relative = path.relative(directory, file);
+  return relative === "" || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep));
+}
+
+async function isExecutable(file) {
+  try {
+    if (!(await fs.stat(file)).isFile()) return false;
+    await fs.access(file, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function findExecutable(workspaceDir, previousExecutable, { allowWorkspaceVenv }) {
+  const pathEntries = (process.env.PATH ?? "").split(path.delimiter).filter(entry => path.isAbsolute(entry));
   const explicit = process.env.HARNESS_BIN?.trim();
   const pathKeys = explicit && path.basename(explicit) === explicit
     ? pathEntries.map(directory => path.join(directory, explicit))
     : [];
   const candidates = [
     explicit, ...pathKeys,
-    path.join(workspaceDir, ".venv", windows ? "Scripts" : "bin", cliName),
-    ...pathEntries.map(directory => path.join(directory, cliName)),
     previousExecutable,
+    ...pathEntries.map(directory => path.join(directory, cliName)),
+    ...(allowWorkspaceVenv ? [workspaceLauncher(workspaceDir)] : []),
   ];
+  const venv = path.join(workspaceDir, ".venv");
+  const realVenv = allowWorkspaceVenv ? null : await fs.realpath(venv).catch(() => null);
   for (const candidate of candidates) {
     if (typeof candidate !== "string" || !candidate) continue;
     const absolute = path.resolve(candidate);
-    try {
-      if (!(await fs.stat(absolute)).isFile()) continue;
-      await fs.access(absolute, constants.X_OK);
-      // Keep the launcher path so Python retains its virtual environment.
-      return absolute;
-    } catch {
-      // Try the next installation.
+    if (!(await isExecutable(absolute))) continue;
+    if (!allowWorkspaceVenv) {
+      if (insideDirectory(venv, absolute)) continue;
+      const resolved = await fs.realpath(absolute).catch(() => null);
+      if (!resolved || insideDirectory(venv, resolved) || (realVenv && insideDirectory(realVenv, resolved))) continue;
     }
+    // Keep the launcher path so Python retains its virtual environment.
+    return absolute;
   }
   return null;
 }
 
-async function backendEnvironment(workspaceDir, token) {
+async function backendEnvironment(workspaceDir, token, { trustWorkspace }) {
   const env = { ...process.env };
-  const inherited = new Set(Object.keys(env).map(key => windows ? key.toUpperCase() : key));
-  try {
-    const parsed = parseEnv(await fs.readFile(path.join(workspaceDir, ".env"), "utf8"));
-    for (const [key, value] of Object.entries(parsed)) {
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || value.includes("\0")) continue;
-      if (/^(?:PATH$|PATHEXT$|SYSTEMROOT$|COMSPEC$|NODE_|ELECTRON_|LD_|DYLD_|PYTHON|HARNESS_BIN$|HARNESS_REPO$|HARNESS_DESKTOP_TOKEN$)/i.test(key)) continue;
-      // Shell configuration takes precedence, as with dotenv's default behavior.
-      if (!inherited.has(windows ? key.toUpperCase() : key)) env[key] = value;
+  if (trustWorkspace) {
+    const inherited = new Set(Object.keys(env).map(key => windows ? key.toUpperCase() : key));
+    try {
+      const parsed = parseEnv(await fs.readFile(path.join(workspaceDir, ".env"), "utf8"));
+      for (const [key, value] of Object.entries(parsed)) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || value.includes("\0")) continue;
+        if (/^(?:PATH$|PATHEXT$|SYSTEMROOT$|COMSPEC$|NODE_|ELECTRON_|LD_|DYLD_|PYTHON|HARNESS_BIN$|HARNESS_REPO$|HARNESS_DESKTOP_TOKEN$)/i.test(key)) continue;
+        // Shell configuration takes precedence, as with dotenv's default behavior.
+        if (!inherited.has(windows ? key.toUpperCase() : key)) env[key] = value;
+      }
+    } catch (error) {
+      if (error.code !== "ENOENT") throw new Error("无法读取工作区的 .env 配置。");
     }
-  } catch (error) {
-    if (error.code !== "ENOENT") throw new Error("无法读取工作区的 .env 配置。");
   }
   for (const key of Object.keys(env)) {
     if (key.toUpperCase() === "HARNESS_DESKTOP_TOKEN") delete env[key];
@@ -163,29 +215,33 @@ function handshake(child) {
   });
 }
 
-async function launchBackend(workspaceDir, executable) {
+async function launchBackend(workspaceDir, executable, { trustWorkspace }) {
   const token = crypto.randomBytes(32).toString("hex");
-  const env = await backendEnvironment(workspaceDir, token);
+  const loadWorkspaceDotenv = trustWorkspace && !app.commandLine.hasSwitch("no-workspace-dotenv");
+  const env = await backendEnvironment(workspaceDir, token, { trustWorkspace: loadWorkspaceDotenv });
   if (quitting) throw new Error("工作台正在退出。");
   const child = spawn(executable, [
     "desktop", "serve", "--host", "127.0.0.1", "--port", "0",
     "--runs-dir", path.join(workspaceDir, "runs"), "--repo", workspaceDir,
     "--settings-file", path.join(app.getPath("userData"), "harness-config.json"),
     "--token-env", "HARNESS_DESKTOP_TOKEN", "--print-ready-json",
+    ...(loadWorkspaceDotenv ? [] : ["--no-workspace-dotenv"]),
+    ...(trustWorkspace ? [] : ["--restricted"]),
   ], { cwd: workspaceDir, env, detached: true, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
-  const instance = { child, token, workspaceDir, executable };
+  const instance = { child, token, workspaceDir, executable, trustWorkspace, id: workspaceId(workspaceDir) };
   launched.add(instance);
   child.on("error", () => {});
   child.stdout.on("error", () => {});
-  instance.exited = new Promise(resolve => {
-    child.once("close", () => {
-      if (backend === instance) backend = undefined;
-      resolve();
-      if (!instance.stopping) void stopBackend(instance);
-    });
-  });
+  instance.exited = new Promise(resolve => child.once("close", resolve));
   try {
-    instance.apiBaseUrl = (await handshake(child)).url;
+    const ready = await handshake(child);
+    instance.apiBaseUrl = ready.url;
+    instance.backendPid = ready.pid;
+    void instance.exited.then(() => {
+      if (instance.stopping || detachedBackendRunning(instance)) return;
+      if (!quitting && workspaces.get(instance.id) === instance) void closeWorkspace(instance.id).catch(() => {});
+      else void stopBackend(instance).catch(() => {});
+    });
     return instance;
   } catch (error) {
     await stopBackend(instance);
@@ -201,7 +257,7 @@ function runProcessCommand(command, args, options = {}) {
 }
 
 async function descendants(pid) {
-  const output = await runProcessCommand("ps", ["-ax", "-o", "pid=,ppid=,pgid="]);
+  const output = await runProcessCommand("ps", ["-ax", "-o", "pid=,ppid=,pgid="], { timeout: 2000 });
   const rows = output.trim().split("\n").filter(Boolean)
     .map(line => line.trim().split(/\s+/).map(Number));
   const tree = new Set([pid]);
@@ -229,7 +285,7 @@ async function stopPosix(child) {
   const group = -child.pid;
   const separateGroups = await descendants(child.pid);
   const deadline = Date.now() + 2000;
-  signalGroup(group, "SIGTERM");
+  for (const id of [group, ...separateGroups]) signalGroup(id, "SIGTERM");
   do {
     await delay(40);
     if (![group, ...separateGroups].some(id => signalGroup(id, 0))) return;
@@ -238,62 +294,208 @@ async function stopPosix(child) {
   for (const id of remaining) signalGroup(id, "SIGKILL");
 }
 
+function detachedBackendRunning({ child, backendPid }) {
+  return windows && backendPid && backendPid !== child.pid && signalGroup(backendPid, 0);
+}
+
+async function stopWindows(child, backendPid) {
+  const pids = [...new Set([child.pid, backendPid].filter(Boolean))];
+  const remaining = () => pids.filter(pid => signalGroup(pid, 0));
+  async function waitForExit() {
+    const deadline = Date.now() + 2000;
+    let live;
+    while ((live = remaining()).length && Date.now() < deadline) await delay(40);
+    return live;
+  }
+  for (const pid of remaining()) await runProcessCommand("taskkill.exe", ["/PID", String(pid), "/T"]);
+  for (const pid of await waitForExit()) {
+    await runProcessCommand("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { timeout: 2000 });
+  }
+  if ((await waitForExit()).length) throw new Error("无法停止 Harness 后端。 / Could not stop the Harness backend.");
+}
+
 function stopBackend(instance) {
   if (!instance) return Promise.resolve();
   if (instance.stopping) return instance.stopping;
   instance.stopping = (async () => {
-    const { child, exited } = instance;
-    if (child.pid && windows && child.exitCode === null && child.signalCode === null) {
-      const args = ["/PID", String(child.pid), "/T"];
-      void runProcessCommand("taskkill.exe", args);
-      await Promise.race([exited, delay(2000)]);
-      if (child.exitCode === null && child.signalCode === null) {
-        await runProcessCommand("taskkill.exe", [...args, "/F"], { timeout: 2000 });
-        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-      }
-    } else if (child.pid && !windows) {
-      await stopPosix(child);
+    const { child, backendPid, exited } = instance;
+    if (windows) {
+      await stopWindows(child, backendPid);
+    } else {
+      if (child.pid) await stopPosix(child);
+      await exited;
     }
-    await exited;
-  })().finally(() => launched.delete(instance));
+    launched.delete(instance);
+  })().catch(error => {
+    instance.stopping = undefined;
+    throw error;
+  });
   return instance.stopping;
 }
 
+function workspaceId(directory) {
+  return crypto.createHash("sha256").update(directory).digest("hex").slice(0, 16);
+}
+
 function currentSession() {
+  const active = workspaces.get(activeWorkspaceId);
   return {
-    apiBaseUrl: backend?.apiBaseUrl ?? null,
-    token: backend?.token ?? null,
-    workspaceDir: backend?.workspaceDir ?? null,
+    apiBaseUrl: active?.apiBaseUrl ?? null,
+    token: active?.token ?? null,
+    workspaceDir: active?.workspaceDir ?? null,
     platform: process.platform,
+    activeWorkspaceId,
+    trustWorkspace: active?.trustWorkspace ?? false,
+    workspaces: [...workspaces.values()].map(({ id, workspaceDir, apiBaseUrl, token, trustWorkspace }) =>
+      ({ id, workspaceDir, apiBaseUrl, token, trustWorkspace })),
   };
 }
 
-async function setWorkspace(directory, previousExecutable, persist) {
-  if (changingWorkspace || quitting) throw new Error("工作区正在切换或退出。");
+function activateWorkspace(id) {
+  if (activeWorkspaceId === id) return;
+  hidePreview();
+  activeWorkspaceId = id;
+  sendBrowserState(id);
+}
+
+async function selectWorkspace(id, persist = true) {
+  if (workspaceCommit) await workspaceCommit;
+  if (quitting || !workspaces.has(id)) throw new Error("工作区未打开。");
+  activateWorkspace(id);
+  if (persist) await persistWorkspaces();
+  return currentSession();
+}
+
+async function closeWorkspace(id) {
+  if (workspaceCommit) await workspaceCommit;
+  const instance = workspaces.get(id);
+  if (!instance || quitting) return currentSession();
+  closingWorkspaces.add(id);
+  workspaces.delete(id);
+  if (activeWorkspaceId === id) activateWorkspace(workspaces.keys().next().value ?? null);
+  const cleanup = Promise.allSettled([stopBackend(instance), destroyPreview(id)]).finally(() => {
+    closingWorkspaces.delete(id);
+    workspaceCleanups.delete(id);
+  });
+  workspaceCleanups.set(id, cleanup);
+  await persistWorkspaces();
+  for (const result of await cleanup) {
+    if (result.status === "rejected") throw result.reason;
+  }
+  return currentSession();
+}
+
+async function confirmWorkspace(workspaceDir, launcher, needsLauncher) {
+  const options = {
+    type: "warning",
+    title: "工作区信任 / Workspace Trust",
+    message: "信任此工作区？ / Trust this workspace?",
+    detail: [
+      workspaceDir,
+      ...(launcher ? ["虚拟环境启动器 / Virtual environment launcher: " + launcher] : []),
+      "受限模式不会加载仓库的 .env 或 .venv。\nRestricted mode skips the workspace .env and .venv.",
+      ...(needsLauncher ? ["受限模式需要独立安装的 coding-harness。\nRestricted mode requires a separate coding-harness installation."] : []),
+    ].join("\n\n"),
+    buttons: ["信任该工作区 / Trust Workspace", "以受限模式打开 / Open Restricted", "取消 / Cancel"],
+    defaultId: needsLauncher ? 2 : 1,
+    cancelId: 2,
+    noLink: true,
+  };
+  const result = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
+  return result.response;
+}
+
+async function savedLauncher(saved, trustedWorkspaces) {
+  if (!Array.isArray(saved.trustedWorkspaces) || typeof saved.executable !== "string" ||
+      !path.isAbsolute(saved.executable)) return null;
+  const resolved = await fs.realpath(saved.executable).catch(() => null);
+  if (!resolved) return null;
+  const dev = developmentRepo && await fs.realpath(developmentRepo).catch(() => null);
+  const directories = Array.isArray(saved.openWorkspaces) ? saved.openWorkspaces : [saved.workspaceDir];
+  for (const directory of directories.slice(0, MAX_WORKSPACES)) {
+    if (typeof directory !== "string" || !path.isAbsolute(directory)) continue;
+    const canonical = await fs.realpath(directory).catch(() => null);
+    if (canonical === dev || trustedWorkspaces.includes(canonical)) continue;
+    const venv = path.join(directory, ".venv");
+    const canonicalVenv = await fs.realpath(venv).catch(() => null);
+    if (insideDirectory(venv, saved.executable) || (canonicalVenv && insideDirectory(canonicalVenv, resolved))) return null;
+  }
+  return saved.executable;
+}
+
+async function loadWorkspaceSettings() {
+  const saved = await readSettings();
+  const trustedWorkspaces = Array.isArray(saved.trustedWorkspaces)
+    ? saved.trustedWorkspaces.filter(value => typeof value === "string" && path.isAbsolute(value)) : [];
+  // Legacy settings can reference a launcher chosen before workspace trust existed.
+  const executable = await savedLauncher(saved, trustedWorkspaces);
+  return { ...saved, executable, trustedWorkspaces };
+}
+
+async function setWorkspace(directory, persist) {
+  if (changingWorkspace || quitting) throw new Error("工作区正在打开或退出。 / A workspace is opening or the app is quitting.");
   changingWorkspace = true;
   let next;
   try {
     const workspaceDir = await resolveDirectory(directory);
-    if (workspaceDir === backend?.workspaceDir) return currentSession();
-    const executable = await findExecutable(workspaceDir, previousExecutable);
-    if (!executable) throw new Error("找不到 coding-harness。请指定已安装 Harness 的仓库目录。");
-    next = await launchBackend(workspaceDir, executable);
-    if (persist) {
-      try {
-        await saveWorkspace(workspaceDir, executable);
-      } catch {
-        throw new Error("无法保存工作区设置。");
+    const id = workspaceId(workspaceDir);
+    if (workspaces.has(id)) return await selectWorkspace(id, persist);
+    if (workspaces.size + closingWorkspaces.size >= MAX_WORKSPACES) {
+      throw new Error("请先关闭一个工作区。 / Close a workspace before adding another.");
+    }
+    await workspaceCleanups.get(id);
+    workspaceSettings ??= await loadWorkspaceSettings();
+    const { executable: previousExecutable, trustedWorkspaces } = workspaceSettings;
+    const resolvedDevelopmentRepo = developmentRepo && await fs.realpath(developmentRepo).catch(() => null);
+    let trustWorkspace = workspaceDir === resolvedDevelopmentRepo || trustedWorkspaces.includes(workspaceDir);
+    let executable = await findExecutable(workspaceDir, previousExecutable, { allowWorkspaceVenv: trustWorkspace });
+    if (persist && !trustWorkspace) {
+      const launcher = workspaceLauncher(workspaceDir);
+      const hasLauncher = await isExecutable(launcher);
+      const hasDotenv = await fs.lstat(path.join(workspaceDir, ".env")).then(() => true, () => false);
+      if (hasDotenv || hasLauncher) {
+        const choice = await confirmWorkspace(workspaceDir, hasLauncher ? launcher : null, !executable);
+        if (choice !== 0 && (choice !== 1 || !executable)) return currentSession();
+        if (choice === 0) {
+          trustWorkspace = true;
+          executable = await findExecutable(workspaceDir, previousExecutable, { allowWorkspaceVenv: true });
+        }
       }
     }
-    const previous = backend;
-    await stopBackend(previous);
-    if (quitting || next.child.exitCode !== null || next.child.signalCode !== null) {
-      throw new Error("Harness 后端已退出。");
-    }
-    backend = next;
+    if (!executable) throw new Error("找不到 coding-harness。请指定已安装 Harness 的仓库目录。");
+    await withBackendSettings(async () => {
+      next = await launchBackend(workspaceDir, executable, { trustWorkspace });
+      if (quitting || ((next.child.exitCode !== null || next.child.signalCode !== null) && !detachedBackendRunning(next))) {
+        throw new Error("Harness 后端已退出。");
+      }
+      const savedActiveId = activeWorkspaceId;
+      const savedTrusted = [...trustedWorkspaces];
+      const savedExecutable = workspaceSettings.executable;
+      const added = !workspaces.has(id);
+      const { promise, resolve } = Promise.withResolvers();
+      workspaceCommit = promise;
+      try {
+        workspaces.set(id, next);
+        if (trustWorkspace && workspaceDir !== resolvedDevelopmentRepo && !trustedWorkspaces.includes(workspaceDir)) {
+          trustedWorkspaces.push(workspaceDir);
+        }
+        workspaceSettings.executable = executable;
+        if (persist) await persistWorkspaces(id);
+        activateWorkspace(id);
+      } catch (error) {
+        if (added) workspaces.delete(id);
+        activeWorkspaceId = savedActiveId;
+        workspaceSettings.trustedWorkspaces = savedTrusted;
+        workspaceSettings.executable = savedExecutable;
+        throw error;
+      } finally {
+        workspaceCommit = undefined;
+        resolve();
+      }
+    });
     return currentSession();
   } catch (error) {
-    if (next && next !== backend) await stopBackend(next);
+    if (next && workspaces.get(next.id) !== next) await stopBackend(next);
     throw error;
   } finally {
     changingWorkspace = false;
@@ -302,20 +504,32 @@ async function setWorkspace(directory, previousExecutable, persist) {
 
 async function chooseDirectory(owner) {
   const options = { properties: ["openDirectory"] };
-  if (backend) options.defaultPath = backend.workspaceDir;
+  const active = workspaces.get(activeWorkspaceId);
+  if (active) options.defaultPath = active.workspaceDir;
   const result = owner ? await dialog.showOpenDialog(owner, options) : await dialog.showOpenDialog(options);
   return result.canceled ? null : result.filePaths[0];
 }
 
 async function initializeWorkspace() {
-  const saved = await readSettings();
+  workspaceSettings = await loadWorkspaceSettings();
+  const saved = workspaceSettings;
+  if (Array.isArray(saved.openWorkspaces)) {
+    const preferred = saved.activeWorkspaceDir;
+    for (const directory of new Set(saved.openWorkspaces.slice(0, MAX_WORKSPACES))) {
+      if (quitting) return;
+      await setWorkspace(directory, false).catch(() => {});
+    }
+    const active = [...workspaces.values()].find(instance => instance.workspaceDir === preferred);
+    activateWorkspace(active?.id ?? workspaces.keys().next().value ?? null);
+    return;
+  }
+
   const fromEnv = process.env.HARNESS_REPO?.trim();
-  const developmentRepo = !app.isPackaged ? path.resolve(__dirname, "..") : null;
-  // A directory chosen in the UI can be reused in a packaged installation.
-  for (const directory of new Set([fromEnv, developmentRepo, saved.workspaceDir])) {
-    if (!directory) continue;
+  for (const directory of new Set([fromEnv, saved.workspaceDir, developmentRepo])) {
+    if (!directory || quitting) continue;
     try {
-      await setWorkspace(directory, directory === saved.workspaceDir ? saved.executable : null, false);
+      await setWorkspace(directory, false);
+      await persistWorkspaces().catch(() => {});
       return;
     } catch {
       if (quitting) return;
@@ -324,7 +538,7 @@ async function initializeWorkspace() {
   const selected = await chooseDirectory();
   if (selected && !quitting) {
     try {
-      await setWorkspace(selected, saved.executable, true);
+      await setWorkspace(selected, true);
     } catch {
       dialog.showErrorBox("Harness 后端不可用", "请检查所选目录和 coding-harness 安装，再从工作台重试。");
     }
@@ -337,27 +551,32 @@ function localError(status, error) {
 
 async function requestBody(request) {
   if (!request.body) return Buffer.alloc(0);
+  const limit = request.method === "POST" && new URL(request.url).pathname === "/api/studio/files/write"
+    ? 560 * 1024 : 256 * 1024;
   const chunks = [];
   let length = 0;
   for await (const chunk of request.body) {
     length += chunk.byteLength;
-    if (length > 256 * 1024) return null;
+    if (length > limit) return null;
     chunks.push(chunk);
   }
   return Buffer.concat(chunks, length);
 }
 
 async function proxyStudio(request, url) {
-  const instance = backend;
-  if (!instance || quitting) return localError(503, "Harness 后端未连接。");
-  if (request.initiatorOrigin && request.initiatorOrigin !== studioOrigin) {
-    return localError(403, "请求来源无效。");
-  }
   const token = request.headers.get("X-Harness-Token");
-  if (!token || !/^[a-f0-9]{64}$/.test(token) ||
-      !crypto.timingSafeEqual(Buffer.from(token), Buffer.from(instance.token))) {
+  let instance;
+  if (token && /^[a-f0-9]{64}$/.test(token)) {
+    const candidate = Buffer.from(token, "hex");
+    for (const workspace of workspaces.values()) {
+      if (crypto.timingSafeEqual(candidate, Buffer.from(workspace.token, "hex"))) instance = workspace;
+    }
+  }
+  if (!instance) {
     return localError(401, "工作台会话已失效。");
   }
+  if (request.initiatorOrigin !== studioOrigin) return localError(403, "请求来源无效。");
+  if (quitting) return localError(503, "Harness 后端未连接。");
   const headers = { "X-Harness-Token": token };
   const cursor = request.headers.get("Last-Event-ID");
   if (cursor !== null) headers["Last-Event-ID"] = cursor;
@@ -371,10 +590,39 @@ async function proxyStudio(request, url) {
     return localError(405, "不支持此请求方法。");
   }
 
+  if (request.method === "POST" && url.pathname === "/api/studio/settings") {
+    return withBackendSettings(async () => {
+      if (workspaces.get(instance.id) !== instance || quitting) return localError(401, "工作台会话已失效。");
+      const signal = AbortSignal.timeout(10_000);
+      const response = await forwardStudio(instance, url, request.method, headers, body, signal);
+      if (!response.ok) return response;
+      // Each backend caches its overrides. Apply the same validated update to every live instance.
+      const failures = await Promise.all([...workspaces.values()].filter(peer => peer !== instance).map(async peer => {
+        let ok = false;
+        try {
+          const updated = await forwardStudio(peer, url, "POST", { ...headers, "X-Harness-Token": peer.token }, body, signal);
+          ok = updated.ok;
+          await updated.body?.cancel();
+        } catch {
+          // A concurrently closed workspace no longer needs the update.
+        }
+        return !ok && workspaces.get(peer.id) === peer;
+      }));
+      if (failures.some(Boolean)) {
+        await response.body?.cancel().catch(() => {});
+        return localError(502, "设置已保存，但无法同步到所有工作区。 / Settings saved, but some workspaces could not be updated.");
+      }
+      return response;
+    });
+  }
+  return forwardStudio(instance, url, request.method, headers, body, request.signal);
+}
+
+function forwardStudio(instance, url, method, headers, body, signal) {
   // The loopback server requires Content-Length and does not negotiate browser CORS.
   return new Promise(resolve => {
     const upstream = http.request(instance.apiBaseUrl + url.pathname + url.search, {
-      method: request.method, headers, agent: false, signal: request.signal,
+      method, headers, agent: false, signal,
     }, response => {
       const type = response.headers["content-type"]?.split(";")[0];
       if (!["application/json", "application/toml", "text/event-stream"].includes(type)) {
@@ -425,6 +673,183 @@ async function handleStudioRequest(request) {
   });
 }
 
+function previewUrl(value) {
+  if (typeof value !== "string") return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol === "http:" || url.protocol === "https:") return url.href;
+  } catch {
+    // Ignore malformed destinations.
+  }
+  return null;
+}
+
+function browserState(id = activeWorkspaceId) {
+  const page = previews.get(id);
+  const contents = page?.view.webContents;
+  return {
+    workspaceId: id,
+    url: page?.url ?? "",
+    title: contents?.getTitle() ?? "",
+    loading: contents?.isLoadingMainFrame() ?? false,
+    canGoBack: contents?.navigationHistory.canGoBack() ?? false,
+    canGoForward: contents?.navigationHistory.canGoForward() ?? false,
+    error: page?.error ?? null,
+  };
+}
+
+function sendBrowserState(id) {
+  if (id === activeWorkspaceId && window && !window.isDestroyed()) {
+    window.webContents.send("harness:browser-state", browserState(id));
+  }
+}
+
+function openPreviewUrl(page, value) {
+  const url = previewUrl(value);
+  if (!url) {
+    page.error = "browserInvalidUrl";
+    sendBrowserState(page.id);
+    return;
+  }
+  page.url = url;
+  page.error = null;
+  if (page.visible) page.view.setVisible(true);
+  // did-fail-load reports main-frame failures. Superseded requests also reject.
+  void page.view.webContents.loadURL(url).catch(() => {});
+  sendBrowserState(page.id);
+}
+
+function createPreview(id) {
+  const partition = "harness-browser-" + id;
+  const previewSession = session.fromPartition(partition);
+  if (!configuredPreviewSessions.has(previewSession)) {
+    configuredPreviewSessions.add(previewSession);
+    previewSession.setPermissionCheckHandler(() => false);
+    previewSession.setPermissionRequestHandler((_contents, _permission, reply) => reply(false));
+    previewSession.setDisplayMediaRequestHandler((_request, reply) => reply({}));
+    previewSession.on("will-download", event => event.preventDefault());
+  }
+  const view = new WebContentsView({
+    webPreferences: { partition, contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true },
+  });
+  view.setVisible(false);
+  const page = { id, view, previewSession, attached: false, visible: false, url: "", error: null };
+  const contents = view.webContents;
+  const guard = event => {
+    if (previewUrl(event.url)) return;
+    event.preventDefault();
+    if (event.isMainFrame !== false) {
+      page.error = "browserBlocked";
+      sendBrowserState(page.id);
+    }
+  };
+  for (const event of ["will-navigate", "will-frame-navigate", "will-redirect"]) contents.on(event, guard);
+  contents.setWindowOpenHandler(({ url }) => {
+    if (page.visible && previewUrl(url)) openPreviewUrl(page, url);
+    return { action: "deny" };
+  });
+  contents.on("did-start-navigation", event => {
+    if (event.isMainFrame && !event.isSameDocument) {
+      page.error = null;
+      page.url = previewUrl(event.url) ?? page.url;
+      sendBrowserState(page.id);
+    }
+  });
+  function navigated(url) {
+    page.url = previewUrl(url) ?? page.url;
+    sendBrowserState(page.id);
+  }
+  contents.on("did-navigate", (_event, url) => navigated(url));
+  contents.on("did-navigate-in-page", (_event, url, mainFrame) => {
+    if (mainFrame) navigated(url);
+  });
+  contents.on("did-fail-load", (_event, code, _description, _url, mainFrame) => {
+    if (mainFrame && code !== -3) {
+      page.error = "browserLoadFailed";
+      sendBrowserState(page.id);
+    }
+  });
+  for (const event of ["did-start-loading", "did-stop-loading", "page-title-updated"]) {
+    contents.on(event, () => sendBrowserState(page.id));
+  }
+  contents.on("render-process-gone", () => {
+    page.error = "browserLoadFailed";
+    sendBrowserState(page.id);
+  });
+  return page;
+}
+
+function hidePreview(page = previews.get(activeWorkspaceId)) {
+  if (!page) return;
+  page.view.setVisible(false);
+  page.visible = false;
+}
+
+async function destroyPreview(id) {
+  const page = previews.get(id);
+  if (!page) return;
+  previews.delete(id);
+  hidePreview(page);
+  if (page.attached && window && !window.isDestroyed()) window.contentView.removeChildView(page.view);
+  page.view.webContents.close();
+  await page.previewSession.clearStorageData();
+}
+
+function browserCommand(payload) {
+  const id = payload?.workspaceId;
+  const action = payload?.action;
+  if (id !== activeWorkspaceId || quitting || !workspaces.has(id)) return browserState();
+  if (action === "get-state") return browserState();
+  if (action === "hide") {
+    hidePreview();
+    return browserState();
+  }
+  if (!["navigate", "back", "forward", "reload", "stop", "bounds"].includes(action)) {
+    throw new Error("Invalid browser command");
+  }
+  let page = previews.get(id);
+  if (action === "bounds") {
+    const { x, y, width, height } = payload;
+    if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) {
+      hidePreview();
+      return browserState();
+    }
+    const zoom = window.webContents.getZoomFactor();
+    const [windowWidth, windowHeight] = window.getContentSize();
+    const left = Math.max(0, Math.ceil(x * zoom));
+    const top = Math.max(0, Math.ceil(y * zoom));
+    const right = Math.min(windowWidth, Math.floor((x + width) * zoom));
+    const bottom = Math.min(windowHeight, Math.floor((y + height) * zoom));
+    if (right <= left || bottom <= top) {
+      hidePreview();
+      return browserState();
+    }
+    if (!page) {
+      page = createPreview(id);
+      previews.set(id, page);
+    }
+    if (!page.attached) {
+      window.contentView.addChildView(page.view);
+      page.attached = true;
+    }
+    page.view.setBounds({ x: left, y: top, width: right - left, height: bottom - top });
+    page.view.setVisible(Boolean(page.url));
+    page.visible = true;
+  } else if (page?.visible) {
+    const contents = page.view.webContents;
+    const history = contents.navigationHistory;
+    if (action === "navigate") openPreviewUrl(page, payload.url);
+    if (action === "back" && history.canGoBack()) history.goBack();
+    if (action === "forward" && history.canGoForward()) history.goForward();
+    if (action === "reload" && page.url) {
+      if (contents.isCrashed() || !previewUrl(contents.getURL())) openPreviewUrl(page, page.url);
+      else contents.reload();
+    }
+    if (action === "stop") contents.stop();
+  }
+  return browserState();
+}
+
 function createWindow() {
   window = new BrowserWindow({
     width: 1400,
@@ -449,8 +874,8 @@ function createWindow() {
   function guardNavigation(event) {
     try {
       const url = new URL(event.url);
-      if (backend && url.origin === backend.apiBaseUrl &&
-          ["/dashboard", "/dashboard/"].includes(url.pathname)) return;
+      if (event.isMainFrame === false && ["/dashboard", "/dashboard/"].includes(url.pathname) &&
+          [...workspaces.values()].some(instance => instance.apiBaseUrl === url.origin)) return;
     } catch {
       // Opaque and malformed URLs are not destinations for the workbench.
     }
@@ -460,13 +885,21 @@ function createWindow() {
   window.webContents.on("will-frame-navigate", guardNavigation);
   window.webContents.on("will-redirect", guardNavigation);
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  window.on("close", event => {
+    if (shutdownComplete) return;
+    event.preventDefault();
+    app.quit();
+  });
   window.on("closed", () => { window = undefined; });
   return window.loadURL(studioUrl);
 }
 
 function registerIpc() {
   const handlers = {
-    "get-session": () => currentSession(),
+    "get-session": async () => {
+      if (workspaceCommit) await workspaceCommit;
+      return currentSession();
+    },
     "pick-directory": () => chooseDirectory(window),
     "pick-file": async () => {
       const result = await dialog.showOpenDialog(window, {
@@ -479,7 +912,10 @@ function registerIpc() {
       if (typeof value !== "string" || value.length > 256 * 1024) throw new Error("复制内容无效。");
       clipboard.writeText(value);
     },
-    "set-workspace": directory => setWorkspace(directory, backend?.executable, true),
+    "set-workspace": directory => setWorkspace(directory, true),
+    "select-workspace": id => selectWorkspace(id),
+    "close-workspace": id => closeWorkspace(id),
+    browser: browserCommand,
   };
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle("harness:" + name, (event, value) => {
@@ -505,12 +941,16 @@ app.whenReady().then(async () => {
 });
 
 app.on("window-all-closed", () => app.quit());
+process.on("SIGTERM", () => app.quit());
 app.on("before-quit", event => {
   if (shutdownComplete) return;
   event.preventDefault();
   if (quitting) return;
   quitting = true;
-  void Promise.allSettled([...launched].map(stopBackend)).then(() => {
+  void Promise.allSettled([
+    settingsWrites, ...workspaceCleanups.values(),
+    ...[...previews.keys()].map(destroyPreview), ...[...launched].map(stopBackend),
+  ]).then(() => {
     shutdownComplete = true;
     app.quit();
   });

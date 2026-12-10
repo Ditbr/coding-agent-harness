@@ -106,6 +106,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve = dashboard_sub.add_parser("serve", help="Start the local dashboard")
     p_serve.add_argument("--runs-dir", type=Path, default=Path("runs"))
     p_serve.add_argument("--host", default="127.0.0.1")
+    p_serve.add_argument("--allow-remote", action="store_true", help="Allow binding outside loopback without authentication")
     p_serve.add_argument("--port", type=int, default=8765)
     p_serve.add_argument("--open", dest="open_browser", action="store_true")
     p_export = dashboard_sub.add_parser("export", help="Write an offline dashboard bundle")
@@ -126,6 +127,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_desktop.add_argument("--runs-dir", type=Path, default=Path("runs"))
     p_desktop.add_argument("--repo", type=Path, default=Path("."))
     p_desktop.add_argument("--settings-file", type=Path, help="Private JSON file for desktop settings")
+    p_desktop.add_argument("--no-workspace-dotenv", action="store_true", help="Skip the workspace .env file")
+    p_desktop.add_argument("--restricted", action="store_true", help="Disable workspace code execution and writes")
     p_desktop.add_argument("--token-env", default="HARNESS_DESKTOP_TOKEN")
     p_desktop.add_argument("--print-ready-json", action="store_true")
 
@@ -427,7 +430,8 @@ def _run_dashboard(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
             if not 0 <= args.port <= 65535:
                 parser.error("--port must be between 0 and 65535")
             serve_dashboard(
-                args.runs_dir, host=args.host, port=args.port, open_browser=args.open_browser
+                args.runs_dir, host=args.host, port=args.port, open_browser=args.open_browser,
+                allow_remote=args.allow_remote,
             )
             return 0
         if args.max_trajectories < 0:
@@ -560,7 +564,10 @@ def _run_desktop(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
     if not args.token_env or "=" in args.token_env or "\0" in args.token_env:
         parser.error("--token-env must be a valid environment variable name")
     try:
-        service = DesktopStudioService(args.repo, args.runs_dir, settings_path=args.settings_file)
+        service = DesktopStudioService(
+            args.repo, args.runs_dir, settings_path=args.settings_file,
+            load_workspace_dotenv=not args.no_workspace_dotenv, restricted=args.restricted,
+        )
         serve_desktop(
             args.runs_dir, repo=args.repo, host=args.host, port=args.port,
             auth_token=os.getenv(args.token_env), print_ready_json=args.print_ready_json, service=service,

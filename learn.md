@@ -174,7 +174,7 @@
 
 ## Week 4 · 50 题离线基准、单路演进与早停回放
 
-**这一周检验扩大题集后，单路与多路分别带来什么。** 先用离线双对照准入 50 题，再用同一题集测量 V0.1 至 V0.4 的变化，最后固定归档候选池，观察验证信号、候选顺序和早停如何影响实际交付。 [执行计划](docs/week4-plan.md) · [修复台账](docs/week4-fix.md) · [项目进展](docs/progress.md)
+**这一周检验扩大题集后，单路与多路分别带来什么。** 先用离线双对照准入 50 题，再用同一题集测量 V0.1 至 V0.4 的变化及同 Harness 下的模型差异，最后用归档候选回放比较同构与异构三池，观察验证信号、候选顺序和早停如何影响实际择优。 [执行计划](docs/week4-plan.md) · [修复台账](docs/week4-fix.md) · [项目进展](docs/progress.md)
 
 ## Day 1–2 · 锁定 50 题基准与预热镜像
 
@@ -204,11 +204,94 @@
 
 **Sphinx 暴露了模块匹配和同层择优的两个边界。** Napoleon 源文件原先匹配不到已有回归模块，复现通过的候选只能落在 Tier 2。修复保留精确名称优先，未命中时再用下划线拼接包内路径匹配。匹配恢复后，基线与候选仍可能含相同失败，门禁只检查新增失败，因此全量重放中三份候选仍可同时进入 Tier 1。定向与全量重放的 Reviewer 选择不同，说明补齐回归证据有助于比较，仍无法保证择优命中官方正确解。 [模块匹配与排序](src/harness/eval/selector.py) · [FIX-047](docs/week4-fix.md#fix-047)
 
-## Day 6–7 · 进行中 / 待补
+## Day 6–7 · 同 Harness 跨模型横评与异构择优
 
-**Day 6 的定向攻关待补。** 周计划安排 `qwen3.8-reasoner` 与 `smart/reasoning` 复测剩余难题，检验跨类和跨文件边界能否被重型推理模型识别。工作区的 Day 6 编排已定义定向组和全量组，分别安排生成与离线评分，正式成绩待补。V0.4 的第二温度采样或剩余 6 题定向补测也仍待官方结果，目的是估计同策略方差和不同候选池的互补程度。 [Week 4 计划](docs/week4-plan.md) · [Day 6 编排](scripts/run_week4_day6.py) · [FIX-022](docs/week3-fix.md#fix-022) · [FIX-049](docs/week4-fix.md#fix-049)
+**固定 Harness 后，模型差异要同时看分数、缓存和费用。** V0.3 全前缀下，`deepseek-flash` 为 41/50、¥14.56、缓存 95.8%，`glm-5.3-flash` 为 38/50、¥17.57、93.2%，`qwen3.8-reasoner` 正式重跑为 35/50、¥47.99、45.0%。同题集的 DeepSeek V0.4 Preflight 对照为 44/50、¥16.06、95.3%。难题先导 `hard5-qwen3.8-reasoner` 为 0/5，按先导决策跳过 `smart/reasoning`。五题结果用于决定是否扩大定向试跑，横评仍以统一的 50 题为准。 [Day 6 横评](docs/week4-fix.md#day6-review) · [Week 4 开发日志](docs/devlog-week4.md)
 
-**Day 7 的横评与阶段复盘待补。** 计划固定 V0.3 全前缀 Harness，对照 `deepseek-flash`、`glm-5.3-flash` 与 `qwen3.8-reasoner` 的通过率、缓存、步数、墙钟和人民币成本，再评估异构候选是否互补。Week 3 的 GLM 30 题结果可作背景，Week 4 的同条件横评、异构择优与阶段收口尚无正式结论。 [Week 4 计划](docs/week4-plan.md) · [项目进展](docs/progress.md)
+**网关兼容性和长跑稳定性会直接改变模型成绩。** Python 编排器校验题集 SHA-256、加互斥锁并支持续跑，消除 Bash 对执行中脚本按字节偏移续读的风险。历史回放清洗畸形工具参数，合法 JSON 逐字节保留以维持缓存，HTTP 4xx 只留脱敏摘要。Qwen 网关丢失尾括号时，客户端仅在末尾补一个 `}` 后可解析为 JSON 对象时恢复。归档轨迹的 `edit_file` 参数错误率从 228/249（91.6%）降至重跑全部保留轨迹的 2/77（2.6%），只按正式评分对应轨迹计算为 2/73（2.7%）。正式成绩从 31/50 升至 35/50，逐题变化为 +9/−5。 [FIX-042](docs/week4-fix.md#fix-042) · [FIX-050](docs/week4-fix.md#fix-050) · [FIX-051](docs/week4-fix.md#fix-051) · [网关客户端](src/harness/llm/client.py)
+
+**吞吐优化要保全任务的缓存和工作树。** 缓存按 API Key 隔离，批跑为任务固定 Key，每个 Key 独立限流，硬熔断后才永久重绑，所有已配置 Key 均纳入脱敏。验收中正常强亲和路径的跨 Key 缓存丢失为 0%，8 并发提速 2.2×。控制器允许两次无工具 `finish_reason="length"` 纠偏，连续第三次熔断并保留 diff，正常响应重置计数。 [FIX-052](docs/week4-fix.md#fix-052) · [FIX-053](docs/week4-fix.md#fix-053) · [Controller](src/harness/agent/controller.py)
+
+**模型互补的上界和实际择优的成绩要分别报告。** 三条 V0.3 支路取通过并集为 46/50，换入 DeepSeek V0.4 后为 47/50，纳入包括 V0.2 Core 在内的历次运行累计为 48/50。修复排序前，按 DeepSeek V0.4、GLM V0.3、Qwen V0.3 回放零泄露异构三池，`early` 得 44/50，计入 101/150 次采样、¥50.53，较 `fixed` 的 ¥81.61 省 38.1%，早停精确率为 23/25（92.0%）。`fixed` 得 42/50，相对 V0.4 新过 1 题、丢 3 题，只选回 27 份 DeepSeek 补丁，暴露同层异构评审对主力池的稀释。并集依赖事后评分，回放费用是归档采样估算，线上成本仍需实测。 [互补分析](docs/week4-fix.md#day6-review) · [FIX-054 回放](docs/week4-fix.md#fix-054)
+
+**候选有客观胜负时直接排序。** 修复后的主排名依次比较 Tier、是否有回归、回归数、独立复现通过数和消除的基线既有失败数，末项仅在回归状态为 `clean` 时计入。领先候选五项全平才调用 Reviewer。解析器逐个从花括号起点解码 JSON，兼容附带说明、围栏、理由中的花括号和字符串编号，并校验选择范围。Reviewer 失效时按无已知回归候选的改动路径共识择优，共识相同取较小编号。修复后全仓 153 项通过，归档官方分数仍为上述修复前回放。 [FIX-054](docs/week4-fix.md#fix-054) · [Selector](src/harness/eval/selector.py)
+
+## Week 5 · 异步沙箱池与零构建看板
+
+**批跑从控制并发数走向管理沙箱生命周期。** 分别约束资源占用、隧道健康和停机回收，再用看板把同一批运行的评分、候选差异与轨迹对齐，让拥塞、失败与模型行为各有可追溯的证据。 [执行计划](docs/week5-plan.md) · [阶段开发日志](docs/devlog-week5.md)
+
+## Day 1–3 · 配额、租约与远端执行
+
+**准入要同时满足总量预算和单仓并发。** `SandboxPool` 按容器槽位、内存、以 `Decimal` 记账的 CPU 和单仓并发限制发放租约，从等待队列取第一个符合配额的请求，避免同仓任务阻塞队头。等待中取消会移出队列，启动中取消仍等容器启动收尾后再清理并归还配额。`SyncSandboxPool` 用后台事件循环让同步批跑复用同一套准入和释放逻辑，Best-of-K 把调度参数透传给生成批次。 [沙箱池](src/harness/runtime/pool.py) · [批跑入口](scripts/run_agent_batch.py) · [Best-of-K](scripts/run_best_of_k.py)
+
+**健康检查控制新租约，停机负责已有租约。** Docker 沙箱统一打 `coding-harness.managed=true` 标签，`ZombieReaper` 扫描后再校验标签，跳过活跃租约，只处理符合终止状态或超龄条件的受管容器。`TunnelHealthMonitor` 以 `HEALTHY ↔ DEGRADED` 管理准入，异常时暂停新启动、节流可选自愈钩子，探针恢复后唤醒等待者。`GracefulStopController` 首次收到 SIGINT 或 SIGTERM 时停派、允许在途任务落盘后回收，第二次走紧急清理。官方评分也接入停派与可选清理，生成侧的调度参数保持 `--resume` 指纹兼容。 [健康监控与停机](src/harness/runtime/health.py) · [Docker Runtime](src/harness/runtime/docker.py) · [Week 5 计划](docs/week5-plan.md)
+
+**远端验收同时看配额峰值和终态残留。** `win-docker` 上 6 个任务的并发峰值为 3、单仓峰值为 1，内存账本峰值 6144 MiB、释放错误为 0。GC 精准删除 2 个受管容器，保留无标签对照。首次 SIGINT 停派 3–4 题、完成 1–2 题，终态受管容器残留为 0。第二次信号和断隧道注入的证据来自离线验收。 [远端实测](docs/devlog-week5.md) · [验收边界](docs/week5-plan.md)
+
+## Day 4–6 · 按需读取与静态发布
+
+**总览只索引定位详情需要的元数据。** `DashboardStore` 兼容 4 种历史目录布局，自动配对运行、评分和择优产物。105 个真实 Run 的验收扫描用时 167 ms，复测为 232.8 ms。模型补丁用字节偏移索引，单题 Diff 和轨迹打开时才读取。Gold 预测文件跳过，F2P/P2P 只输出计数，让汇总和单题详情共用同一个数据边界。 [DashboardStore](src/harness/dashboard/loader.py) · [扫描实测](docs/devlog-week5.md)
+
+**只读服务和离线导出各自守住展示边界。** 本地 `ThreadingHTTPServer` 默认监听 `127.0.0.1`，只提供 GET/HEAD，HTML 响应带 CSP，校验路由和产物路径以拦截路径穿越。静态导出先在临时目录构建，再原子发布，并转义内嵌 JSON 中的脚本闭合。前端用原生 DOM 和 SVG，0 处 `innerHTML`、0 个外网 CDN。浏览器验收覆盖动态与静态 HTTP 及 `file://`，直接打开文件可看总览和对比矩阵，独立逐题 Diff 与轨迹 JSON 需经本地 HTTP 加载。 [看板服务](src/harness/dashboard/server.py) · [静态导出](src/harness/dashboard/exporter.py) · [前端](src/harness/dashboard/assets/index.html)
+
+## Day 7 · 真实轨迹抽检与导出收口
+
+**归档缺少时间线时，仍可核对其他证据。** 全前缀通过样本有 25 步和 0 个 Explorer 子运行，Preflight 样本有 20 步和 1 个子运行，困难失败样本有 32 步和 1 个子运行，三个轨迹均无解析告警。异构 `fixed` 抽检样本的三个候选均为 Tier 1，Reviewer 选择 2，未早停或回退。该样本有择优记录和所选补丁，归档中缺少独立时间线。 [抽检记录](docs/devlog-week5.md) · [看板加载器](src/harness/dashboard/loader.py)
+
+**静态包完整性要对照清单、明细和页面。** 五组数据的 `diffs` 导出覆盖 50 题，其中 24 题跨组判定有差异，生成 120 份逐 Run 单题明细、72 条轨迹、124 个文件。验收核对了清单、逐题文件、矩阵和 HTML 内嵌数据。全仓归档结果为 253 passed, 36 subtests passed。 [导出与回归记录](docs/devlog-week5.md) · [静态导出](src/harness/dashboard/exporter.py)
+
+## Week 6 · 端到端 CI 自愈与纵深防御
+
+**自动修复只有在独立复验通过后才获得发布资格。** 复用异步沙箱池承接失败事件，从失败提交复现、修复并独立复验，最后用 Draft PR 的 Actions 检验整个闭环。 [执行计划](docs/week6-plan.md) · [阶段开发日志](docs/devlog-week6.md)
+
+## Day 1–4 · CI 自愈的输入、执行与发布门禁
+
+**把日志当作故障数据，生成命令和补丁都要经过约束。** `log_parser.py` 去掉 Actions 时间戳、ANSI 和命令前缀，从 pytest、unittest、Ruff 及通用日志提取失败信号。推断复现目标时为前导连字符加 `./`，再用 `shlex.quote` 引用参数，防止选项和命令注入。传给模型的日志转义 HTML 特殊字符并放入 `<ci_log_data>` 围栏。`guardrails.py` 用严格的 Unified Diff 状态机校验候选，阻止修改工作流、Actions 定义和敏感文件，禁止删测试文件或函数及新增 skip/xfail。 [日志解析](src/harness/ci/log_parser.py) · [补丁护栏](src/harness/ci/guardrails.py)
+
+**让凭证只在需要它的请求和进程中出现。** GitHub 客户端只用标准库，GET 一旦跨 origin 就在该重定向链永久剥离 `Authorization`，POST 一律拒绝重定向。日志归档限制下载和解压大小，防 zip bomb。`CIHealer` 隔离基线、修复、复验、发布四个工作区，`GIT_ASKPASS` 从进程环境取凭证，凭证零落盘。模型交互、轨迹、补丁、报告均纳入脱敏。修复容器内先观察基线失败，过静态护栏后在独立干净容器验证复现与回归，两次容器租约均使用 `--network=none`。 [GitHub 客户端](src/harness/ci/github_client.py) · [CIHealer](src/harness/ci/healer.py)
+
+**在异步修复入口验签并限制积压。** Webhook 只接受单个有效的 `Content-Length`，拒绝 `Transfer-Encoding` 以防请求走私，对原始请求体先做 HMAC-SHA256 验签再解析 JSON。仅接收白名单仓库已完成且失败的工作流事件，忽略 `ci-autofix/*` 避免循环。请求进入有界 `asyncio.Queue` 后才记入有界去重记录，后台 Worker 用 `SandboxPool` 执行。`ci heal` 与 `ci serve` 默认 dry-run，发布需显式开启 `--create-pr`。 [Webhook](src/harness/ci/webhook.py) · [CLI](src/harness/__main__.py) · [Week 6 计划](docs/week6-plan.md)
+
+## Day 5 · 远端 Docker 工作区与 dry-run
+
+**跨主机注入代码时要保留镜像依赖和权限约束。** macOS 控制端的本地目录无法由远端 Docker 直接挂载。`workspace_src` 通过 `docker cp` 把代码注入 `/ci-workspace`，保留镜像 `/testbed` 中的依赖。必要时将归档属主归一化为容器用户的 UID/GID，容器保持 `--cap-drop=ALL`。在 `win-docker` 上用 `deepseek-flash` 演练三类故障，dry-run 3/3 通过，每例 6 步，合计 ¥0.0425，受管容器 0 残留。 [Docker Runtime](src/harness/runtime/docker.py) · [远端演练记录](docs/devlog-week6.md)
+
+## Day 6–7 · 真实 Draft PR 转绿与终态记录
+
+**远端绿色 CI 补足本地复验的证据。** 公开仓库 `Ditbr/ci-autofix-demo` 中，失败 Actions 经 Webhook 触发本地服务，由远端 `win-docker` 复现、修复并独立复验，随后以无 Workflows 写权限的 PAT 推送修复分支并创建 Draft PR。逻辑缺陷、边界回归、多文件接口破坏三个案例的 Draft PR 均转绿，3/3 合计 ¥0.0579。队列和在途数归零，沙箱租约获取与释放均为 6，受管容器 0 残留。 [Demo 闭环记录](docs/devlog-week6.md) · [演练准备](docs/week6-demo-setup.md)
+
+**临时产物和失败状态也需要明确的交付边界。** FIX-055 在 Docker 默认注入 `PYTHONDONTWRITEBYTECODE=1`，并由 `git_diff()` 排除各层级 Python 字节码及 pytest、Ruff、mypy 缓存，避免无 `.gitignore` 的仓库把运行产物带进候选。FIX-056 在指定产物目录时为各返回终态原子写入脱敏的 `report.json`，让复现失败、护栏拒绝和发布出错也可追溯。全仓归档结果为 437 passed, 36 subtests passed。 [FIX-055](docs/devlog-week6.md#fix-055) · [FIX-056](docs/devlog-week6.md#fix-056) · [修复总账](fix.md)
+
+## Week 7 · 运行时安全审计、万文件性能与质量门禁
+
+**收官要同时验收运行时边界、输出稳定性和持续门禁。** 在真实 Docker 环境核对隔离与回收，用可复现的大仓库基准比较优化前后的输出，再将严格类型检查与覆盖率写入 CI。 [执行计划](docs/week7-plan.md) · [阶段开发日志](docs/devlog-week7.md)
+
+## Day 1–2 · 文件边界、进程组与实机安全审计
+
+**在实际执行文件操作的一侧校验解析后的路径。** FIX-057 在容器内校验 Docker `write_file` 的目标与父目录，越界或链式软链接逃逸以 `PermissionError` 拒绝。`list_files` 同样校验请求路径，遍历时过滤外部和损坏软链接，返回排序的工作区相对路径。FIX-058 让本地命令在独立进程组中运行，超时向整组发送 `SIGKILL`，保留退出码 124 和已捕获输出。共用搜索逻辑也过滤外部和损坏软链接。 [FIX-057](docs/devlog-week7.md#fix-057) · [FIX-058](docs/devlog-week7.md#fix-058) · [Docker Runtime](src/harness/runtime/docker.py) · [Local Runtime](src/harness/runtime/local.py) · [搜索](src/harness/runtime/search.py)
+
+**隔离验收要观察越界被阻断后的容器状态。** `win-docker` 用独立容器和合成夹具核对内存与 swap、PID、工作区、网络、超时进程组和权限降级六项边界，超时后仍能导出 diff。正式审计使用 `2g` 内存、Stage 5 复跑使用 `256m`，两档均限 256 PID，均为 6/6 通过、0 容器残留，耗时分别为 44.941s 和 40.244s。这些结果覆盖两档实机配置上的六类检查。 [实机审计记录](docs/devlog-week7.md) · [审计入口](scripts/run_security_stress.py)
+
+## Day 3–4 · 万文件性能基准与输出等价
+
+**减少重复工作时保留原有输出契约。** 工作区列表和搜索遍历按目录复用相对路径前缀，普通文件减少逐项路径解析，只有可安全整文件预筛的正则才跳过无命中文件的逐行匹配。RepoMap 减少冷路径 AST 遍历分配，输出预算不足时提前结束，热路径按内容指纹复用未变文件的符号和引用。JSONL 轨迹复用按行缓冲的追加句柄，写完一行即可读取，发现文件被替换或删除则重新打开。 [工作区列表](src/harness/runtime/local.py) · [搜索](src/harness/runtime/search.py) · [RepoMapper](src/harness/repomap/mapper.py) · [EventStream](src/harness/events/stream.py)
+
+**性能结论以固定输入、冷热口径和输出摘要为准。** macOS、Python 3.12.16 上以种子 42 生成 10,000 个合成 Python 文件，基线与优化各测 5 轮，P95 用线性插值。热查询复用同一 RepoMapper 实例并更换查询词。六条路径输出 SHA-256 100% 一致，表中倍数为同一环境内的优化前后对照。 [性能实测](docs/devlog-week7.md) · [基准口径](docs/week7-plan.md) · [压测脚本](scripts/benchmark_large_repo.py)
+
+| 工作负载 | P50 前 → 后（ms） | P95 前 → 后（ms） | P50 / P95 加速 | 输出 SHA-256 |
+| --- | ---: | ---: | ---: | --- |
+| `workspace_list` | 198.25 → 18.58 | 204.96 → 19.69 | 10.67× / 10.41× | 一致 |
+| `search_code` | 820.22 → 245.23 | 837.14 → 247.39 | 3.34× / 3.38× | 一致 |
+| `repomap_ast` | 205.83 → 24.81 | 207.47 → 25.52 | 8.30× / 8.13× | 一致 |
+| `repomap_ranked_cold` | 2329.52 → 2041.75 | 2377.25 → 2055.78 | 1.14× / 1.16× | 一致 |
+| `repomap_ranked_warm` | 2352.17 → 633.16 | 2385.31 → 640.87 | 3.71× / 3.72× | 一致 |
+| `event_stream_jsonl` | 234.56 → 64.55 | 278.69 → 64.78 | 3.63× / 4.30× | 一致 |
+
+## Day 5–7 · 严格类型、覆盖率与端到端全回归
+
+**把可重复的质量检查接入合并前的 CI。** `mypy --strict` 检查 44 个源文件，0 个错误、0 处 `type: ignore`。新增 17 个合成用例覆盖 Docker exec 输出与超时、搜索脚本和 ACI 编辑拒绝分支。本地 pytest-cov 语句覆盖率 92.71%，本地隔离环境按 CI 同款 `.[dev,repomap]` 复验为 92.68%，均高于 85% 门禁。CI 在 Ruff 后执行严格类型与覆盖率检查，必选运行时依赖保持为 0。 [项目配置](pyproject.toml) · [CI 工作流](.github/workflows/ci.yml) · [质量门禁记录](docs/devlog-week7.md)
+
+**全回归同时检查默认运行路径和按需实机路径。** Stage 5 归档结果为 493 passed, 1 skipped, 36 subtests passed，默认跳过的实机审计另跑 6/6。远端池状态为 `HEALTHY`、受管容器总数为 0。两个归档 Run 的看板导出核对了 44 份实例详情、44 条轨迹和 48 个文件，CLI RepoMap 成功输出符号索引，CI Healer、Webhook 与看板服务的合成回归共 50 项通过。 [Stage 5 验收](docs/week7-plan.md) · [收官记录](docs/devlog-week7.md)
 
 ## 跨周总结
 
@@ -218,13 +301,19 @@
 
 **上下文容量、可见证据与成本一起衡量。** 全前缀保留过去的代码和观察，也让便宜的缓存输入占比提高。语义压缩在长窗口下用一部分精确信息换取空间，适合按触发、缩减和恢复效果检验。RepoMap 与 Explorer 将定位工作限制在有任务证据的范围，子任务可以读同一棵树，主 Agent 保持唯一写入责任。 [阶段开发日志](docs/devlog-week2-3.md) · [ContextManager](src/harness/context/manager.py) · [Explorer](src/harness/agent/explorer.py)
 
-**验证器需要同时观察误杀和假阳性。** 缺少模块或复现时全量弃权会丢掉正确候选，轻量复现和已有模块覆盖偏窄时又会放过半成品。分层保留弱证据候选，用 Reviewer 处理平局，再用官方评分核对实际择优与早停，才能看清三池 Oracle、通过率和采样量分别改善了多少。 [FIX-036](docs/week3-fix.md#fix-036) · [FIX-046](docs/week4-fix.md#fix-046) · [FIX-047](docs/week4-fix.md#fix-047)
+**验证器需要同时观察误杀和假阳性。** 缺少模块或复现时全量弃权会丢掉正确候选，轻量复现和已有模块覆盖偏窄时又会放过半成品。分层保留弱证据候选，先用客观证据排序，再由 Reviewer 处理领先候选的平局。官方独立评分分别核对并集上界、实际择优和早停精确率，归档采样量单独衡量成本。 [FIX-036](docs/week3-fix.md#fix-036) · [FIX-046](docs/week4-fix.md#fix-046) · [FIX-054](docs/week4-fix.md#fix-054)
 
-**零泄露需要覆盖输入、验证与产物。** 主 Agent、地图、Explorer、独立复现和 Reviewer 都依据公开问题、当前工作树或候选自身的证据。官方参考与测试信息留在评分链路。沿任务投影、提示、工具观察、验证缓存和导出文件检查数据来源，才能防止由旧脚本或缓存重新引入评测信息。 [FIX-017](fix.md#fix-017) · [FIX-044](docs/week4-fix.md#fix-044)
+**零泄露需要覆盖输入、验证与产物。** 主 Agent、地图、Explorer、独立复现和 Reviewer 都依据公开问题、当前工作树或候选自身的证据。官方参考与测试信息留在评分链路。沿任务投影、提示、工具观察、验证缓存和导出文件检查数据来源，看板再以跳过 Gold 预测、只展示 F2P/P2P 计数延续同一边界。 [FIX-017](fix.md#fix-017) · [FIX-044](docs/week4-fix.md#fix-044) · [看板加载器](src/harness/dashboard/loader.py)
 
-**同表汇总时保留分母与费用边界。** 下表的成本按统一人民币费率估算。Week 3 以固定 26 题并报去噪结果，Week 4 使用通过离线双对照的独立 50 题集。V0.5 只列归档回放计入的采样费用，复现准备、验证和 Reviewer 费用另计。破折号表示该对照没有统一可比的费用值。 [Week 3 拆因与择优记录](docs/week3-fix.md) · [FIX-048](docs/week4-fix.md#fix-048)
+**并发系统的验收要覆盖获取、取消、恢复与释放。** 配额决定何时发放租约，健康状态决定何时允许启动，取消和停机沿同一租约收口。核对获取与释放计数、错误数和实际容器残留，能同时发现账本失衡和远端清理失败。可续跑的逐题产物及原子写入的终态报告，让中断后的诊断与恢复有同一份依据。 [沙箱池](src/harness/runtime/pool.py) · [Week 5 实测](docs/devlog-week5.md) · [FIX-056](docs/devlog-week6.md#fix-056)
 
-| 阶段与配置 | 关键改动 | 官方通过率 | 去噪 26 题 | 采样费用 | 结论 |
+**外部事件、模型编辑和发布权限需要逐层收紧。** Webhook 验签与白名单约束来源，日志围栏和补丁护栏约束模型输入与改动，工作区、进程和网络隔离约束执行，干净复验和显式发布开关约束外部写入。实机审计还要验证隔离生效后的退出码、可导出性和残留。 [Week 6 开发日志](docs/devlog-week6.md) · [Week 7 安全审计](docs/devlog-week7.md)
+
+**性能改善要和行为一致性一起进验收。** 看板用延迟加载降低首次扫描成本，万文件路径用固定输入、冷热对照和输出摘要验证优化。类型检查、覆盖率与端到端回归分别约束接口、分支覆盖和真实交付链路，便于在后续迭代中复核同一基线。 [Week 5 看板验收](docs/devlog-week5.md) · [Week 7 性能与回归](docs/devlog-week7.md) · [CI 工作流](.github/workflows/ci.yml)
+
+**同表汇总时保留分母与费用边界。** 下表的成本按统一人民币费率估算。Week 3 以固定 26 题并报去噪结果，Week 4 使用通过离线双对照的 50 题集。多池回放只列计入的采样费用，独立复现准备、验证和 Reviewer 费用另计。并集列的是事后覆盖，破折号表示该栏无可比数据。 [Week 3 拆因与择优记录](docs/week3-fix.md) · [FIX-048](docs/week4-fix.md#fix-048) · [Day 6 横评](docs/week4-fix.md#day6-review) · [FIX-054](docs/week4-fix.md#fix-054)
+
+| 阶段与配置 | 关键改动 | 官方通过率或并集覆盖 | 去噪 26 题 | 采样费用 | 结论 |
 | --- | --- | ---: | ---: | ---: | --- |
 | Week 2 V0.1（36 步） | 统一步数基线 | 17/30（56.7%） | 16/26 | ¥4.74 | 同题集消融参考点 |
 | Week 3 Boost | 新 Harness 与 Thinking | 21/30（70.0%） | 20/26 | ¥12.43 | 组合改动清除空补丁和循环 |
@@ -236,3 +325,18 @@
 | Week 4 V0.4 单路 | 加入 Preflight | 44/50（88.0%） | — | ¥16.06 | 主 Agent 搜索减少，仍有 6 题未通过 |
 | Week 4 V0.5 原顺序 | 固定三路 / 早停 | 43/50（86.0%） | — | ¥43.43 / ¥32.08 | 两轨通过集合一致 |
 | Week 4 V0.5 Preflight 置首 | 归档早停回放 | 44/50（88.0%） | — | ¥32.08 | 计入 100/150 次采样，仍有早停假阳性 |
+| Week 4 Day 6 DeepSeek V0.3 | 同 Harness 全前缀 | 41/50（82.0%） | — | ¥14.56 | 缓存 95.8%，复用单路基线 |
+| Week 4 Day 6 GLM V0.3 | 同 Harness 全前缀 | 38/50（76.0%） | — | ¥17.57 | 缓存 93.2% |
+| Week 4 Day 6 Qwen V0.3 | 网关修复后正式重跑 | 35/50（70.0%） | — | ¥47.99 | 缓存 45.0%，修复前 31/50 |
+| Week 4 Day 6 DeepSeek V0.4 | Preflight 对照 | 44/50（88.0%） | — | ¥16.06 | 缓存 95.3%，复用单路对照 |
+| Week 4 Day 6 通过并集 | 同 V0.3 三模型 / 换入 DeepSeek V0.4 / 历史累计 | 46/50（92.0%） / 47/50（94.0%） / 48/50（96.0%） | — | — | 分别对应三个候选集合的事后覆盖 |
+| Week 4 Day 6–7 异构三池 `fixed` | Preflight 置首，排序修复前归档回放 | 42/50（84.0%） | — | ¥81.61 | 150/150 次采样，相对 V0.4 新过 1 题、丢 3 题 |
+| Week 4 Day 6–7 异构三池 `early` | 同三池及顺序，排序修复前归档回放 | 44/50（88.0%） | — | ¥50.53 | 101/150 次采样，省 38.1%，早停精确率 92.0% |
+
+**工程验收同时记录主链路结果和终态。** Week 5–7 的里程碑用远端实测、可核对产物和全仓回归记录各阶段达成的范围。 [Week 5 验收](docs/devlog-week5.md) · [Week 6 验收](docs/devlog-week6.md) · [Week 7 验收](docs/devlog-week7.md)
+
+| 周次 | 工程里程碑 | 关键实测 | 全仓回归 |
+| --- | --- | --- | --- |
+| Week 5 | 异步租约池、停机回收、零构建看板 | 6 任务并发峰值 3、单仓峰值 1，停机 0 残留。扫描 105 Run，50 题静态导出共 124 文件 | 253 passed, 36 subtests passed |
+| Week 6 | Webhook 到 Draft PR 的独立复验与发布 | 远端 dry-run 3/3，¥0.0425。真实 Draft PR 转绿 3/3，¥0.0579。两轮均 0 容器残留 | 437 passed, 36 subtests passed |
+| Week 7 | 实机安全审计、万文件性能、CI 双门禁 | 两档 6/6、0 残留。六条路径输出摘要一致。mypy 44 文件零错误，覆盖率 92.71% / 92.68%，门禁 85% | 493 passed, 1 skipped, 36 subtests passed |
