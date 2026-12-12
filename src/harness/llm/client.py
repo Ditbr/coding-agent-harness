@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import random
+import socket
 import threading
 import time
 import urllib.error
@@ -15,7 +16,8 @@ from collections import deque
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 from harness.config import LLMConfig, redact_api_keys
 from harness.events.schema import TokenUsage, ToolCallRequest
@@ -23,6 +25,34 @@ from harness.events.schema import TokenUsage, ToolCallRequest
 _BUDGET_EXHAUSTED_MARKERS = (
     "budget has been exceeded", "exceededbudget", "insufficient_quota", "quota exceeded", "max budget",
 )
+
+
+def is_loopback_url(url: str) -> bool:
+    parts = urlsplit(url)
+    return (parts.scheme in ("http", "https") and parts.username is None
+            and parts.hostname in ("127.0.0.1", "localhost", "::1"))
+
+
+class RequestBudget(Protocol):
+    def reserve(self, estimated_usd: float) -> str: ...
+    def settle(self, request_id: str, actual_usd: float) -> None: ...
+    def release(self, request_id: str) -> None: ...
+
+
+def estimate_request_cost(
+    config: LLMConfig, body: bytes, message_count: int, tool_count: int, max_tokens: int,
+) -> float:
+    # Allow a token per serialized byte plus space for provider chat/tool framing.
+    prompt_tokens = len(body) + 64 * (1 + message_count + tool_count)
+    input_rate = max(config.input_cost_per_1m_usd, config.cached_input_cost_per_1m_usd)
+    return (prompt_tokens * input_rate + max_tokens * config.output_cost_per_1m_usd) / 1_000_000
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str,
+    ) -> None:
+        return None
 
 
 @dataclass(slots=True)
@@ -111,12 +141,15 @@ class _PinnedLLMClient(LLMClient):
 class OpenAICompatibleClient(LLMClient):
     """Zero-dependency client targeting OpenAI, DeepSeek, Qwen, or a custom LLM Gateway."""
 
-    def __init__(self, config: LLMConfig, rpm_limit: int | None = None) -> None:
+    def __init__(
+        self, config: LLMConfig, rpm_limit: int | None = None, *, budget: RequestBudget | None = None,
+    ) -> None:
         self.config = config
         if rpm_limit is None:
             rpm_limit = int(os.getenv("LLM_RPM_LIMIT", "0") or "0")
         initial_rpm = max(0, rpm_limit)
         self._api_keys = config.resolved_api_keys()
+        self._budget = budget
         self._key_states = [_KeySlot(key, initial_rpm) for key in self._api_keys or ("",)]
         self._rate_condition = threading.Condition()
 
@@ -247,39 +280,65 @@ class OpenAICompatibleClient(LLMClient):
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None,
         thinking: str, max_tokens: int, pinned: _PinnedLLMClient | None = None,
     ) -> LLMResponse:
-        url = self.config.base_url.rstrip("/") + "/chat/completions"
+        loopback = is_loopback_url(self.config.base_url)
+        if not self._api_keys and not loopback:
+            raise ValueError("LLM_API_KEY is required for a non-loopback LLM endpoint")
+        parts = urlsplit(self.config.base_url)
+        url = parts._replace(path=parts.path.rstrip("/") + "/chat/completions").geturl()
+        budget = self._budget
+        send = (urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect()).open
+                if loopback or budget is not None else urllib.request.urlopen)
         if thinking == "enabled":
             max_tokens = max(max_tokens, 16384)
         payload: dict[str, Any] = {
             "model": self.config.model,
             "messages": messages,
-            "temperature": self.config.temperature,
-            "max_tokens": max_tokens,
         }
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
-        if thinking:
-            payload["thinking"] = {"type": thinking}
+        if parts.hostname == "api.openai.com" and self.config.model.startswith("gpt-5.4-mini"):
+            payload["max_completion_tokens"] = max_tokens
+            if thinking:
+                payload["reasoning_effort"] = "low" if thinking == "enabled" else "none"
+        else:
+            payload["temperature"] = self.config.temperature
+            payload["max_tokens"] = max_tokens
+            if thinking:
+                payload["thinking"] = {"type": thinking}
 
         body = json.dumps(payload).encode("utf-8")
+        estimate = estimate_request_cost(self.config, body, len(messages), len(tools or ()), max_tokens)
         max_attempts = max(self.config.max_retries, 1)
         rate_limit_max_attempts = max(max_attempts, len(self._key_states), 6)
         attempt = 0
         while True:
             slot = self._wait_for_rate_slot(pinned)
             is_rate_limit = False
+            request_id = ""
             try:
                 attempt += 1
                 start_ts = time.monotonic()
-                headers = {"Content-Type": "application/json", "Authorization": f"Bearer {slot.api_key}"}
+                headers = {"Content-Type": "application/json"}
+                if slot.api_key:
+                    headers["Authorization"] = f"Bearer {slot.api_key}"
                 req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-                with urllib.request.urlopen(req, timeout=self.config.timeout_seconds) as resp:
+                if budget is not None:
+                    request_id = budget.reserve(estimate)
+                with send(req, timeout=self.config.timeout_seconds) as resp:
                     self._note_response_rate_limit(slot, getattr(resp, "headers", None))
                     data = json.loads(resp.read().decode("utf-8"))
                 latency_ms = int((time.monotonic() - start_ts) * 1000)
-                return self._parse_response(data, latency_ms)
+                result = self._parse_response(data, latency_ms)
+                usage = data.get("usage")
+                if budget is not None and (estimate == 0 or (
+                    isinstance(usage, dict) and {"prompt_tokens", "completion_tokens"} <= usage.keys()
+                )):
+                    budget.settle(request_id, result.usage.cost_usd)
+                return result
             except urllib.error.HTTPError as exc:
+                if budget is not None and request_id and 300 <= exc.code < 500 and exc.code != 408:
+                    budget.release(request_id)
                 self._note_response_rate_limit(slot, exc.headers)
                 response_body = ""
                 try:
@@ -309,6 +368,9 @@ class OpenAICompatibleClient(LLMClient):
                     with self._rate_condition:
                         slot.cooldown_until = max(slot.cooldown_until, time.monotonic() + retry_delay)
             except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
+                reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+                if budget is not None and request_id and isinstance(reason, (socket.gaierror, ConnectionRefusedError)):
+                    budget.release(request_id)
                 detail = redact_api_keys(str(exc), self._api_keys)
             except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
                 detail = redact_api_keys(str(exc), self._api_keys)

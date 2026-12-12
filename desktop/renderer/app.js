@@ -53,6 +53,7 @@ function createWorkspaceState() {
     pendingCancels: new Set(),
     terminal: { status: { cwd: "", running: false }, history: [], index: 0, draft: "" },
     git: null, gitRequest: 0, gitChecking: false, gitError: false,
+    budget: null, approvals: [], approvalLoading: false,
   };
 }
 
@@ -178,6 +179,229 @@ function translated(tag, key, className) {
   return node;
 }
 
+const markdownFence = /^\s*(`{3,}|~{3,})\s*([^\s`~]*).*$/;
+const markdownHeading = /^(#{1,6})\s+(.*)$/;
+const markdownRule = /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/;
+const markdownQuote = /^\s*>\s?/;
+const markdownBullet = /^\s*[-*+]\s+(.*)$/;
+const markdownOrdered = /^\s*\d+[.)]\s+(.*)$/;
+const markdownDelimiter = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
+const markdownInline = /(`+)([^`]+?)\1|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*|~~([^~\n]+)~~|\[([^\]\n]*)\]\(([^)\s]+)\)/g;
+const markdownClosingFences = { "`": /^\s*`{3,}\s*$/, "~": /^\s*~{3,}\s*$/ };
+
+function markdownTableStart(lines, index) {
+  return lines[index].includes("|") && lines[index + 1]?.includes("|") && markdownDelimiter.test(lines[index + 1]);
+}
+
+function markdownBlockKind(lines, index) {
+  const line = lines[index];
+  if (!line.trim()) return "blank";
+  if (markdownFence.test(line)) return "fence";
+  if (markdownHeading.test(line)) return "heading";
+  if (markdownRule.test(line)) return "rule";
+  if (markdownQuote.test(line)) return "quote";
+  if (markdownTableStart(lines, index)) return "table";
+  if (markdownBullet.test(line) || markdownOrdered.test(line)) return "list";
+  return "paragraph";
+}
+
+function splitMarkdownRow(line) {
+  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(cell => cell.trim());
+}
+
+// Only http(s) links become anchors; every other scheme stays visible as plain text.
+function safeMarkdownUrl(url) {
+  return /^https?:\/\/[^\s<>"']+$/i.test(url);
+}
+
+function appendMarkdownInline(parent, text) {
+  let cursor = 0;
+  for (const match of text.matchAll(markdownInline)) {
+    if (match.index > cursor) parent.append(document.createTextNode(text.slice(cursor, match.index)));
+    if (match[2] !== undefined) {
+      parent.append(element("code", match[2], "md-inline-code"));
+    } else if (match[3] !== undefined) {
+      const strong = element("strong");
+      appendMarkdownInline(strong, match[3]);
+      parent.append(strong);
+    } else if (match[4] !== undefined) {
+      const emphasis = element("em");
+      appendMarkdownInline(emphasis, match[4]);
+      parent.append(emphasis);
+    } else if (match[5] !== undefined) {
+      const deleted = element("del");
+      appendMarkdownInline(deleted, match[5]);
+      parent.append(deleted);
+    } else if (safeMarkdownUrl(match[7])) {
+      const link = element("a", null, "md-link");
+      link.setAttribute("href", match[7]);
+      link.setAttribute("target", "_blank");
+      link.setAttribute("rel", "noopener noreferrer");
+      appendMarkdownInline(link, match[6] || match[7]);
+      parent.append(link);
+    } else {
+      parent.append(document.createTextNode(match[0]));
+    }
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < text.length) parent.append(document.createTextNode(text.slice(cursor)));
+}
+
+async function copyMarkdownCode(button, code) {
+  try {
+    await desktop.copyText(code);
+    button.textContent = t("mdCopied");
+  } catch {
+    // The button keeps offering a retry when the clipboard is unavailable.
+  }
+}
+
+function markdownCodeBlock(language, code) {
+  const block = element("div", null, "md-code");
+  const head = element("div", null, "md-code-head");
+  const copy = translated("button", "mdCopy", "md-code-copy");
+  copy.type = "button";
+  copy.addEventListener("click", () => { void copyMarkdownCode(copy, code); });
+  head.append(element("span", language || t("mdCode"), "md-code-lang"), copy);
+  const pre = element("pre", null, "md-code-pre");
+  pre.append(element("code", code, "md-code-text"));
+  block.append(head, pre);
+  return block;
+}
+
+function markdownTable(header, rows) {
+  const wrap = element("div", null, "md-table-wrap");
+  const table = element("table", null, "md-table");
+  const head = element("thead");
+  const headRow = element("tr");
+  for (const cell of header) {
+    const th = element("th");
+    th.setAttribute("scope", "col");
+    appendMarkdownInline(th, cell);
+    headRow.append(th);
+  }
+  const body = element("tbody");
+  for (const values of rows) {
+    const row = element("tr");
+    for (const cell of values) {
+      const td = element("td");
+      appendMarkdownInline(td, cell);
+      row.append(td);
+    }
+    body.append(row);
+  }
+  head.append(headRow);
+  table.append(head, body);
+  wrap.append(table);
+  return wrap;
+}
+
+function appendMarkdownBlocks(parent, lines) {
+  let index = 0;
+  while (index < lines.length) {
+    const kind = markdownBlockKind(lines, index);
+    const line = lines[index];
+    if (kind === "fence") {
+      const [, marker, language] = markdownFence.exec(line);
+      const code = [];
+      const closing = markdownClosingFences[marker[0]];
+      index += 1;
+      while (index < lines.length && !closing.test(lines[index])) {
+        code.push(lines[index]);
+        index += 1;
+      }
+      index += 1;
+      parent.append(markdownCodeBlock(language, code.join("\n")));
+    } else if (kind === "heading") {
+      const [, hashes, text] = markdownHeading.exec(line);
+      const heading = element("h" + hashes.length);
+      appendMarkdownInline(heading, text.trim());
+      parent.append(heading);
+      index += 1;
+    } else if (kind === "rule") {
+      parent.append(element("hr"));
+      index += 1;
+    } else if (kind === "quote") {
+      const quoted = [];
+      while (index < lines.length && markdownQuote.test(lines[index])) {
+        quoted.push(lines[index].replace(markdownQuote, ""));
+        index += 1;
+      }
+      const blockquote = element("blockquote");
+      appendMarkdownBlocks(blockquote, quoted);
+      parent.append(blockquote);
+    } else if (kind === "table") {
+      const header = splitMarkdownRow(line);
+      const rows = [];
+      index += 2;
+      while (index < lines.length && lines[index].trim() && lines[index].includes("|")) {
+        rows.push(splitMarkdownRow(lines[index]));
+        index += 1;
+      }
+      parent.append(markdownTable(header, rows));
+    } else if (kind === "list") {
+      const ordered = markdownOrdered.test(line);
+      const pattern = ordered ? markdownOrdered : markdownBullet;
+      const list = element(ordered ? "ol" : "ul");
+      while (index < lines.length && pattern.test(lines[index])) {
+        const item = element("li");
+        appendMarkdownInline(item, pattern.exec(lines[index])[1].trim());
+        list.append(item);
+        index += 1;
+      }
+      parent.append(list);
+    } else if (kind === "blank") {
+      index += 1;
+    } else {
+      const paragraph = element("p");
+      let first = true;
+      while (index < lines.length && markdownBlockKind(lines, index) === "paragraph") {
+        if (!first) paragraph.append(element("br"));
+        appendMarkdownInline(paragraph, lines[index].trim());
+        first = false;
+        index += 1;
+      }
+      parent.append(paragraph);
+    }
+  }
+}
+
+function renderMarkdown(source) {
+  const body = element("div", null, "md-body");
+  appendMarkdownBlocks(body, String(source ?? "").replace(/\r\n?/g, "\n").split("\n"));
+  return body;
+}
+
+function createMarkdownBlock(text) {
+  const block = element("div", null, "md-block");
+  const toolbar = element("div", null, "md-toolbar");
+  const modes = element("div", null, "segmented md-toggle");
+  modes.setAttribute("role", "group");
+  modes.dataset.i18nAria = "mdViewMode";
+  modes.setAttribute("aria-label", t("mdViewMode"));
+  const preview = translated("button", "mdPreview");
+  preview.type = "button";
+  preview.dataset.mdView = "preview";
+  const raw = translated("button", "mdRaw");
+  raw.type = "button";
+  raw.dataset.mdView = "raw";
+  modes.append(preview, raw);
+  toolbar.append(modes);
+  const body = renderMarkdown(text);
+  const source = element("pre", String(text ?? ""), "md-raw");
+  const show = mode => {
+    body.hidden = mode !== "preview";
+    source.hidden = mode !== "raw";
+    preview.setAttribute("aria-pressed", String(mode === "preview"));
+    raw.setAttribute("aria-pressed", String(mode === "raw"));
+  };
+  preview.addEventListener("click", () => show("preview"));
+  raw.addEventListener("click", () => show("raw"));
+  show("preview");
+  block.append(toolbar, body, source);
+  return block;
+}
+
 function renderMessage(id) {
   const node = byId(id);
   const state = messages.get(id);
@@ -217,6 +441,7 @@ async function api(route, { data, cursor, signal = workspaceRequests.signal, tok
   if (!response.ok) {
     const detail = await response.json().catch(() => null);
     const error = new Error(t("requestFailed", { status: response.status }));
+    error.status = response.status;
     error.detail = typeof detail?.error === "string" ? detail.error : undefined;
     throw error;
   }
@@ -339,12 +564,13 @@ function renderThreadHeader() {
   const complete = Boolean(job && !active(job));
   summary.hidden = !complete;
   if (complete) {
-    byId("summary-text").textContent = job.summary === "Solve cancelled"
-      ? t("runCancelled") : job.summary || t(statusKey(job.status));
+    const text = job.summary === "Solve cancelled" ? t("runCancelled") : job.summary || t(statusKey(job.status));
+    byId("summary-text").replaceChildren(createMarkdownBlock(text));
     const errors = [...new Set(job.errors ?? [])];
     byId("summary-errors").hidden = !errors.length;
     byId("summary-errors").textContent = errors.join("\n");
   }
+  renderRollback();
 }
 
 function updateSnapshot(view, snapshot) {
@@ -423,6 +649,14 @@ function bindStepControls() {
 
 function appendEvent(view, event) {
   const type = event.event_type;
+  if (type === "approval_required") {
+    noteApproval(event.payload);
+    return;
+  }
+  if (type === "approval_resolved") {
+    resolveApproval(event.payload);
+    return;
+  }
   if (thread !== view || type === "task_started" || type === "task_finished") return;
   const scope = type.startsWith("explorer_");
   const kind = type.replace(/^explorer_(?=llm_response|action|observation)/, "");
@@ -474,7 +708,7 @@ function appendEvent(view, event) {
   }
 
   if (kind === "action") {
-    if (data.thought) card.body.append(element("pre", data.thought));
+    if (data.thought) card.body.append(createMarkdownBlock(data.thought));
     card.body.append(translated("h3", "toolArgs"), element("pre", JSON.stringify(data.args ?? data.arguments ?? {}, null, 2)));
   } else if (kind === "observation") {
     const status = translated("h3", "toolOutput");
@@ -488,7 +722,7 @@ function appendEvent(view, event) {
     }
   } else if (kind === "llm_response") {
     const names = data.tool_calls?.map(call => call.name).filter(Boolean).join(", ");
-    if (data.content) card.body.append(element("pre", data.content));
+    if (data.content) card.body.append(createMarkdownBlock(data.content));
     if (names) {
       const calls = element("p", t("toolCalls", { names }), "muted");
       calls.dataset.calls = names;
@@ -496,7 +730,8 @@ function appendEvent(view, event) {
     }
     if (!data.content && !names && data.finish_reason) card.body.append(element("pre", data.finish_reason));
   } else {
-    card.body.append(element("pre", data.message ?? data.summary ?? JSON.stringify(data, null, 2)));
+    const text = data.message ?? data.summary;
+    card.body.append(text ? createMarkdownBlock(text) : element("pre", JSON.stringify(data, null, 2)));
   }
   if (isError) card.node.dataset.tone = "bad";
   const key = card.node.dataset.tone === "bad" ? "resultError"
@@ -711,6 +946,11 @@ const settingsGroups = [
     ["pipefail", "checkbox"],
     ["docker_context", "text", { placeholderKey: "dockerContextPlaceholder" }],
   ]],
+  ["budget-fields", "harness", [
+    ["daily_max_cost_usd", "number", { min: 0, step: "any", nullable: true }],
+    ["monthly_max_cost_usd", "number", { min: 0, step: "any", nullable: true }],
+    ["require_command_approval", "checkbox"],
+  ]],
 ];
 const settingsInputs = new Map();
 let settings;
@@ -736,7 +976,7 @@ function buildSettings() {
       } else {
         input.type = type;
         input.spellcheck = false;
-        input.required = options.required || type === "number";
+        input.required = options.required || (type === "number" && !options.nullable);
         if (options.inputMode) input.inputMode = options.inputMode;
         for (const name of ["min", "max", "step", "list"]) {
           if (options[name] !== undefined) input.setAttribute(name, options[name]);
@@ -746,7 +986,7 @@ function buildSettings() {
       if (type === "checkbox") label.append(input, caption);
       else label.append(caption, input);
       byId(id).append(label);
-      settingsInputs.set(section + "." + key, { section, key, input });
+      settingsInputs.set(section + "." + key, { section, key, input, nullable: Boolean(options.nullable) });
     }
   }
 }
@@ -840,6 +1080,8 @@ function applySettings(snapshot) {
   setClear("clear-key", "api-key", false);
   setClear("clear-keys", "api-keys", false);
   syncComposer(Boolean(previous || workspace.view?.composer), previous);
+  selectedProvider = null;
+  renderProviderPresets();
   updateGateway();
 }
 
@@ -859,6 +1101,8 @@ async function loadSettings() {
     if (generation !== settingsGeneration) return;
     applySettings(snapshot);
     message("settings-message");
+    void refreshCredentialsStatus();
+    maybeOpenOnboarding();
   } catch (error) {
     if (generation === settingsGeneration) problem("settings-message", "settingsFailed", error);
   } finally {
@@ -872,8 +1116,9 @@ async function loadSettings() {
 
 function readSettingsUpdate() {
   const updates = {};
-  for (const { section, key, input } of settingsInputs.values()) {
+  for (const { section, key, input, nullable } of settingsInputs.values()) {
     const value = input.type === "checkbox" ? input.checked
+      : nullable && input.value.trim() === "" ? null
       : input.type === "number" ? input.valueAsNumber : input.value.trim();
     if (value !== settings[section][key]) (updates[section] ??= {})[key] = value;
   }
@@ -913,22 +1158,30 @@ function clearProbe() {
 }
 
 async function saveSettings(reset = false) {
-  if (!settings || settingsBusy || settingsLoading) return;
+  if (!settings || settingsBusy || settingsLoading) return false;
   const data = reset ? { reset: true } : readSettingsUpdate();
+  const credentials = reset ? null : credentialsChange(data);
+  const secure = Boolean(credentials) && Boolean(desktop?.saveCredentials);
   const generation = settingsGeneration;
   settingsBusy = true;
   editSettingsControls();
   message("settings-message", "saving");
   try {
-    const snapshot = await jsonApi("settings", { data, signal: workspace.requests.signal });
-    if (generation !== settingsGeneration) return;
+    const snapshot = await jsonApi("settings", {
+      data: secure ? stripCredentials(data) : data, signal: workspace.requests.signal,
+    });
+    if (generation !== settingsGeneration) return false;
     gatewayProbe = undefined;
     clearProbe();
     applySettings(snapshot);
     loadedPool = false;
+    if (!secure) void refreshCredentialsStatus();
+    else if (!(await applyCredentials(credentials))) return false;
     message("settings-message", reset ? "resetDone" : "saved");
+    return true;
   } catch (error) {
     if (generation === settingsGeneration) problem("settings-message", "saveFailed", error);
+    return false;
   } finally {
     settingsBusy = false;
     if (generation !== settingsGeneration) await loadSettings();
@@ -976,6 +1229,503 @@ async function testConnection() {
     }
     editSettingsControls();
   }
+}
+
+const onboardingStorageKey = "harness.desktop.onboarding";
+const presetRateFields = ["input_cost_per_1m_cny", "cached_input_cost_per_1m_cny", "output_cost_per_1m_cny"];
+let selectedProvider = null;
+let credentialsStatus = null;
+let rollbackBusy = false;
+let approvalBusy = false;
+let approvalShownId = null;
+let onboardingOpen = false;
+let onboardingStep = 1;
+let onboardingBusy = false;
+let onboardingDraft = { provider: null, base_url: "", requires_api_key: true };
+
+function usd(value) {
+  return new Intl.NumberFormat(getLang(), {
+    style: "currency", currency: "USD", currencyDisplay: "narrowSymbol",
+    minimumFractionDigits: 2, maximumFractionDigits: 4,
+  }).format(Number.isFinite(value) ? value : 0);
+}
+
+function providerPresets() {
+  return Array.isArray(settings?.provider_presets) ? settings.provider_presets : [];
+}
+
+function presetModel(preset, modelId) {
+  const models = Array.isArray(preset?.models) ? preset.models : [];
+  return models.find(item => item.id === modelId) ?? models[0] ?? null;
+}
+
+function applyPreset(preset, modelId) {
+  if (!preset) return;
+  const model = presetModel(preset, modelId);
+  getSetting("llm", "base_url").value = preset.base_url ?? "";
+  if (model) {
+    getSetting("llm", "model").value = model.id;
+    for (const field of presetRateFields) getSetting("llm", field).value = model[field] ?? "";
+  }
+  clearProbe();
+}
+
+function renderProviderNote() {
+  const note = byId("provider-note");
+  const lines = [];
+  if (selectedProvider) {
+    if (selectedProvider.requires_api_key === false) lines.push(t("providerNoKey"));
+    const model = presetModel(selectedProvider, getSetting("llm", "model").value.trim());
+    if (model) {
+      lines.push(t("providerRates", {
+        input: model.input_cost_per_1m_usd ?? 0,
+        cached: model.cached_input_cost_per_1m_usd ?? 0,
+        output: model.output_cost_per_1m_usd ?? 0,
+      }));
+    }
+    if (selectedProvider.pricing_date) lines.push(t("providerPricing", { date: selectedProvider.pricing_date }));
+  }
+  note.textContent = lines.join("\n");
+  note.hidden = !lines.length;
+}
+
+function renderProviderPresets() {
+  const nodes = document.createDocumentFragment();
+  for (const preset of providerPresets()) {
+    const button = element("button", preset.label ?? preset.id);
+    button.type = "button";
+    button.dataset.provider = preset.id;
+    button.setAttribute("aria-pressed", String(selectedProvider?.id === preset.id));
+    button.addEventListener("click", () => selectProvider(preset));
+    nodes.append(button);
+  }
+  byId("provider-presets").replaceChildren(nodes);
+  const models = document.createDocumentFragment();
+  for (const model of selectedProvider?.models ?? []) {
+    const button = element("button", model.id);
+    button.type = "button";
+    button.dataset.model = model.id;
+    button.addEventListener("click", () => selectProviderModel(model.id));
+    models.append(button);
+  }
+  byId("provider-models").replaceChildren(models);
+  renderProviderNote();
+}
+
+function selectProvider(preset) {
+  selectedProvider = preset;
+  applyPreset(preset, getSetting("llm", "model").value.trim());
+  renderProviderPresets();
+  void refreshCredentialsStatus();
+}
+
+function selectProviderModel(modelId) {
+  applyPreset(selectedProvider, modelId);
+  renderProviderPresets();
+}
+
+function credentialsBaseUrl() {
+  const value = getSetting("llm", "base_url").value.trim();
+  return /^https?:\/\/[^\s/?#]+/i.test(value) ? value : "";
+}
+
+async function refreshCredentialsStatus() {
+  const baseUrl = desktop?.getCredentialsStatus && session?.token ? credentialsBaseUrl() : "";
+  if (!baseUrl) {
+    credentialsStatus = null;
+    renderKeychain();
+    return;
+  }
+  try {
+    credentialsStatus = await desktop.getCredentialsStatus({ base_url: baseUrl });
+  } catch {
+    credentialsStatus = null;
+  }
+  renderKeychain();
+}
+
+function renderKeychain() {
+  const storage = credentialsStatus?.storage;
+  const key = !desktop?.getCredentialsStatus || !storage ? "keychainUnavailable"
+    : storage === "keychain" ? "keychainEncrypted" : "keychainMemory";
+  const badge = byId("keychain-badge");
+  badge.textContent = t(key);
+  badge.dataset.tone = key === "keychainEncrypted" ? "good" : key === "keychainMemory" ? "warm" : "";
+  byId("keychain-detail").textContent = credentialsStatus
+    ? t(credentialsStatus.configured ? "keychainDetail" : "keychainNone", { count: credentialsStatus.api_key_count ?? 0 })
+    : "";
+}
+
+function credentialsChange(data) {
+  const llm = data.llm;
+  if (!llm) return null;
+  const baseUrl = typeof llm.base_url === "string" ? llm.base_url : settings.llm.base_url;
+  if (llm.clear_api_key || llm.clear_api_keys) return { baseUrl, clear: true };
+  const apiKey = llm.api_key ?? "";
+  const apiKeys = llm.api_keys ?? "";
+  return apiKey || apiKeys ? { baseUrl, apiKey, apiKeys } : null;
+}
+
+function stripCredentials(data) {
+  const { api_key, api_keys, clear_api_key, clear_api_keys, ...llm } = data.llm;
+  return { ...data, llm };
+}
+
+async function applyCredentials(change) {
+  try {
+    credentialsStatus = change.clear
+      ? await desktop.clearCredentials({ base_url: change.baseUrl })
+      : await desktop.saveCredentials({ base_url: change.baseUrl, api_key: change.apiKey, api_keys: change.apiKeys });
+    renderKeychain();
+    return true;
+  } catch (error) {
+    problem("settings-message", "credentialsFailed", error);
+    return false;
+  }
+}
+
+function renderBudget() {
+  const summary = byId("budget-summary");
+  const budget = workspace.budget;
+  summary.hidden = !budget;
+  summary.replaceChildren();
+  if (!budget) return;
+  for (const [label, spent, reserved, limit] of [
+    ["budgetDaily", budget.daily_spent_usd, budget.daily_reserved_usd, budget.daily_limit_usd],
+    ["budgetMonthly", budget.monthly_spent_usd, budget.monthly_reserved_usd, budget.monthly_limit_usd],
+  ]) {
+    const row = element("div");
+    row.append(element("dt", t(label)));
+    row.append(element("dd", t("budgetUsage", {
+      spent: usd(spent), reserved: usd(reserved),
+      limit: limit == null ? t("budgetNoLimit") : usd(limit),
+    })));
+    summary.append(row);
+  }
+}
+
+function approvalEntries() {
+  const entries = [];
+  for (const { id, token } of session?.workspaces ?? []) {
+    for (const approval of workspaceStates.get(id)?.approvals ?? []) entries.push({ approval, workspaceId: id, token });
+  }
+  return entries;
+}
+
+function removeApproval(workspaceId, approvalId) {
+  const state = workspaceStates.get(workspaceId);
+  if (state) state.approvals = state.approvals.filter(item => item.id !== approvalId);
+}
+
+async function refreshApprovals(state = workspace, token = session?.token) {
+  if (!token || state.approvalLoading) return;
+  const signal = state.requests.signal;
+  state.approvalLoading = true;
+  try {
+    const result = await jsonApi("approvals", { token, signal });
+    if (signal.aborted) return;
+    state.approvals = Array.isArray(result?.approvals) ? result.approvals : [];
+    renderApproval();
+  } catch {
+    // Polling stays best effort so a transient failure keeps the last known approvals.
+  } finally {
+    state.approvalLoading = false;
+  }
+}
+
+function refreshAllApprovals() {
+  for (const { id, token } of session?.workspaces ?? []) {
+    const state = workspaceStates.get(id);
+    if (state) void refreshApprovals(state, token);
+  }
+}
+
+function noteApproval(details) {
+  if (!details?.id || workspace.approvals.some(item => item.id === details.id)) return;
+  workspace.approvals = [...workspace.approvals, details];
+  renderApproval();
+}
+
+function resolveApproval(payload) {
+  if (!payload?.id) return;
+  for (const { id } of session?.workspaces ?? []) removeApproval(id, payload.id);
+  renderApproval();
+}
+
+function renderApproval() {
+  const modal = byId("approval");
+  const entry = approvalEntries()[0];
+  modal.hidden = !entry;
+  if (!entry) {
+    approvalShownId = null;
+    renderMessage("approval-message");
+    return;
+  }
+  const { approval } = entry;
+  byId("approval-source").textContent = t(approval.source === "solve" ? "approvalSourceSolve" : "approvalSourceTerminal");
+  byId("approval-reason").textContent = approval.reason ?? "";
+  byId("approval-cwd").textContent = approval.cwd ?? "";
+  byId("approval-command").textContent = approval.command ?? "";
+  byId("approval-expires").textContent = approval.expires_at
+    ? t("approvalExpires", { time: new Date(approval.expires_at).toLocaleString(getLang()) }) : "";
+  for (const id of ["approval-deny", "approval-allow"]) byId(id).disabled = approvalBusy;
+  if (approvalShownId !== approval.id) {
+    approvalShownId = approval.id;
+    byId("approval-deny").focus();
+  }
+  renderMessage("approval-message");
+}
+
+async function decideApproval(decision) {
+  const entry = approvalEntries()[0];
+  if (!entry || approvalBusy) return;
+  const { approval, workspaceId, token } = entry;
+  const signal = workspaceStates.get(workspaceId).requests.signal;
+  approvalBusy = true;
+  message("approval-message", "approvalSubmitting");
+  renderApproval();
+  try {
+    await jsonApi("approvals/" + encodeURIComponent(approval.id) + "/decision", { data: { decision }, token, signal });
+    removeApproval(workspaceId, approval.id);
+    message("approval-message");
+  } catch (error) {
+    if (!signal.aborted) problem("approval-message", "approvalFailed", error);
+  } finally {
+    approvalBusy = false;
+    renderApproval();
+  }
+}
+
+function renderRollback() {
+  const button = byId("rollback-job");
+  const job = thread?.snapshot;
+  button.hidden = !job;
+  button.disabled = !job?.rollback_available || restrictedWorkspace() || rollbackBusy;
+  button.title = job && !job.rollback_available ? (job.rollback_reason || t("rollbackUnavailable")) : "";
+}
+
+async function rollbackJob() {
+  const job = thread?.snapshot;
+  const state = workspace;
+  const signal = state.requests.signal;
+  const token = session?.token;
+  if (!job || !token || rollbackBusy || !job.rollback_available || restrictedWorkspace()) return;
+  rollbackBusy = true;
+  message("rollback-message", "rollbackRunning");
+  renderRollback();
+  try {
+    const snapshot = await jsonApi(jobRoute(job) + "/rollback", { data: {}, token, signal });
+    if (signal.aborted) return;
+    if (thread?.snapshot.job_id === job.job_id) updateSnapshot(thread, snapshot);
+    message("rollback-message", "rollbackDone");
+    void refreshJobs(state, token);
+  } catch (error) {
+    if (signal.aborted) return;
+    if (error.status === 409) {
+      message("rollback-message", "rollbackConflict", { error: true, detail: error.detail });
+      if (thread?.snapshot.job_id === job.job_id) scheduleSnapshot(thread, 0);
+    } else problem("rollback-message", "rollbackFailed", error);
+  } finally {
+    rollbackBusy = false;
+    renderRollback();
+  }
+}
+
+function onboardingKey() {
+  return onboardingStorageKey + "." + (session?.activeWorkspaceId ?? "");
+}
+
+function onboardingMarker() {
+  try {
+    return localStorage.getItem(onboardingKey());
+  } catch {
+    return null;
+  }
+}
+
+function markOnboarding(status) {
+  try {
+    localStorage.setItem(onboardingKey(), status);
+  } catch {
+    // The guide stays dismissed for this window when storage is blocked.
+  }
+}
+
+function credentialsMissing() {
+  const llm = settings?.llm;
+  if (!llm) return false;
+  return !llm.api_key_configured && !/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(llm.base_url ?? "");
+}
+
+function maybeOpenOnboarding() {
+  if (onboardingOpen || !settings || !session?.token) return;
+  if (!credentialsMissing() || onboardingMarker()) return;
+  openOnboarding();
+}
+
+function openOnboarding() {
+  const llm = settings?.llm ?? {};
+  onboardingOpen = true;
+  onboardingStep = 1;
+  onboardingBusy = false;
+  onboardingDraft = { provider: null, base_url: llm.base_url ?? "", requires_api_key: true };
+  byId("onboarding-model").value = llm.model ?? "";
+  byId("onboarding-daily").value = getSetting("harness", "daily_max_cost_usd").value;
+  byId("onboarding-monthly").value = getSetting("harness", "monthly_max_cost_usd").value;
+  byId("onboarding-approval").checked = getSetting("harness", "require_command_approval").checked;
+  byId("onboarding-key").value = "";
+  message("onboarding-message");
+  renderOnboardingProbe(null);
+  renderOnboarding();
+  byId("onboarding-skip").focus();
+}
+
+function closeOnboarding(status) {
+  if (status) markOnboarding(status);
+  onboardingOpen = false;
+  renderOnboarding();
+}
+
+function renderOnboarding() {
+  byId("onboarding").hidden = !onboardingOpen;
+  for (const step of [1, 2, 3]) {
+    byId("onboarding-panel-" + step).hidden = onboardingStep !== step;
+    byId("onboarding-tab-" + step).dataset.current = String(onboardingStep === step);
+  }
+  byId("onboarding-back").hidden = onboardingStep === 1;
+  byId("onboarding-next").textContent = t(onboardingStep === 3 ? "onboardingFinish" : "onboardingNext");
+  byId("onboarding-next").disabled = onboardingBusy;
+  byId("onboarding-key-note").textContent = onboardingDraft.requires_api_key === false
+    ? t("providerNoKey") : t("onboardingKeyHint");
+  const providers = document.createDocumentFragment();
+  for (const preset of providerPresets()) {
+    const button = element("button", preset.label ?? preset.id);
+    button.type = "button";
+    button.dataset.provider = preset.id;
+    button.setAttribute("aria-pressed", String(onboardingDraft.provider === preset.id));
+    button.addEventListener("click", () => selectOnboardingProvider(preset));
+    providers.append(button);
+  }
+  byId("onboarding-providers").replaceChildren(providers);
+  const models = document.createDocumentFragment();
+  const preset = providerPresets().find(item => item.id === onboardingDraft.provider);
+  for (const model of preset?.models ?? []) {
+    const button = element("button", model.id);
+    button.type = "button";
+    button.dataset.model = model.id;
+    button.addEventListener("click", () => {
+      byId("onboarding-model").value = model.id;
+      renderOnboarding();
+    });
+    models.append(button);
+  }
+  byId("onboarding-models").replaceChildren(models);
+}
+
+function selectOnboardingProvider(preset) {
+  onboardingDraft = {
+    provider: preset.id, base_url: preset.base_url ?? "", requires_api_key: preset.requires_api_key !== false,
+  };
+  const model = presetModel(preset, byId("onboarding-model").value.trim());
+  if (model) byId("onboarding-model").value = model.id;
+  renderOnboardingProbe(null);
+  renderOnboarding();
+}
+
+function renderOnboardingProbe(result) {
+  const output = byId("onboarding-probe");
+  output.hidden = !result;
+  output.replaceChildren();
+  if (!result) return;
+  const badge = element("span", t(result.ok ? "probeOk" : "probeFailed"), "badge");
+  badge.dataset.tone = result.ok ? "good" : "bad";
+  output.append(badge);
+  if (result.status_code != null) output.append(element("span", t("probeHttp", { status: result.status_code })));
+  if (result.latency_ms != null) output.append(element("span", t("probeLatency", { ms: result.latency_ms })));
+  if (result.detail) {
+    output.append(element("pre", result.detail === "Connection timed out" ? t("probeTimeout") : result.detail, "details"));
+  }
+}
+
+function applyOnboardingDraft() {
+  if (onboardingDraft.base_url) getSetting("llm", "base_url").value = onboardingDraft.base_url;
+  const model = byId("onboarding-model").value.trim();
+  if (model) getSetting("llm", "model").value = model;
+  const rates = presetModel(providerPresets().find(item => item.id === onboardingDraft.provider), model);
+  if (rates) for (const field of presetRateFields) getSetting("llm", field).value = rates[field] ?? "";
+  for (const [id, key] of [["onboarding-daily", "daily_max_cost_usd"], ["onboarding-monthly", "monthly_max_cost_usd"]]) {
+    getSetting("harness", key).value = byId(id).value;
+  }
+  getSetting("harness", "require_command_approval").checked = byId("onboarding-approval").checked;
+  const key = byId("onboarding-key").value.trim();
+  if (key) byId("api-key").value = key;
+  clearProbe();
+}
+
+async function testOnboardingConnection() {
+  if (onboardingBusy) return;
+  const signal = workspace.requests.signal;
+  const data = {
+    base_url: getSetting("llm", "base_url").value.trim(),
+    model: byId("onboarding-model").value.trim() || getSetting("llm", "model").value.trim(),
+  };
+  const key = byId("onboarding-key").value.trim();
+  if (key) data.api_key = key;
+  onboardingBusy = true;
+  message("onboarding-message");
+  renderOnboarding();
+  try {
+    const result = await jsonApi("settings/test", { data, signal });
+    if (!signal.aborted) renderOnboardingProbe(result);
+  } catch (error) {
+    if (!signal.aborted) problem("onboarding-message", "probeFailed", error);
+  } finally {
+    onboardingBusy = false;
+    renderOnboarding();
+  }
+}
+
+async function advanceOnboarding() {
+  if (onboardingBusy) return;
+  if (onboardingStep === 3) {
+    closeOnboarding("done");
+    return;
+  }
+  applyOnboardingDraft();
+  if (onboardingStep === 1) {
+    onboardingStep = 2;
+    renderOnboarding();
+    return;
+  }
+  onboardingBusy = true;
+  renderOnboarding();
+  try {
+    if (await saveSettings()) onboardingStep = 3;
+  } finally {
+    onboardingBusy = false;
+    renderOnboarding();
+  }
+}
+
+function bindStage2B() {
+  byId("reopen-onboarding").addEventListener("click", openOnboarding);
+  byId("onboarding-skip").addEventListener("click", () => closeOnboarding("skipped"));
+  byId("onboarding-back").addEventListener("click", () => {
+    if (onboardingStep > 1 && !onboardingBusy) {
+      onboardingStep -= 1;
+      renderOnboarding();
+    }
+  });
+  byId("onboarding-next").addEventListener("click", () => { void advanceOnboarding(); });
+  byId("onboarding-test").addEventListener("click", () => { void testOnboardingConnection(); });
+  byId("onboarding-switch").addEventListener("click", async () => {
+    closeOnboarding("done");
+    await changeWorkspace();
+  });
+  byId("approval-deny").addEventListener("click", () => { void decideApproval("deny"); });
+  byId("approval-allow").addEventListener("click", () => { void decideApproval("allow_once"); });
+  byId("rollback-job").addEventListener("click", () => { void rollbackJob(); });
+  getSetting("llm", "base_url").addEventListener("change", () => { void refreshCredentialsStatus(); });
 }
 
 let discovered;
@@ -1302,6 +2052,8 @@ async function refreshWorkspace() {
     if (signal.aborted) return;
     byId("hub-config").value = result.default_mcp_config ?? "";
     applyGit(state, gitRequest, result.git);
+    state.budget = result.budget ?? null;
+    if (state === workspace) renderBudget();
   }).catch(() => {});
   await Promise.all([loadSettings(), refreshJobs(state, token), status]);
   if (signal.aborted) return;
@@ -1352,7 +2104,14 @@ function resetWorkspaceView() {
   byId("api-keys").value = "";
   setClear("clear-key", "api-key", false);
   setClear("clear-keys", "api-keys", false);
-  for (const id of ["discover-message", "config-message", "pool-status", "gc-message", "settings-message"]) message(id);
+  for (const id of ["discover-message", "config-message", "pool-status", "gc-message", "settings-message",
+    "approval-message", "rollback-message", "onboarding-message"]) message(id);
+  onboardingOpen = false;
+  selectedProvider = null;
+  credentialsStatus = null;
+  renderOnboarding();
+  renderApproval();
+  renderBudget();
   clearProbe();
   editSettingsControls();
   renderDiscovery();
@@ -1567,6 +2326,7 @@ function renderWorkbenchCapabilities() {
   setFileBusy(fileBusy);
   renderTerminalControls();
   renderRestrictedNotices();
+  renderRollback();
   for (const id of ["file-message", "terminal-message"]) {
     if (unsupported) message(id, "posixWorkbenchOnly");
     else if (messages.get(id)?.key === "posixWorkbenchOnly") message(id);
@@ -1841,6 +2601,10 @@ function unavailableFile(file) {
   return null;
 }
 
+function markdownFile(file) {
+  return /\.(?:md|markdown)$/i.test(file?.path ?? "");
+}
+
 function renderFileViewer() {
   const file = currentFile;
   const notice = unavailableFile(file);
@@ -1857,10 +2621,14 @@ function renderFileViewer() {
   view.hidden = !file || file.is_binary || editingFile;
   view.replaceChildren();
   if (!view.hidden) {
-    const lines = file.content.split("\n");
-    const numbers = element("pre", lines.map((_, index) => index + 1).join("\n"), "line-number");
-    numbers.setAttribute("aria-hidden", "true");
-    view.append(numbers, element("pre", file.content + "\n", "code-text"));
+    if (markdownFile(file)) {
+      view.append(createMarkdownBlock(file.content));
+    } else {
+      const lines = file.content.split("\n");
+      const numbers = element("pre", lines.map((_, index) => index + 1).join("\n"), "line-number");
+      numbers.setAttribute("aria-hidden", "true");
+      view.append(numbers, element("pre", file.content + "\n", "code-text"));
+    }
   }
   message("file-notice", notice);
 }
@@ -2351,6 +3119,11 @@ function changeLanguage(lang) {
   syncComposer();
   renderPool();
   renderGc();
+  renderProviderPresets();
+  renderKeychain();
+  renderBudget();
+  renderApproval();
+  renderOnboarding();
   for (const id of messages.keys()) renderMessage(id);
   translateWorkspaceOutput();
 }
@@ -2371,6 +3144,7 @@ renderDiscovery();
 renderPool();
 changeLanguage(getLang());
 bindSidePanel();
+bindStage2B();
 
 byId("lang-zh").addEventListener("click", () => changeLanguage("zh-CN"));
 byId("lang-en").addEventListener("click", () => changeLanguage("en"));
@@ -2479,5 +3253,6 @@ async function initialize() {
 void initialize();
 setInterval(() => {
   refreshAllJobs();
+  refreshAllApprovals();
   if (activePanel === "solve" && sideTab === "terminal" && !workspace.terminal.run) void refreshTerminalStatus({ quiet: true });
 }, 3000);

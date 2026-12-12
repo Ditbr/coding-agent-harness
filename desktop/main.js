@@ -1,6 +1,6 @@
 "use strict";
 
-const { app, BrowserWindow, WebContentsView, clipboard, dialog, ipcMain, protocol, session } = require("electron");
+const { app, BrowserWindow, WebContentsView, clipboard, dialog, ipcMain, protocol, safeStorage, session } = require("electron");
 const { execFile, spawn } = require("node:child_process");
 const crypto = require("node:crypto");
 const { constants } = require("node:fs");
@@ -24,7 +24,7 @@ const files = new Map([
   ["/i18n.js", "text/javascript; charset=utf-8"],
   ["/app.js", "text/javascript; charset=utf-8"],
 ]);
-const studioRoute = /^\/api\/studio\/(?:status|git\/check|settings(?:\/test)?|solve\/(?:start|jobs(?:\/[a-f0-9]{32}(?:\/(?:events|cancel))?)?)|files\/(?:list|read|write|mkdir|rename|delete)|terminal\/(?:status|exec|cancel)|mcp\/(?:discover|config-example)|pool\/(?:status|gc))$/;
+const studioRoute = /^\/api\/studio\/(?:status|git\/check|settings(?:\/test)?|approvals(?:\/[a-f0-9]{32}\/decision)?|solve\/(?:start|jobs(?:\/[a-f0-9]{32}(?:\/(?:events|cancel|rollback))?)?)|files\/(?:list|read|write|mkdir|rename|delete)|terminal\/(?:status|exec|cancel)|mcp\/(?:discover|config-example)|pool\/(?:status|gc))$/;
 protocol.registerSchemesAsPrivileged([{
   scheme,
   privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
@@ -42,6 +42,11 @@ let activeWorkspaceId = null;
 let workspaceSettings;
 let settingsWrites = Promise.resolve();
 let backendSettings = Promise.resolve();
+const memoryCredentials = new Map();
+const clearedCredentials = new Set();
+const defaultLlmBaseUrl = "https://api.openai.com/v1";
+const credentialsError = "无法读取或保存模型凭据。 / Model credentials could not be read or saved.";
+const credentialsRoute = studioOrigin + "/api/studio/credentials";
 
 function withBackendSettings(operation) {
   const result = backendSettings.then(operation);
@@ -55,6 +60,259 @@ const launched = new Set();
 
 function settingsFile() {
   return path.join(app.getPath("userData"), "settings.json");
+}
+
+function harnessConfigFile() {
+  return path.join(app.getPath("userData"), "harness-config.json");
+}
+
+function credentialFile() {
+  return path.join(app.getPath("userData"), "credentials.enc.json");
+}
+
+async function readJson(file) {
+  try {
+    const value = JSON.parse(await fs.readFile(file, "utf8"));
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(credentialsError);
+    return value;
+  } catch (error) {
+    if (error.code === "ENOENT") return {};
+    throw new Error(credentialsError);
+  }
+}
+
+async function writePrivateJson(file, value) {
+  const temp = file + "." + crypto.randomUUID() + ".tmp";
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  try {
+    const handle = await fs.open(temp, "wx", 0o600);
+    try {
+      await handle.writeFile(JSON.stringify(value) + "\n");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await fs.rename(temp, file);
+    if (!windows) {
+      const directory = await fs.open(path.dirname(file), "r");
+      try {
+        await directory.sync().catch(error => {
+          if (!["EINVAL", "ENOTSUP"].includes(error.code)) throw error;
+        });
+      } finally {
+        await directory.close();
+      }
+    }
+  } finally {
+    await fs.unlink(temp).catch(() => {});
+  }
+}
+
+function normalizeBaseUrl(value) {
+  if (typeof value !== "string") throw new Error(credentialsError);
+  const raw = value.trim();
+  const match = /^(https?):\/\/([^/?#]+)([^?#]*)(\?[^#]*)?$/i.exec(raw);
+  if (!match || /[\s\\]|%(?![a-f\d]{2})/i.test(raw)) throw new Error(credentialsError);
+  const url = new URL(raw);
+  if (url.username || url.password || match[2].includes("@") || url.port === "0") throw new Error(credentialsError);
+  const authority = /^(\[[^\]]+\]|[^:]+)(?::([0-9]+))?$/.exec(match[2]);
+  if (!authority) throw new Error(credentialsError);
+  const host = /^[\x00-\x7f]+$/.test(authority[1]) ? authority[1].toLowerCase() : url.hostname;
+  const port = url.port ? ":" + Number(url.port) : "";
+  return url.protocol + "//" + host + port + match[3].replace(/\/+$/, "") + (match[4] === "?" ? "" : match[4] ?? "");
+}
+
+function parseCredentials({ api_key = "", api_keys = [] }) {
+  const values = typeof api_keys === "string" ? api_keys.split(/[,;\n]/) : api_keys;
+  const valid = key => typeof key === "string" && (/^ *[!-~]+ *$/.test(key) || !key.trim());
+  if (!valid(api_key) || !Array.isArray(values) || !values.every(valid)) {
+    throw new Error(credentialsError);
+  }
+  return { api_key: api_key.trim(), api_keys: [...new Set(values.map(key => key.trim()).filter(Boolean))] };
+}
+
+function keyCount(entry) {
+  return entry ? new Set([entry.api_key, ...entry.api_keys].filter(Boolean)).size : 0;
+}
+
+function keychainAvailable() {
+  try {
+    return Boolean(safeStorage?.isEncryptionAvailable()) &&
+      (process.platform !== "linux" || safeStorage.getSelectedStorageBackend?.() !== "basic_text");
+  } catch {
+    return false;
+  }
+}
+
+function credentialId(url) {
+  return crypto.createHash("sha256").update(url).digest("hex");
+}
+
+async function encryptedCredentials() {
+  const file = credentialFile();
+  const info = await fs.lstat(file).catch(error => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (!info) return {};
+  if (!info.isFile() || info.nlink !== 1 || (!windows && (info.mode & 0o777) !== 0o600)) {
+    throw new Error(credentialsError);
+  }
+  const data = await readJson(file);
+  if (data.version !== 1 || !data.entries || typeof data.entries !== "object" || Array.isArray(data.entries) ||
+      Object.entries(data.entries).some(([id, value]) => !/^[a-f0-9]{64}$/.test(id) ||
+        typeof value !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(value))) {
+    throw new Error(credentialsError);
+  }
+  return data.entries;
+}
+
+async function loadCredentials(url) {
+  if (memoryCredentials.has(url)) return memoryCredentials.get(url);
+  if (!keychainAvailable()) return null;
+  const cipher = (await encryptedCredentials())[credentialId(url)];
+  if (!cipher) return null;
+  try {
+    return parseCredentials(JSON.parse(safeStorage.decryptString(Buffer.from(cipher, "base64"))));
+  } catch {
+    return null; // A locked keychain can still use credentials entered for this session.
+  }
+}
+
+async function storeCredentials(url, entry) {
+  let cipher;
+  if (keyCount(entry) && keychainAvailable()) {
+    try {
+      const plaintext = JSON.stringify(entry);
+      const encrypted = safeStorage.encryptString(plaintext);
+      if (safeStorage.decryptString(encrypted) === plaintext) cipher = encrypted.toString("base64");
+    } catch {
+      // Encryption can fail after the availability check if the keychain locks.
+    }
+  }
+  if (keyCount(entry) && !cipher) {
+    memoryCredentials.set(url, entry);
+    return false;
+  }
+  const id = credentialId(url);
+  const entries = await encryptedCredentials();
+  if (cipher || Object.hasOwn(entries, id)) {
+    if (cipher) entries[id] = cipher;
+    else delete entries[id];
+    await writePrivateJson(credentialFile(), { version: 1, entries });
+  }
+  if (cipher) {
+    const readback = (await encryptedCredentials())[id];
+    const verified = safeStorage.decryptString(Buffer.from(readback, "base64"));
+    if (verified !== JSON.stringify(entry)) throw new Error(credentialsError);
+  }
+  memoryCredentials.delete(url);
+  if (cipher) clearedCredentials.delete(url);
+  else clearedCredentials.add(url);
+  return true;
+}
+
+async function migrateCredentials(fallbackUrl) {
+  const info = await fs.lstat(harnessConfigFile()).catch(error => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (info && (!info.isFile() || info.nlink !== 1)) throw new Error(credentialsError);
+  const config = await readJson(harnessConfigFile());
+  const llm = config.llm;
+  const url = normalizeBaseUrl(llm?.base_url ?? fallbackUrl);
+  if (!llm || (!Object.hasOwn(llm, "api_key") && !Object.hasOwn(llm, "api_keys"))) return { config, url };
+  const legacy = parseCredentials(llm);
+  if (keyCount(legacy)) {
+    if (!keychainAvailable() && memoryCredentials.has(url)) return { config, url };
+    const existing = await loadCredentials(url) ?? parseCredentials({});
+    const entry = parseCredentials({
+      api_key: legacy.api_key || existing.api_key,
+      api_keys: [...legacy.api_keys, ...existing.api_keys,
+        ...(existing.api_key && existing.api_key !== legacy.api_key && legacy.api_key ? [existing.api_key] : [])],
+    });
+    if (!await storeCredentials(url, entry)) return { config, url };
+  }
+  await removeLegacyCredentials(config);
+  return { config, url };
+}
+
+async function removeLegacyCredentials(config) {
+  delete config.llm.api_key;
+  delete config.llm.api_keys;
+  if (!Object.keys(config.llm).length) delete config.llm;
+  await writePrivateJson(harnessConfigFile(), config);
+}
+
+async function sendCredentials(instance, url, entry) {
+  const body = Buffer.from(JSON.stringify({ base_url: url, ...(entry ?? {}) }));
+  const response = await forwardStudio(instance, new URL(credentialsRoute), "POST", {
+    "X-Harness-Token": instance.token, "Content-Type": "application/json", "Content-Length": String(body.length),
+  }, body, AbortSignal.timeout(10_000));
+  await response.body?.cancel();
+  if (!response.ok) throw new Error(credentialsError);
+}
+
+async function syncCredentials(instance) {
+  const url = instance.modelBaseUrl;
+  const previous = instance.credentialUrl;
+  if (previous && previous !== url) {
+    await sendCredentials(instance, previous, null);
+    instance.credentialUrl = null;
+  }
+  const entry = await loadCredentials(url) ??
+    (!clearedCredentials.has(url) && instance.envBaseUrl === url ? instance.envCredentials : null);
+  if (entry || instance.credentialUrl) {
+    await sendCredentials(instance, url, entry);
+    instance.credentialUrl = entry ? url : null;
+  }
+}
+
+async function syncActiveCredentials() {
+  const results = await Promise.all([...workspaces.values()].map(async instance => {
+    try {
+      await syncCredentials(instance);
+      return true;
+    } catch {
+      return workspaces.get(instance.id) !== instance;
+    }
+  }));
+  if (results.includes(false)) throw new Error(credentialsError);
+}
+
+function credentialsOperation(action, payload = {}) {
+  return withBackendSettings(async () => {
+    if (quitting) throw new Error(credentialsError);
+    try {
+      const active = workspaces.get(activeWorkspaceId);
+      const { config, url: savedUrl } = await migrateCredentials(active?.envBaseUrl ?? defaultLlmBaseUrl);
+      const url = normalizeBaseUrl(
+        (typeof payload === "string" ? payload : payload.base_url ?? payload.baseUrl) ?? savedUrl,
+      );
+      if (action === "save") {
+        const entry = parseCredentials({
+          api_key: payload.api_key ?? payload.apiKey, api_keys: payload.api_keys ?? payload.apiKeys,
+        });
+        if (!keyCount(entry)) throw new Error(credentialsError);
+        await storeCredentials(url, entry);
+      } else if (action === "clear") {
+        await storeCredentials(url, null);
+        if (url === savedUrl && config.llm &&
+            (Object.hasOwn(config.llm, "api_key") || Object.hasOwn(config.llm, "api_keys"))) {
+          await removeLegacyCredentials(config);
+        }
+      }
+      if (action !== "status") await syncActiveCredentials();
+      const apiKeyCount = keyCount(await loadCredentials(url) ??
+        (!clearedCredentials.has(url) && active?.envBaseUrl === url ? active.envCredentials : null));
+      return {
+        base_url: url, configured: apiKeyCount > 0, api_key_count: apiKeyCount,
+        storage: keychainAvailable() && !memoryCredentials.has(url) ? "keychain" : "memory",
+      };
+    } catch {
+      throw new Error(credentialsError);
+    }
+  });
 }
 
 async function readSettings() {
@@ -249,6 +507,21 @@ async function launchBackend(workspaceDir, executable, { trustWorkspace }) {
   const token = crypto.randomBytes(32).toString("hex");
   const loadWorkspaceDotenv = trustWorkspace && !app.commandLine.hasSwitch("no-workspace-dotenv");
   const env = await backendEnvironment(workspaceDir, token, { trustWorkspace: loadWorkspaceDotenv });
+  let envBaseUrl;
+  let envCredentials;
+  let modelBaseUrl;
+  try {
+    envBaseUrl = normalizeBaseUrl(env.LLM_BASE_URL ?? defaultLlmBaseUrl);
+    const envEntry = parseCredentials({ api_key: env.LLM_API_KEY, api_keys: env.LLM_API_KEYS });
+    envCredentials = keyCount(envEntry) ? envEntry : null;
+    ({ url: modelBaseUrl } = await migrateCredentials(envBaseUrl));
+  } catch {
+    throw new Error(credentialsError);
+  }
+  env.HARNESS_DESKTOP_NO_PERSIST_SECRETS = "1";
+  for (const key of Object.keys(env)) {
+    if (/^LLM_API_KEYS?$/i.test(key)) delete env[key];
+  }
   if (quitting) throw new Error("工作台正在退出。");
   const child = spawn(executable, [
     "desktop", "serve", "--host", "127.0.0.1", "--port", "0",
@@ -258,7 +531,10 @@ async function launchBackend(workspaceDir, executable, { trustWorkspace }) {
     ...(loadWorkspaceDotenv ? [] : ["--no-workspace-dotenv"]),
     ...(trustWorkspace ? [] : ["--restricted"]),
   ], { cwd: workspaceDir, env, detached: true, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
-  const instance = { child, token, workspaceDir, executable, trustWorkspace, id: workspaceId(workspaceDir) };
+  const instance = {
+    child, token, workspaceDir, executable, trustWorkspace, envBaseUrl, envCredentials, modelBaseUrl,
+    id: workspaceId(workspaceDir),
+  };
   launched.add(instance);
   child.on("error", () => {});
   child.stdin?.on("error", () => {});
@@ -268,6 +544,11 @@ async function launchBackend(workspaceDir, executable, { trustWorkspace }) {
     const ready = await handshake(child);
     instance.apiBaseUrl = ready.url;
     instance.backendPid = ready.pid;
+    try {
+      await syncCredentials(instance);
+    } catch {
+      throw new Error(credentialsError);
+    }
     void instance.exited.then(() => {
       if (instance.stopping || detachedBackendRunning(instance)) return;
       if (!quitting && workspaces.get(instance.id) === instance) void closeWorkspace(instance.id).catch(() => {});
@@ -600,6 +881,22 @@ async function requestBody(request) {
   return Buffer.concat(chunks, length);
 }
 
+async function addProbeCredentials(instance, body) {
+  let probe;
+  let target;
+  try {
+    probe = JSON.parse(body.toString("utf8"));
+    if (!probe?.base_url || probe.api_key) return body;
+    target = normalizeBaseUrl(probe.base_url);
+  } catch {
+    return body; // Let the backend report invalid probe parameters.
+  }
+  if (target === instance.modelBaseUrl) return body;
+  const entry = await loadCredentials(target);
+  const key = entry?.api_key || entry?.api_keys[0];
+  return key ? Buffer.from(JSON.stringify({ ...probe, api_key: key })) : body;
+}
+
 async function proxyStudio(request, url) {
   const token = request.headers.get("X-Harness-Token");
   let instance;
@@ -621,6 +918,7 @@ async function proxyStudio(request, url) {
   if (request.method === "POST") {
     body = await requestBody(request);
     if (!body) return localError(413, "请求内容过长。");
+    if (url.pathname === "/api/studio/settings/test") body = await addProbeCredentials(instance, body);
     headers["Content-Type"] = "application/json";
     headers["Content-Length"] = String(body.length);
   } else if (request.method !== "GET") {
@@ -633,18 +931,39 @@ async function proxyStudio(request, url) {
       const signal = AbortSignal.timeout(10_000);
       const response = await forwardStudio(instance, url, request.method, headers, body, signal);
       if (!response.ok) return response;
+      const update = body.length ? JSON.parse(body.toString("utf8")) : {};
+      const llm = update.reset ? {} : update.llm ?? {};
+      const nextBaseUrl = peer => update.reset ? normalizeBaseUrl(peer.envBaseUrl) :
+        llm.base_url ? normalizeBaseUrl(llm.base_url) : peer.modelBaseUrl;
+      const nextUrl = nextBaseUrl(instance);
+      const oldEntry = await loadCredentials(nextUrl);
+      if (llm.api_key || llm.api_keys?.length || llm.clear_api_key || llm.clear_api_keys) {
+        const incoming = parseCredentials(llm);
+        const entry = {
+          api_key: llm.clear_api_key ? "" : incoming.api_key || oldEntry?.api_key || "",
+          api_keys: llm.clear_api_keys ? [] : incoming.api_keys.length ? incoming.api_keys : oldEntry?.api_keys ?? [],
+        };
+        await storeCredentials(nextUrl, entry);
+      }
+      instance.modelBaseUrl = nextUrl;
       // Each backend caches its overrides. Apply the same validated update to every live instance.
       const failures = await Promise.all([...workspaces.values()].filter(peer => peer !== instance).map(async peer => {
         let ok = false;
         try {
           const updated = await forwardStudio(peer, url, "POST", { ...headers, "X-Harness-Token": peer.token }, body, signal);
           ok = updated.ok;
+          if (ok) peer.modelBaseUrl = nextBaseUrl(peer);
           await updated.body?.cancel();
         } catch {
           // A concurrently closed workspace no longer needs the update.
         }
         return !ok && workspaces.get(peer.id) === peer;
       }));
+      try {
+        await syncActiveCredentials();
+      } catch {
+        failures.push(true);
+      }
       if (failures.some(Boolean)) {
         await response.body?.cancel().catch(() => {});
         return localError(502, "设置已保存，但无法同步到所有工作区。 / Settings saved, but some workspaces could not be updated.");
@@ -952,6 +1271,9 @@ function registerIpc() {
     "set-workspace": directory => setWorkspace(directory, true),
     "select-workspace": id => selectWorkspace(id),
     "close-workspace": id => closeWorkspace(id),
+    "get-credentials-status": payload => credentialsOperation("status", payload),
+    "save-credentials": payload => credentialsOperation("save", payload),
+    "clear-credentials": payload => credentialsOperation("clear", payload),
     browser: browserCommand,
   };
   for (const [name, handler] of Object.entries(handlers)) {
@@ -985,9 +1307,11 @@ app.on("before-quit", event => {
   if (quitting) return;
   quitting = true;
   void Promise.allSettled([
-    settingsWrites, ...workspaceCleanups.values(),
+    settingsWrites, backendSettings, ...workspaceCleanups.values(),
     ...[...previews.keys()].map(destroyPreview), ...[...launched].map(stopBackend),
   ]).then(() => {
+    memoryCredentials.clear();
+    clearedCredentials.clear();
     shutdownComplete = true;
     app.quit();
   });

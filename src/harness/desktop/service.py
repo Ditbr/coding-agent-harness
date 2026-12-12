@@ -23,6 +23,7 @@ from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from threading import BoundedSemaphore, Condition, Lock, Thread, current_thread
@@ -37,10 +38,16 @@ from weakref import WeakValueDictionary
 from harness import __version__
 from harness.agent.controller import AgentController
 from harness.agent.explorer import READ_TOOLS
-from harness.config import HarnessConfig, SandboxConfig, parse_api_keys
+from harness.config import HarnessConfig, LLMConfig, SandboxConfig, parse_api_keys
 from harness.events.schema import Event, EventType, Observation, utc_now_iso
 from harness.events.stream import EventStream, JsonlTrajectoryLogger
-from harness.llm.client import LLMClient, LLMResponse, OpenAICompatibleClient
+from harness.llm.client import (
+    LLMClient,
+    LLMResponse,
+    OpenAICompatibleClient,
+    estimate_request_cost,
+    is_loopback_url,
+)
 from harness.mcp import MCPProtocolError, MCPToolManager, MCPTransportError, load_mcp_config
 from harness.mcp.config import MCPServerConfig, render_client_config, render_codex_toml_config
 from harness.mcp.protocol import parse_json
@@ -50,6 +57,8 @@ from harness.runtime.local import LocalWorkspaceRuntime
 from harness.runtime.search import search_files, workspace_files
 from harness.tools.aci import build_default_tool_registry
 from harness.tools.registry import ToolRegistry, ToolSpec
+
+from .budget import BudgetLedger, micro_usd
 
 
 class SolveConflictError(RuntimeError):
@@ -64,7 +73,52 @@ _SECRET_ENV_NAME = re.compile(r"(?:KEY|TOKEN|SECRET|PASSWORD|AUTH)", re.IGNORECA
 _DIFF_INTERVAL = 1.0
 _FINISHED_JOB_LIMIT = 50
 _JOB_EVENT_LIMIT = 2000
+_TASK_CHECKPOINT = "desktop-task-start"
 _DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+
+def classify_command_risk(command: str) -> tuple[bool, str]:
+    """Recognize simple read-only commands and require approval for other shell syntax."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        words = list(lexer)
+    except ValueError:
+        return True, "Shell syntax could not be classified"
+    if not words or any(char in command for char in "\n\r`$") or any(
+        word and all(char in "();<>|&" for char in word) for word in words
+    ):
+        return True, "Shell operators, expansions, or redirection"
+    name, *args = words
+    subcommand = args[0] if args else ""
+    if name == "rm":
+        return True, "File deletion"
+    if name == "git":
+        if subcommand in {"push", "clean", "reset"}:
+            return True, "Git operation can discard changes or publish them"
+        if subcommand in {"status", "diff", "log", "show", "ls-files", "rev-parse"} and not any(
+            arg.startswith(("--output", "--ext-diff", "--textconv", "--open-files-in-pager")) for arg in args
+        ):
+            return False, ""
+        return True, "Git operation may modify the repository"
+    if name in {"pip", "pip3", "npm", "pnpm", "yarn", "brew", "apt", "apt-get"}:
+        return True, "Package management can change installed software"
+    if name in {"curl", "wget", "ssh", "scp", "rsync"}:
+        return True, "Network access or external transfer"
+    if name in {"sudo", "chmod", "chown", "chgrp"}:
+        return True, "Privilege or permission change"
+    if name == "ruff" and (subcommand == "format" or any(arg.startswith(("--fix", "--add-noqa")) for arg in args)):
+        return True, "Ruff can rewrite files"
+    if name in {"pytest", "ruff", "mypy"} and any(arg.startswith((
+        "--junit-xml", "--junitxml", "--log-file", "--debug", "--cache-dir", "--output-file", "--generate",
+    )) or "-report" in arg for arg in args):
+        return True, "Command can write reports, logs, or caches to a specified path"
+    if name in {"ls", "cat", "pwd", "head", "tail", "wc", "grep", "rg", "pytest", "ruff", "mypy", "echo"}:
+        return False, ""
+    if any(arg.startswith(("/", "~/", "../")) or ".." in Path(arg).parts for arg in args):
+        return True, "Command may write outside the workspace"
+    return True, "Command may modify files or has unclassified effects"
 
 
 def _protected_name(name: str, *, dotenv: bool = False) -> bool:
@@ -164,6 +218,32 @@ class _TerminalRun:
     id: str = field(default_factory=lambda: uuid4().hex)
     stop: StopEvent = field(default_factory=StopEvent)
     done: StopEvent = field(default_factory=StopEvent)
+
+
+@dataclass(slots=True)
+class _Approval:
+    details: dict[str, str | None]
+    deadline: float
+    stop: StopEvent
+    disconnected: Callable[[], bool] | None
+    decision: str | None = None
+
+    def rejection(self) -> str | None:
+        if self.stop.is_set():
+            return "cancelled"
+        if time.monotonic() >= self.deadline:
+            return "expired"
+        if self.disconnected is not None and self.disconnected():
+            return "disconnected"
+        return None
+
+
+@dataclass(slots=True)
+class _ApprovalEvent(Event):
+    approval_type: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**Event.to_dict(self), "event_type": self.approval_type}
 
 
 _MAC_TERMINAL_PROFILE = """
@@ -281,12 +361,15 @@ def _capture_terminal(
 class _SolveWorkspaceRuntime(LocalWorkspaceRuntime):
     def __init__(
         self, repo: Path, config: SandboxConfig, git_lock: LockType, settings_path: Path | None,
-        *, stop: StopEvent | None = None,
+        *, stop: StopEvent | None = None, approve: Callable[[str, str], None] | None = None,
+        before_write: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(repo, config)
         self._git_lock = git_lock
         self._settings_path = settings_path
         self._stop = stop if stop is not None else StopEvent()
+        self._approve = approve
+        self._before_write = before_write
 
     def _check_path(self, relative: Path) -> None:
         candidate = self.workspace_root / relative
@@ -323,7 +406,23 @@ class _SolveWorkspaceRuntime(LocalWorkspaceRuntime):
         self._resolve_safe(rel_path)
         return super()._read_search_file(rel_path)
 
+    def _git(self, *args: str, index: Path | None = None, stdin: bytes = b"", required: bool = True) -> str:
+        if args[0] in {"add", "restore", "diff"} and args[-2:] == ("--", "."):
+            args += (":(exclude,glob,icase)**/.env*",)
+            if self._settings_path is not None:
+                for private in (self._settings_path, *(
+                    self._settings_path.with_name(name)
+                    for name in ("credentials.enc.json", "budget.sqlite", "budget.sqlite-wal", "budget.sqlite-shm")
+                )):
+                    if private.is_relative_to(self.workspace_root):
+                        args += (f":(exclude,literal){private.relative_to(self.workspace_root)}",)
+        return super()._git(*args, index=index, stdin=stdin, required=required)
+
     def run_command(self, command: str, timeout: int | None = None) -> CommandResult:
+        if self._approve is not None:
+            self._approve(command, str(self.workspace_root))
+        if self._before_write is not None and classify_command_risk(command)[0]:
+            self._before_write()
         effective_timeout = timeout or self.config.cmd_timeout_seconds
         environment = _clean_subprocess_env(os.environ)
         # Skip shell startup files so they cannot reload credentials.
@@ -378,12 +477,42 @@ class _SolveWorkspaceRuntime(LocalWorkspaceRuntime):
             return super().checkpoint(label, as_patch_base=as_patch_base)
 
     def apply_patch(self, patch: str) -> None:
+        if self._before_write is not None:
+            self._before_write()
         with self._git_lock:
             super().apply_patch(patch)
 
+    def write_file(self, rel_path: str, content: str) -> None:
+        if self._before_write is not None:
+            self._before_write()
+        super().write_file(rel_path, content)
+
     def rollback(self, label: str) -> None:
+        if self._before_write is not None:
+            self._before_write()
         with self._git_lock:
             super().rollback(label)
+
+    def has_task_changes(self, snapshot: tuple[str, str, str]) -> bool:
+        return snapshot[1:] != self._checkpoints[_TASK_CHECKPOINT]
+
+    def end_snapshot(self) -> tuple[str, str, str]:
+        with self._git_lock:
+            return self._snapshot()
+
+    def _snapshot(self) -> tuple[str, str, str]:
+        with tempfile.TemporaryDirectory() as directory:
+            head = self._git("rev-parse", "--verify", "HEAD", required=False).strip()
+            staged = self._git("write-tree").strip()
+            worktree = self._snapshot_worktree(Path(directory) / "index", staged)
+        return head, staged, worktree
+
+    def rollback_if_unchanged(self, snapshot: tuple[str, str, str]) -> bool:
+        with self._git_lock:
+            if self._snapshot() != snapshot:
+                return False
+            super().rollback(_TASK_CHECKPOINT)
+            return True
 
 
 class _SolveCancelled(BaseException):
@@ -395,30 +524,93 @@ def _check_cancelled(stop: StopEvent) -> None:
         raise _SolveCancelled
 
 
-class _CancellableLLM(LLMClient):
-    def __init__(self, llm: LLMClient, stop: StopEvent, redactor: Callable[[], _Redactor]) -> None:
-        self.llm = llm
+class _SolveBudget:
+    def __init__(self, ledger: BudgetLedger, config: HarnessConfig, stop: StopEvent) -> None:
+        self.ledger = ledger
+        self.config = config
         self.stop = stop
+        self._lock = Lock()
+        self._used = 0
+        self._pending: dict[str, int] = {}
+
+    def reserve(self, estimated_usd: float) -> str:
+        _check_cancelled(self.stop)
+        amount = micro_usd(estimated_usd)
+        with self._lock:
+            if self._used + amount > micro_usd(self.config.max_cost_usd):
+                raise RuntimeError("The task LLM budget would be exceeded")
+            request_id = uuid4().hex
+            self.ledger.reserve(
+                request_id, estimated_usd, daily_limit_usd=self.config.daily_max_cost_usd,
+                monthly_limit_usd=self.config.monthly_max_cost_usd,
+            )
+            self._pending[request_id] = amount
+            self._used += amount
+            return request_id
+
+    def settle(self, request_id: str, actual_usd: float) -> None:
+        with self._lock:
+            self.ledger.settle(request_id, actual_usd)
+            self._used += micro_usd(actual_usd) - self._pending.pop(request_id)
+
+    def release(self, request_id: str) -> None:
+        with self._lock:
+            self.ledger.release(request_id)
+            self._used -= self._pending.pop(request_id)
+
+
+class _CancellableLLM(LLMClient):
+    def __init__(
+        self, llm: LLMClient, budget: _SolveBudget, redactor: Callable[[], _Redactor], *, per_attempt: bool,
+    ) -> None:
+        self.llm = llm
+        self.budget = budget
+        self.per_attempt = per_attempt
         self._redactor = redactor
 
     def chat(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
     ) -> LLMResponse:
-        _check_cancelled(self.stop)
-        # Explorer builds its own registry, and can also embed evidence in reports.
-        return self.llm.chat(self._redactor().clean(messages, redact_keys=False), tools)
+        return self._chat(messages, tools, report=False)
 
     def chat_report(self, messages: list[dict[str, Any]]) -> LLMResponse:
-        _check_cancelled(self.stop)
-        return self.llm.chat_report(self._redactor().clean(messages, redact_keys=False))
+        return self._chat(messages, None, report=True)
+
+    def _chat(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, *, report: bool,
+    ) -> LLMResponse:
+        _check_cancelled(self.budget.stop)
+        messages = self._redactor().clean(messages, redact_keys=False)
+        request_id = None
+        if not self.per_attempt:
+            cfg = self.budget.config.llm
+            max_tokens = (min(cfg.max_tokens, 4096) if report else
+                          max(cfg.max_tokens, 16384) if cfg.thinking == "enabled" else cfg.max_tokens)
+            request_id = self.budget.reserve(estimate_request_cost(
+                cfg, json.dumps((messages, tools)).encode(), len(messages), len(tools or ()), max_tokens,
+            ))
+        try:
+            response = self.llm.chat_report(messages) if report else self.llm.chat(messages, tools)
+        except (ConnectionRefusedError, URLError) as exc:
+            reason = exc.reason if isinstance(exc, URLError) else exc
+            if request_id is not None and isinstance(reason, ConnectionRefusedError):
+                self.budget.release(request_id)
+            raise
+        if request_id is not None:
+            self.budget.settle(request_id, response.usage.cost_usd)
+        return response
 
 
 class _CancellableTools(ToolRegistry):
-    def __init__(self, registry: ToolRegistry, stop: StopEvent, redactor: Callable[[], _Redactor]) -> None:
+    def __init__(
+        self, registry: ToolRegistry, stop: StopEvent, redactor: Callable[[], _Redactor],
+        before_write: Callable[[], None],
+    ) -> None:
         super().__init__()
         self.registry = registry
         self.stop = stop
         self._redactor = redactor
+        self._before_write = before_write
 
     def has(self, name: str) -> bool:
         return self.registry.has(name)
@@ -427,10 +619,12 @@ class _CancellableTools(ToolRegistry):
         return self.registry.schemas()
 
     def with_tool(self, spec: ToolSpec) -> ToolRegistry:
-        return _CancellableTools(self.registry.with_tool(spec), self.stop, self._redactor)
+        return _CancellableTools(self.registry.with_tool(spec), self.stop, self._redactor, self._before_write)
 
     def execute(self, name: str, arguments: dict[str, Any], call_id: str = "") -> Observation:
         _check_cancelled(self.stop)
+        if name == "edit_file":
+            self._before_write()
         observation = self.registry.execute(name, arguments, call_id)
         redactor = self._redactor()
         return replace(
@@ -524,6 +718,13 @@ class _Job:
     rate: float
     redactor: _Redactor
     model: str
+    git_root: Path | None = None
+    require_approval: bool = False
+    overlapping: bool = False
+    rollback_status: str = "running"
+    rollback_reason: str | None = None
+    rollback_handle: tuple[_SolveWorkspaceRuntime, tuple[str, str, str]] | None = None
+    event_streams: set[Callable[[], bool]] = field(default_factory=set)
     stop: StopEvent = field(default_factory=StopEvent)
     events: list[dict[str, Any]] = field(default_factory=list)
     discarded_events: int = 0
@@ -557,6 +758,9 @@ class _Job:
             "cache_hit_rate": self.cached_tokens / self.prompt_tokens if self.prompt_tokens else None,
             "summary": self.summary,
             "errors": self.errors.copy(),
+            "rollback_available": self.rollback_status == "available",
+            "rollback_status": self.rollback_status,
+            "rollback_reason": self.rollback_reason,
         }
         if not brief:
             data["patch"] = self.patch
@@ -575,6 +779,19 @@ def _local_repo(repo: str | Path) -> Path:
     raise ValueError("repo must be an existing local directory")
 
 
+def _git_root(workspace: Path) -> Path | None:
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"], cwd=workspace, capture_output=True,
+            timeout=5, check=False,
+        )
+        if result.returncode == 0:
+            return Path(os.fsdecode(result.stdout.rstrip(b"\n"))).resolve()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def _load_mcp(path: str | Path) -> dict[str, MCPServerConfig]:
     if not isinstance(path, (str, Path)) or not str(path).strip():
         raise ValueError("MCP config must be a local file path")
@@ -588,16 +805,27 @@ def _load_mcp(path: str | Path) -> dict[str, MCPServerConfig]:
         raise ValueError("Unable to load MCP config. Check its path, settings, and environment.") from None
 
 
-def _default_llm(config: HarnessConfig) -> LLMClient:
-    return OpenAICompatibleClient(config.llm)
-
-
 _MODEL_PRESETS = (
     "deepseek-flash", "deepseek-chat", "glm-5.3-flash", "qwen3.8-reasoner",
     "gpt-5.2-codex", "claude-sonnet-4-6",
 )
 _RATE_FIELDS = (
     "input_cost_per_1m", "cached_input_cost_per_1m", "output_cost_per_1m",
+)
+# Use standard OpenAI and peak DeepSeek. Qwen uses the highest Beijing
+# input tier and thinking output rate for conservative budget estimates.
+PROVIDER_PRESETS = (
+    ("deepseek", "DeepSeek", "https://api.deepseek.com", True, "https://api-docs.deepseek.com/quick_start/pricing/",
+     (("deepseek-flash", 0.30, 0.006, 1.20), ("deepseek-v4-pro", 1.32, 0.044, 3.96))),
+    ("openai", "OpenAI", "https://api.openai.com/v1", True,
+     "https://developers.openai.com/api/docs/models/gpt-5.4-mini", (("gpt-5.4-mini", 0.75, 0.075, 4.50),)),
+    ("glm", "GLM", "https://api.z.ai/api/paas/v4", True, "https://docs.z.ai/guides/overview/pricing",
+     (("glm-5.3-flash", 0.15, 0.03, 0.50), ("glm-4.7-flash", 0.0, 0.0, 0.0))),
+    ("qwen", "Qwen", "https://dashscope.aliyuncs.com/compatible-mode/v1", True,
+     "https://docs.modelstudio.console.alibabacloud.com/en/model-studio/qwen-plus",
+     (("qwen-plus", 0.689, 0.138, 9.175),)),
+    ("ollama", "Ollama", "http://localhost:11434/v1", False, "https://docs.ollama.com/api/openai-compatibility",
+     (("gpt-oss:20b", 0.0, 0.0, 0.0),)),
 )
 _SETTINGS_LIMIT = 256 * 1024
 _PROBE_LIMIT = 64 * 1024
@@ -652,6 +880,44 @@ def _base_url(value: Any) -> str:
     raise ValueError("base_url must be a valid HTTP(S) URL without credentials or a fragment")
 
 
+def _normalized_base_url(value: str) -> str:
+    parts = urlsplit(_base_url(value))
+    host = parts.hostname or ""
+    authority = f"[{host}]" if ":" in host else host.encode("idna").decode()
+    default_port = 443 if parts.scheme == "https" else 80
+    if parts.port is not None and parts.port != default_port:
+        authority += f":{parts.port}"
+    return parts._replace(netloc=authority, path=parts.path.rstrip("/")).geturl()
+
+
+def _provider_presets(rate: float) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": provider, "label": label, "base_url": url, "requires_api_key": requires_key,
+            "pricing_date": "2026-12-12", "pricing_source": source,
+            "models": [
+                {"id": model, **{
+                    f"{field}_{currency}": round(usd * multiplier, 8)
+                    for field, usd in zip(_RATE_FIELDS, rates, strict=True)
+                    for currency, multiplier in (("usd", 1.0), ("cny", rate))
+                }}
+                for model, *rates in models
+            ],
+        }
+        for provider, label, url, requires_key, source, models in PROVIDER_PRESETS
+    ]
+
+
+def _default_model_rates(config: LLMConfig) -> dict[str, float]:
+    url = _normalized_base_url(config.base_url)
+    for provider, _, base_url, _, _, models in PROVIDER_PRESETS:
+        if url == base_url or (provider == "ollama" and is_loopback_url(url) and urlsplit(url).port == 11434):
+            for model, *rates in models:
+                if model == config.model or provider == "ollama":
+                    return dict(zip(_RATE_FIELDS, rates, strict=True))
+    return {}
+
+
 def _number(
     value: Any, field: str, lower: float, upper: float = math.inf, *,
     integer: bool = False, exclusive: bool = False,
@@ -696,6 +962,9 @@ _SETTING_FIELDS: dict[str, dict[str, Callable[[Any], Any]]] = {
     "harness": {
         "max_steps": lambda v: _number(v, "max_steps", 1, 100, integer=True),
         "max_cost_usd": lambda v: _number(v, "max_cost_usd", 0, exclusive=True),
+        "daily_max_cost_usd": lambda v: None if v is None else _number(v, "daily_max_cost_usd", 0),
+        "monthly_max_cost_usd": lambda v: None if v is None else _number(v, "monthly_max_cost_usd", 0),
+        "require_command_approval": lambda v: _boolean(v, "require_command_approval"),
         "max_consecutive_duplicates": lambda v: _number(v, "max_consecutive_duplicates", 1, integer=True),
         "recover_tool_loops": lambda v: _boolean(v, "recover_tool_loops"),
     },
@@ -752,6 +1021,8 @@ def _env_fields(env: ChainMap[str, str], section: str, defaults: Any) -> dict[st
             values[name] = _choice(raw.lower(), env_name, ("true", "false", "1", "0")) in ("true", "1")
         elif isinstance(default, tuple):
             values[name] = parse_api_keys(raw)
+        elif default is None:
+            values[name] = _SETTING_FIELDS[section][name](float(raw)) if raw else None
         else:
             values[name] = type(default)(raw)
     return values
@@ -759,6 +1030,7 @@ def _env_fields(env: ChainMap[str, str], section: str, defaults: Any) -> dict[st
 
 def _merge_settings(
     env: ChainMap[str, str], overrides: dict[str, dict[str, Any]],
+    *, model: str | None = None,
 ) -> tuple[HarnessConfig, float, str]:
     cfg = HarnessConfig()
     rate = float(overrides.get("llm", {}).get("usd_to_cny", env.get("LLM_USD_TO_CNY", "7.2")))
@@ -772,6 +1044,11 @@ def _merge_settings(
         values.update({name: value for name, value in saved.items() if hasattr(defaults, name)})
         if section == "llm":
             values["api_keys"] = tuple(values.get("api_keys", ()))
+            if model is not None:
+                values["model"] = model
+            preset_rates = _default_model_rates(replace(
+                cfg.llm, base_url=values.get("base_url", cfg.llm.base_url), model=values.get("model", cfg.llm.model),
+            ))
             for cost in _RATE_FIELDS:
                 usd_name, cny_name = f"{cost}_usd", f"{cost}_cny"
                 if cny_name in saved:
@@ -781,7 +1058,7 @@ def _merge_settings(
                 elif raw_cny := env.get(f"LLM_{cny_name.upper()}"):
                     usd_cost = float(raw_cny) / default_rate
                 else:
-                    usd_cost = getattr(defaults, usd_name)
+                    usd_cost = preset_rates.get(cost, getattr(defaults, usd_name))
                 _number(usd_cost, usd_name, 0)
                 _number(usd_cost * rate, cny_name, 0)
                 values[usd_name] = usd_cost
@@ -873,7 +1150,7 @@ def _validate_settings(payload: Any, *, persisted: bool = False) -> dict[str, di
 
 
 def _validate_public_settings(
-    overrides: dict[str, dict[str, Any]], secrets: tuple[str, ...],
+    overrides: dict[str, dict[str, Any]], secrets: tuple[str, ...], *, managed: bool = False,
 ) -> None:
     # Keep credentials out of public overrides so rotating a key cannot unmask it.
     redactor = _Redactor(secrets)
@@ -882,7 +1159,7 @@ def _validate_public_settings(
             if name == "api_key" or not isinstance(value, str):
                 continue
             public = value
-            if name == "base_url":
+            if name == "base_url" and not managed:
                 parts = urlsplit(value)
                 names = [part.partition("=")[0] for part in parts.query.split("&")]
                 public = "\n".join((parts._replace(query="").geturl(), *names))
@@ -946,9 +1223,12 @@ class DesktopStudioService:
         settings_path: Path | None = None, probe_fn: Probe | None = None,
         max_concurrent_jobs: int = 4,
         load_workspace_dotenv: bool = True, restricted: bool = False,
+        no_persist_secrets: bool = False, approval_timeout: float = 120.0,
     ) -> None:
         if type(max_concurrent_jobs) is not int or max_concurrent_jobs < 1:
             raise ValueError("max_concurrent_jobs must be a positive integer")
+        if not math.isfinite(approval_timeout) or approval_timeout <= 0:
+            raise ValueError("approval_timeout must be finite and positive")
         self.repo = _local_repo(repo)
         self.runs_dir = Path(runs_dir).expanduser().resolve()
         self._llm_factory = llm_factory
@@ -959,23 +1239,39 @@ class DesktopStudioService:
         self._active_jobs: dict[str, _Job] = {}
         self._workers: dict[str, Thread] = {}
         self._git_locks: WeakValueDictionary[Path, LockType] = WeakValueDictionary()
+        self._git_writers: dict[Path, str] = {}
+        self._rolling_back: set[Path] = set()
+        self._approvals: dict[str, _Approval] = {}
+        self._approval_timeout = approval_timeout
         self._closing = False
         self._files_lock = Lock()
         self._terminal_cwd: tuple[str, ...] = ()
         self._terminal_run: _TerminalRun | None = None
         self._auth_token = ""
         self._restricted = restricted
+        self._managed_secrets = no_persist_secrets or restricted or os.getenv("HARNESS_DESKTOP_NO_PERSIST_SECRETS") == "1"
+        self._credentials: dict[str, tuple[str, tuple[str, ...]]] = {}
         self._probe = probe_fn if probe_fn is not None else _probe_models
         self._probe_slots = BoundedSemaphore(4)
         self._env = ChainMap(os.environ)
         if load_workspace_dotenv and not self._restricted:
             self._env.maps.append(_dotenv(self.repo))
         self._settings_path = _settings_file(settings_path) if settings_path is not None else None
-        if self._settings_path is not None and self._settings_path.is_relative_to(self.runs_dir):
-            raise ValueError("settings_file must be outside the runs directory")
+        if self._settings_path is not None:
+            if self._settings_path.is_relative_to(self.runs_dir):
+                raise ValueError("settings_file must be outside the runs directory")
+            if self._settings_path.name in {"budget.sqlite", "budget.sqlite-shm", "budget.sqlite-wal"}:
+                raise ValueError("settings_file must be separate from the budget ledger")
         self._overrides = _read_settings(self._settings_path) if self._settings_path is not None else {}
-        config, _, _ = _merge_settings(self._env, self._overrides)
+        self._legacy_secrets: tuple[str, ...] = ()
+        if self._managed_secrets and (llm := self._overrides.get("llm")) is not None:
+            self._legacy_secrets = (llm.pop("api_key", ""), *llm.pop("api_keys", ()))
+            self._legacy_secrets = tuple(filter(None, self._legacy_secrets))
+            if not llm:
+                del self._overrides["llm"]
+        config, _, _ = self._config()
         _validate_public_settings(self._overrides, config.llm.resolved_api_keys())
+        self._budget = BudgetLedger(self._settings_path.parent / "budget.sqlite" if self._settings_path else ":memory:")
 
     def _require_trusted_workspace(self) -> None:
         if self._restricted:
@@ -986,6 +1282,8 @@ class DesktopStudioService:
             llm = self._overrides.get("llm", {})
             return (
                 self._auth_token, llm.get("api_key", ""), *llm.get("api_keys", ()),
+                *self._legacy_secrets,
+                *(key for primary, secondary in self._credentials.values() for key in (primary, *secondary)),
                 *_url_secrets(llm.get("base_url", "")),
                 *(key for env in self._env.maps for key in (
                     env.get("LLM_API_KEY", "").strip(),
@@ -995,6 +1293,108 @@ class DesktopStudioService:
                 *(value for env in self._env.maps for name, raw in env.items()
                   if _SECRET_ENV_NAME.search(name) and len(value := raw.strip()) >= 8),
             )
+
+    def _config(self, *, model: str | None = None) -> tuple[HarnessConfig, float, str]:
+        cfg, rate, context = _merge_settings(self._env, self._overrides, model=model)
+        if self._managed_secrets:
+            cfg.llm.api_key = ""
+            cfg.llm.api_keys = ()
+        credentials = self._credentials.get(_normalized_base_url(cfg.llm.base_url))
+        if credentials is not None:
+            cfg.llm.api_key, cfg.llm.api_keys = credentials
+        return cfg, rate, context
+
+    def _refresh_redactors(self) -> None:
+        secrets = self._secrets()
+        if self._terminal_run is not None:
+            self._terminal_run.secrets.update(secrets)
+        for job in self._active_jobs.values():
+            job.redactor = _Redactor((*job.redactor.secrets, *secrets))
+
+    def set_credentials(
+        self, *, base_url: str, api_key: str = "", api_keys: str | list[str] | None = None,
+    ) -> dict[str, Any]:
+        url = _normalized_base_url(base_url)
+        primary = _api_key(api_key, "api_key")
+        secondary = tuple(_api_keys(api_keys)) if api_keys is not None else ()
+        with self._changed:
+            if self._closing:
+                raise SolveConflictError("Desktop service is shutting down")
+            _validate_public_settings(self._overrides, (primary, *secondary), managed=self._managed_secrets)
+            if primary or secondary:
+                self._credentials[url] = primary, secondary
+            else:
+                self._credentials.pop(url, None)
+            self._refresh_redactors()
+        return {"configured": bool(primary or secondary)}
+
+    def pending_approvals(self) -> list[dict[str, str | None]]:
+        with self._changed:
+            return [
+                approval.details.copy() for approval in self._approvals.values()
+                if approval.decision is None and approval.rejection() is None
+            ]
+
+    def decide_approval(self, approval_id: str, *, decision: str) -> dict[str, str]:
+        self._require_trusted_workspace()
+        _choice(decision, "decision", ("allow_once", "deny"))
+        with self._changed:
+            approval = self._approvals[approval_id]
+            if approval.decision is not None or self._closing or approval.rejection() is not None:
+                raise SolveConflictError("Approval is no longer pending")
+            approval.decision = decision
+            self._changed.notify_all()
+        return {"id": approval_id, "decision": decision}
+
+    def _approve_command(
+        self, command: str, cwd: str, stop: StopEvent, *,
+        job: _Job | None = None, publish: Callable[[Event], None] | None = None,
+        disconnected: Callable[[], bool] | None = None,
+    ) -> None:
+        dangerous, reason = classify_command_risk(command)
+        if not dangerous:
+            return
+        now = datetime.now(UTC)
+        approval_id = uuid4().hex
+        with self._changed:
+            if self._closing or stop.is_set():
+                raise PermissionError("Command approval cancelled")
+            redactor = job.redactor if job else _Redactor(self._secrets())
+            details = {
+                "id": approval_id, "source": "solve" if job else "terminal", "job_id": job.id if job else None,
+                "command": redactor.text(command), "reason": reason, "cwd": redactor.text(cwd),
+                "created_at": now.isoformat(), "expires_at": (now + timedelta(seconds=self._approval_timeout)).isoformat(),
+            }
+            approval = _Approval(details, time.monotonic() + self._approval_timeout, stop, disconnected)
+            self._approvals[approval_id] = approval
+            self._changed.notify_all()
+
+        def emit(event_type: str, payload: dict[str, Any]) -> None:
+            if job is not None and publish is not None:
+                publish(_ApprovalEvent(job.id, "local", job.steps, EventType.CHECKPOINT, payload,
+                                       approval_type=event_type))
+
+        resolution = "cancelled"
+        try:
+            emit("approval_required", details)
+            with self._changed:
+                while not self._closing:
+                    auto_rejection = approval.rejection()
+                    if auto_rejection is not None or approval.decision is not None:
+                        resolution = auto_rejection or approval.decision or "deny"
+                        break
+                    remaining = approval.deadline - time.monotonic()
+                    self._changed.wait(min(remaining, .1) if disconnected is not None else remaining)
+        finally:
+            with self._changed:
+                self._approvals.pop(approval_id, None)
+                self._changed.notify_all()
+            emit("approval_resolved", {
+                "id": approval_id, "decision": "allow_once" if resolution == "allow_once" else "deny",
+                "resolution": resolution,
+            })
+        if resolution != "allow_once":
+            raise PermissionError(f"Command approval {resolution}")
 
     @contextmanager
     def _workspace_directory(
@@ -1201,6 +1601,12 @@ class DesktopStudioService:
     def exec_terminal(
         self, command: str, *, cwd: str | None = None, timeout_seconds: int = 60,
     ) -> dict[str, Any]:
+        return self._exec_terminal(command, cwd=cwd, timeout_seconds=timeout_seconds)
+
+    def _exec_terminal(
+        self, command: str, *, cwd: str | None = None, timeout_seconds: int = 60,
+        disconnected: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
         self._require_trusted_workspace()
         if not isinstance(command, str) or not command.strip() or "\0" in command:
             raise ValueError("command must be a non-empty string")
@@ -1209,8 +1615,9 @@ class DesktopStudioService:
         cd = _standalone_cd(command)
         started = time.monotonic()
         with self._changed:
-            if self._closing or self._terminal_run is not None:
+            if self._closing or self._terminal_run is not None or self._rolling_back:
                 raise SolveConflictError("Terminal is busy or the service is shutting down")
+            require_approval = self._config()[0].require_command_approval
             directory = self._terminal_cwd if cwd is None else _workspace_parts(cwd)
             with self._workspace_directory(directory):
                 if cd is not None:
@@ -1235,6 +1642,9 @@ class DesktopStudioService:
                     "TMPDIR": str(self.repo),
                 })
                 workdir = self.repo.joinpath(*directory)
+                if require_approval:
+                    self._approve_command(command, str(workdir), run.stop, disconnected=disconnected)
+                    started = time.monotonic()
                 with self._workspace_directory(directory):
                     try:
                         process = subprocess.Popen(
@@ -1259,6 +1669,7 @@ class DesktopStudioService:
                 run.secrets.update(self._secrets())
                 self._terminal_run = None
                 run.done.set()
+                self._changed.notify_all()
         final_redactor = _Redactor(run.secrets)
         safe_output, clipped = final_redactor.terminal_output(output, truncated=truncated)
         result = final_redactor.mapping({
@@ -1275,6 +1686,7 @@ class DesktopStudioService:
             run = self._terminal_run
             if run is not None:
                 run.stop.set()
+                self._changed.notify_all()
         if run is not None:
             run.done.wait()
         return _Redactor(self._secrets()).mapping({
@@ -1287,7 +1699,7 @@ class DesktopStudioService:
         hint = ""
         if keys:
             suffix = f"...{keys[0][-4:]}"
-            hint = suffix if len(keys[0]) > 8 and redactor.text(suffix) == suffix else "configured"
+            hint = suffix if not self._managed_secrets and len(keys[0]) > 8 and redactor.text(suffix) == suffix else "configured"
         llm = {
             "api_key_configured": bool(keys), "api_key_hint": hint, "api_key_count": len(keys),
             "usd_to_cny": rate,
@@ -1304,12 +1716,13 @@ class DesktopStudioService:
         result["llm"].update({key: redactor.clean(value) for key, value in llm.items()})
         result["sandbox"]["docker_context"] = redactor.text(docker_context)
         result["model_presets"] = redactor.clean(_MODEL_PRESETS)
+        result["provider_presets"] = redactor.clean(_provider_presets(rate))
         result["has_saved_overrides"] = bool(self._overrides)
         return result
 
     def get_settings(self) -> dict[str, Any]:
         with self._changed:
-            return self._settings_snapshot(*_merge_settings(self._env, self._overrides))
+            return self._settings_snapshot(*self._config())
 
     def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
         updates = _validate_settings(payload)
@@ -1322,7 +1735,7 @@ class DesktopStudioService:
                         name: value for name, value in values.items()
                         if name not in ("clear_api_key", "clear_api_keys", "api_key", "api_keys")
                     })
-                    if section == "llm":
+                    if section == "llm" and not self._managed_secrets:
                         for key in ("api_key", "api_keys"):
                             if values.get(f"clear_{key}"):
                                 saved.pop(key, None)
@@ -1332,21 +1745,37 @@ class DesktopStudioService:
                         del overrides[section]
             effective = _merge_settings(self._env, overrides)
             previous_llm = self._overrides.get("llm", {})
+            url = _normalized_base_url(effective[0].llm.base_url)
+            new_credentials: tuple[str, tuple[str, ...]] | None = None
+            if self._managed_secrets and not payload.get("reset"):
+                llm_updates = updates.get("llm", {})
+                primary, secondary = self._credentials.get(url, ("", ()))
+                primary = "" if llm_updates.get("clear_api_key") else llm_updates.get("api_key") or primary
+                secondary = (() if llm_updates.get("clear_api_keys")
+                             else tuple(llm_updates.get("api_keys") or secondary))
+                new_credentials = primary, secondary
             _validate_public_settings(overrides, (
                 previous_llm.get("api_key", ""), *previous_llm.get("api_keys", ()),
                 *effective[0].llm.resolved_api_keys(),
-            ))
+                *(key for primary, secondary in self._credentials.values() for key in (primary, *secondary)),
+                *((new_credentials[0], *new_credentials[1]) if new_credentials else ()),
+                *self._legacy_secrets,
+            ), managed=self._managed_secrets)
             if self._settings_path is not None and overrides != self._overrides:
                 if self._settings_path.is_relative_to(self.repo):
                     self._require_trusted_workspace()
-                _write_settings(_settings_file(self._settings_path), overrides)
+                path = _settings_file(self._settings_path)
+                if self._managed_secrets and {"api_key", "api_keys"} & _read_settings(path).get("llm", {}).keys():
+                    raise SolveConflictError("Unlock credential storage to migrate the saved API keys before editing settings")
+                _write_settings(path, overrides)
             self._overrides = overrides
-            secrets = self._secrets()
-            if self._terminal_run is not None:
-                self._terminal_run.secrets.update(secrets)
-            for job in self._active_jobs.values():
-                job.redactor = _Redactor((*job.redactor.secrets, *secrets))
-            return self._settings_snapshot(*effective)
+            if new_credentials is not None:
+                if any(new_credentials):
+                    self._credentials[url] = new_credentials
+                else:
+                    self._credentials.pop(url, None)
+            self._refresh_redactors()
+            return self._settings_snapshot(*self._config())
 
     def _run_probe(self, url: str, key: str, timeout: int) -> tuple[int, bytes]:
         # DNS and slow response headers can outlast a socket timeout. Bound the caller's
@@ -1378,11 +1807,20 @@ class DesktopStudioService:
             raise ValueError("Unknown fields or invalid connection test settings")
         candidate = {name: fields[name](value) for name, value in payload.items()}
         with self._changed:
-            config, _, _ = _merge_settings(self._env, self._overrides)
+            config, _, _ = self._config()
             llm = config.llm
-            keys = llm.resolved_api_keys()
-            key = candidate.get("api_key") or (keys[0] if keys else "")
             base_url = _base_url(candidate.get("base_url", llm.base_url))
+            probe_url = _normalized_base_url(base_url)
+            if probe_url in self._credentials:
+                primary, secondary = self._credentials[probe_url]
+                keys = (primary, *secondary) if primary else secondary
+            else:
+                keys = llm.resolved_api_keys() if (
+                    not self._managed_secrets or probe_url == _normalized_base_url(llm.base_url)
+                ) else ()
+            key = candidate.get("api_key") or (keys[0] if keys else "")
+            if not key and not is_loopback_url(base_url):
+                raise ValueError("LLM_API_KEY is required for a non-loopback LLM endpoint")
             model = candidate.get("model", llm.model)
             timeout = min(candidate.get("timeout_seconds", llm.timeout_seconds), _PROBE_TIMEOUT)
             redactor = _Redactor((*self._secrets(), key, *_url_secrets(base_url)))
@@ -1456,7 +1894,7 @@ class DesktopStudioService:
             if (self.repo / name).is_file()
         ), None)
         with self._changed:
-            cfg, rate, _ = _merge_settings(self._env, self._overrides)
+            cfg, rate, _ = self._config()
             llm = cfg.llm
             active_jobs = [job.snapshot(brief=True) for job in reversed(self._active_jobs.values())]
             redactor = _Redactor(self._secrets())
@@ -1466,7 +1904,7 @@ class DesktopStudioService:
             "default_repo": str(self.repo),
             "default_runs_dir": str(self.runs_dir),
             "default_mcp_config": str(config_path) if config_path else None,
-            "llm_configured": bool(llm.resolved_api_keys()),
+            "llm_configured": bool(llm.resolved_api_keys()) or is_loopback_url(llm.base_url),
             "llm_model": llm.model,
             "model": llm.model,
             "llm_base_url": llm.base_url,
@@ -1476,11 +1914,15 @@ class DesktopStudioService:
             "active_job_count": len(active_jobs),
             "max_concurrent_jobs": self._max_concurrent_jobs,
             "git": self.check_git(),
+            "budget": self._budget.summary(
+                daily_limit_usd=cfg.daily_max_cost_usd, monthly_limit_usd=cfg.monthly_max_cost_usd,
+            ),
         })
 
     def start_solve(
         self, task: str, *, repo: str | Path | None = None, max_steps: int | None = None,
         max_cost_usd: float | None = None, explorer_mode: str | None = None,
+        daily_max_cost_usd: float | None = None, monthly_max_cost_usd: float | None = None,
         model: str | None = None, thinking: str | None = None,
         with_repomap_tool: bool = False, with_verification: bool = False,
         with_compaction: bool | None = None, with_loop_recovery: bool | None = None,
@@ -1500,31 +1942,35 @@ class DesktopStudioService:
                 or any(flag is not None and type(flag) is not bool
                        for flag in (with_compaction, with_loop_recovery))):
             raise ValueError("Solve flags must be booleans")
+        git_root = _git_root(workspace)
 
         with self._changed:
             if self._closing:
                 raise SolveConflictError("Desktop service is shutting down")
             if len(self._active_jobs) >= self._max_concurrent_jobs:
                 raise SolveConflictError("Too many active Solve jobs")
-            cfg, rate, _ = _merge_settings(self._env, self._overrides)
-            if self._llm_factory is None and not cfg.llm.resolved_api_keys():
+            cfg, rate, _ = self._config(model=model)
+            if self._llm_factory is None and not (cfg.llm.resolved_api_keys() or is_loopback_url(cfg.llm.base_url)):
                 raise ValueError("LLM_API_KEY is not configured")
+            same_repo = [job for job in self._active_jobs.values() if git_root is not None and job.git_root == git_root]
+            if git_root in self._rolling_back or (
+                same_repo and (cfg.require_command_approval or any(job.require_approval for job in same_repo))
+            ):
+                raise SolveConflictError("A Solve or rollback is already running in this Git worktree")
             cfg.max_steps = cfg.max_steps if max_steps is None else max_steps
-            cfg.max_cost_usd = cfg.max_cost_usd if max_cost_usd is None else max_cost_usd
             if type(cfg.max_steps) is not int or not 1 <= cfg.max_steps <= 100:
                 raise ValueError("max_steps must be an integer between 1 and 100")
-            try:
-                valid_cost = (
-                    type(cfg.max_cost_usd) in (int, float)
-                    and math.isfinite(cfg.max_cost_usd) and cfg.max_cost_usd > 0
-                )
-            except OverflowError:
-                valid_cost = False
-            if not valid_cost:
-                raise ValueError("max_cost_usd must be finite and positive")
-
-            if model is not None:
-                cfg.llm.model = model
+            task_limit = _number(cfg.max_cost_usd, "max_cost_usd", 0, exclusive=True)
+            if max_cost_usd is not None:
+                task_limit = min(task_limit, _number(max_cost_usd, "max_cost_usd", 0, exclusive=True))
+            cfg.max_cost_usd = task_limit
+            for field_name, override in (
+                ("daily_max_cost_usd", daily_max_cost_usd), ("monthly_max_cost_usd", monthly_max_cost_usd),
+            ):
+                if override is not None:
+                    override = _number(override, field_name, 0)
+                    limit = getattr(cfg, field_name)
+                    setattr(cfg, field_name, override if limit is None else min(limit, override))
             if thinking is not None:
                 cfg.llm.thinking = thinking
             cfg.sandbox.backend = "local"
@@ -1535,14 +1981,17 @@ class DesktopStudioService:
             configs = _load_mcp(mcp_config) if mcp_config is not None else {}
             redactor = _Redactor((*self._secrets(), *cfg.llm.resolved_api_keys(),
                                   *_mcp_secrets(configs.values())))
-            job = _Job(uuid4().hex, workspace, task, rate, redactor, cfg.llm.model)
-            git_lock = self._git_locks.setdefault(workspace, Lock())
+            job = _Job(uuid4().hex, workspace, task, rate, redactor, cfg.llm.model, git_root,
+                       cfg.require_command_approval, overlapping=bool(same_repo))
+            git_lock = self._git_locks.setdefault(git_root or workspace, Lock())
             worker = Thread(
                 name=f"desktop-solve-{job.id}", target=self._run_solve, args=(
                     job, cfg, configs, mcp_strict, explorer_mode, with_repomap_tool, with_verification, git_lock,
                 ),
             )
             worker.start()
+            for sibling in same_repo:
+                sibling.overlapping = True
             self._workers[job.id] = worker
             self._active_jobs[job.id] = self._jobs[job.id] = job
             return job.snapshot()
@@ -1580,9 +2029,12 @@ class DesktopStudioService:
         with_verification: bool, git_lock: LockType,
     ) -> None:
         status, summary = "error", "Solve failed"
-        runtime: LocalWorkspaceRuntime | None = None
+        runtime: _SolveWorkspaceRuntime | None = None
         logger: JsonlTrajectoryLogger | None = None
         next_diff_at = -math.inf
+        checkpoint = False
+        end_snapshot = None
+        rollback_reason = "Unable to record Git snapshots"
 
         def record(event: Event) -> None:
             nonlocal next_diff_at
@@ -1615,11 +2067,46 @@ class DesktopStudioService:
         def current_redactor() -> _Redactor:
             return job.redactor
 
+        def approve(command: str, cwd: str) -> None:
+            self._approve_command(
+                command, cwd, job.stop, job=job, publish=record,
+                disconnected=lambda: bool(job.event_streams) and all(closed() for closed in job.event_streams),
+            )
+
+        def before_write() -> None:
+            root = job.git_root
+            if root is None or runtime is None:
+                return
+            with self._changed:
+                if self._git_writers.get(root) == job.id:
+                    return
+                self._changed.wait_for(lambda: root not in self._git_writers or job.stop.is_set())
+                _check_cancelled(job.stop)
+                self._git_writers[root] = job.id
+                overlapping = job.overlapping
+            # Overlapping jobs can read in parallel. Take the rollback base after a
+            # previous writer has finished and before this job changes anything.
+            if overlapping:
+                try:
+                    runtime.checkpoint(_TASK_CHECKPOINT, as_patch_base=True)
+                except BaseException:
+                    with self._changed:
+                        del self._git_writers[root]
+                        self._changed.notify_all()
+                    raise
+
         try:
-            runtime = _SolveWorkspaceRuntime(job.repo, cfg.sandbox, git_lock, self._settings_path, stop=job.stop)
+            runtime = _SolveWorkspaceRuntime(
+                job.repo, cfg.sandbox, git_lock, self._settings_path, stop=job.stop,
+                approve=approve if cfg.require_command_approval else None,
+                before_write=before_write if job.git_root is not None else None,
+            )
             logger = JsonlTrajectoryLogger(cfg.trajectories_dir / "desktop" / f"{job.id}.jsonl")
             with ExitStack() as resources:
                 resources.enter_context(runtime)
+                if job.git_root is not None:
+                    runtime.checkpoint(_TASK_CHECKPOINT, as_patch_base=True)
+                    checkpoint = True
                 _check_cancelled(job.stop)
                 tools = build_default_tool_registry(
                     runtime, enable_verification=with_verification, repo=job.repo.name,
@@ -1638,12 +2125,14 @@ class DesktopStudioService:
                     for message in manager.errors.values():
                         error(message)
                 _check_cancelled(job.stop)
-                llm = (self._llm_factory or _default_llm)(cfg)
+                budget = _SolveBudget(self._budget, cfg, job.stop)
+                llm = (self._llm_factory(cfg) if self._llm_factory
+                       else OpenAICompatibleClient(cfg.llm, budget=budget))
                 stream = EventStream()
                 stream.subscribe(record)
                 result = AgentController(
-                    _CancellableLLM(llm, job.stop, current_redactor), runtime,
-                    _CancellableTools(tools, job.stop, current_redactor),
+                    _CancellableLLM(llm, budget, current_redactor, per_attempt=self._llm_factory is None), runtime,
+                    _CancellableTools(tools, job.stop, current_redactor, before_write),
                     event_stream=stream, config=cfg, explorer_mode=explorer_mode,
                 ).run(job.task, run_id=job.id)
                 with self._changed:
@@ -1662,7 +2151,28 @@ class DesktopStudioService:
                 else:
                     with self._changed:
                         job.patch = job.redactor.text(patch)
+            if runtime is not None and checkpoint:
+                try:
+                    end_snapshot = runtime.end_snapshot()
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    error(str(exc))
             with self._changed:
+                was_writer = job.git_root is not None and self._git_writers.get(job.git_root) == job.id
+                if was_writer and job.git_root is not None:
+                    del self._git_writers[job.git_root]
+                if job.git_root is None:
+                    job.rollback_status = "unavailable_non_git"
+                    rollback_reason = "The workspace is outside a Git worktree"
+                elif (not was_writer and runtime is not None and end_snapshot is not None
+                      and (job.git_root in self._git_writers or runtime.has_task_changes(end_snapshot))):
+                    job.rollback_status = "unavailable"
+                    rollback_reason = "The Git worktree changed without a recorded task write"
+                elif runtime is not None and end_snapshot is not None:
+                    job.rollback_status = "available"
+                    job.rollback_handle = runtime, end_snapshot
+                else:
+                    job.rollback_status = "unavailable"
+                job.rollback_reason = None if job.rollback_handle is not None else rollback_reason
                 if job.stop.is_set():
                     status, summary = "cancelled", "Solve cancelled"
                 clean = self._record(job, Event(job.id, "local", job.steps, EventType.TASK_FINISHED, {
@@ -1699,7 +2209,58 @@ class DesktopStudioService:
             if job_id in self._active_jobs:
                 job.stop.set()
                 job.status = "cancelling"
+                self._changed.notify_all()
             return job.snapshot()
+
+    def rollback_job(self, job_id: str) -> dict[str, Any]:
+        self._require_trusted_workspace()
+        with self._changed:
+            job = self._jobs[job_id]
+            root = job.git_root
+            if (self._closing or root is None or job.rollback_handle is None
+                    or job.rollback_status != "available" or root in self._rolling_back
+                    or self._terminal_run is not None
+                    or any(other.git_root == root for other in self._active_jobs.values())):
+                raise SolveConflictError(job.rollback_reason or "Rollback is currently unavailable")
+            runtime, snapshot = job.rollback_handle
+            self._rolling_back.add(root)
+        try:
+            with self._files_lock:
+                try:
+                    restored = runtime.rollback_if_unchanged(snapshot)
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    with self._changed:
+                        job.rollback_status = "unavailable"
+                        job.rollback_reason = "Git could not restore the task checkpoint"
+                    raise SolveConflictError(job.rollback_reason) from None
+            with self._changed:
+                job.rollback_handle = None
+                if not restored:
+                    job.rollback_status = "unavailable_drifted"
+                    job.rollback_reason = "The Git index or worktree changed after the task ended"
+                    raise SolveConflictError(job.rollback_reason)
+                job.rollback_status = "rolled_back"
+                return job.snapshot()
+        finally:
+            with self._changed:
+                self._rolling_back.remove(root)
+                self._changed.notify_all()
+
+    @contextmanager
+    def watch_job_stream(self, job_id: str, disconnected: Callable[[], bool]) -> Iterator[None]:
+        with self._changed:
+            job = self._jobs[job_id]
+            job.event_streams.add(disconnected)
+        try:
+            yield
+        finally:
+            with self._changed:
+                job.event_streams.discard(disconnected)
+                if not job.event_streams:
+                    for approval in self._approvals.values():
+                        if approval.details["job_id"] == job_id:
+                            approval.decision = "disconnected"
+                self._changed.notify_all()
 
     def subscribe_events(
         self, job_id: str, *, after: int = 0, heartbeat: float = 10.0,
@@ -1814,3 +2375,6 @@ class DesktopStudioService:
         for worker in workers:
             if worker is not current_thread():
                 worker.join()
+        with self._changed:
+            self._changed.wait_for(lambda: not self._rolling_back)
+            self._credentials.clear()

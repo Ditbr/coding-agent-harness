@@ -11,6 +11,7 @@ import tomllib
 from contextlib import ExitStack, contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 from threading import Barrier, Event, Lock, Thread
 from types import SimpleNamespace
@@ -43,6 +44,8 @@ PROBE = SETTINGS + "/test"
 GIT_CHECK = "/api/studio/git/check"
 FILES = "/api/studio/files"
 TERMINAL = "/api/studio/terminal"
+APPROVALS = "/api/studio/approvals"
+CREDENTIALS = "/api/studio/credentials"
 RESTRICTED_ERROR = "Workspace is in restricted mode; trust the workspace to run code or modify files"
 
 
@@ -251,6 +254,10 @@ def test_token_auth_status_and_browser_boundaries(studio, workspace, monkeypatch
             "model": "synthetic-model",
             "usd_to_cny": 7.2, "active_job": None,
             "active_jobs": [], "active_job_count": 0, "max_concurrent_jobs": 4,
+            "budget": {
+                "daily_spent_usd": 0, "monthly_spent_usd": 0, "daily_reserved_usd": 0, "monthly_reserved_usd": 0,
+                "daily_limit_usd": None, "monthly_limit_usd": None,
+            },
         }
         assert all(value not in json.dumps(data) for value in (KEY, OTHER_KEY, TOKEN))
         assert request(port, "/dashboard")[0] == 200
@@ -613,7 +620,8 @@ def test_invalid_solve_inputs(workspace, tmp_path, params):
         assert api(port, JOB_PATH) == (200, {"jobs": []})
 
 
-def test_no_llm_configuration_fails_before_enqueuing(studio):
+def test_no_llm_configuration_fails_before_enqueuing(studio, monkeypatch):
+    monkeypatch.setenv("LLM_BASE_URL", "https://example.invalid/v1")
     assert not studio.status()["llm_configured"]
     assert studio.status()["default_mcp_config"] is None
     with running(studio, token=TOKEN) as port:
@@ -1272,7 +1280,9 @@ def test_settings_persist_merge_clear_and_reset(workspace, tmp_path, monkeypatch
         code, defaults = api(port, SETTINGS)
         assert code == 200
         inspect(defaults, 2)
-        assert set(defaults) == {"llm", "harness", "context", "sandbox", "model_presets", "has_saved_overrides"}
+        assert set(defaults) == {
+            "llm", "harness", "context", "sandbox", "model_presets", "provider_presets", "has_saved_overrides",
+        }
         assert set(defaults["llm"]) == {
             "base_url", "model", "temperature", "max_tokens", "timeout_seconds", "thinking",
             "api_key_configured", "api_key_hint", "api_key_count", "input_cost_per_1m_cny",
@@ -1280,6 +1290,7 @@ def test_settings_persist_merge_clear_and_reset(workspace, tmp_path, monkeypatch
         }
         assert set(defaults["harness"]) == {
             "max_steps", "max_cost_usd", "max_consecutive_duplicates", "recover_tool_loops",
+            "daily_max_cost_usd", "monthly_max_cost_usd", "require_command_approval",
         }
         assert set(defaults["context"]) == {
             "keep_recent_observations", "mask_threshold_chars", "compaction_trigger_tokens",
@@ -2030,3 +2041,263 @@ def test_terminal_cancellation_reaps_process_group(terminal_sandbox, workspace, 
         finally:
             studio.cancel_terminal()
             worker.join(timeout=5)
+
+
+@pytest.mark.parametrize(("command", "dangerous"), [
+    ("git status --short", False), ("git diff", False), ("git log -1", False),
+    ("cat number.py", False), ("pytest -q", False), ("ruff check src", False), ("mypy src", False),
+    ("rm -rf scratch", True), ("git push", True), ("git reset --hard", True), ("git clean -fd", True),
+    ("npm install fixture", True), ("pip uninstall fixture", True), ("curl https://example.invalid", True),
+    ("wget https://example.invalid", True), ("sudo true", True), ("chmod 700 fixture", True),
+    ("echo no > ../outside", True), ("ls && touch fixture", True), ("cat $(echo file)", True),
+    ("git diff --output=../outside", True), ("ruff check --fix .", True), ("cp file ../outside", True),
+])
+def test_command_approval_classification(command, dangerous):
+    result, reason = desktop_service.classify_command_risk(command)
+    assert result is dangerous
+    assert bool(reason) is dangerous
+
+
+def test_solve_approvals_are_scoped_single_use_and_visible_on_sse(workspace, tmp_path, monkeypatch):
+    monkeypatch.setenv("LLM_API_KEY", KEY)
+    replies = [
+        LLMResponse(tool_calls=[ToolCallRequest("allow", "run_command", {
+            "command": f"printf '%s' {KEY} > allowed.txt",
+        })]),
+        LLMResponse(tool_calls=[ToolCallRequest("deny", "run_command", {"command": "touch denied.txt"})]),
+        LLMResponse(tool_calls=[ToolCallRequest("finish", "finish", {"summary": "Completed"})]),
+    ]
+    service = DesktopStudioService(workspace, llm_factory=lambda _: MockLLMClient(replies))
+    peer = DesktopStudioService(workspace, tmp_path / "other-runs")
+    service.update_settings({"harness": {"require_command_approval": True}})
+    with running(service, token=TOKEN) as port, running(peer, token=OTHER_KEY) as other_port:
+        assert api(port, APPROVALS, token=None)[0] == 401
+        assert request(port, APPROVALS, token=TOKEN, headers={"Host": "example.invalid"})[0] == 403
+        _, job = api(port, START, "POST", {"task": "Exercise command approval"})
+        with connection(port) as client:
+            client.request("GET", f"{JOB_PATH}/{job['job_id']}/events", headers={"X-Harness-Token": TOKEN})
+            stream = client.getresponse()
+            decisions, resolved = [], []
+            while (packet := sse_packet(stream)) is not None:
+                if packet[0] == "event: done":
+                    assert sse_data(packet)["status"] == "finished"
+                    break
+                if not packet[0].startswith("id: "):
+                    continue
+                event = sse_data(packet)
+                assert KEY not in json.dumps(event)
+                if event["event_type"] == "approval_resolved":
+                    resolved.append(event["payload"]["decision"])
+                if event["event_type"] != "approval_required":
+                    continue
+                detail = event["payload"]
+                route = f"{APPROVALS}/{detail['id']}/decision"
+                assert detail["source"] == "solve" and detail["job_id"] == job["job_id"]
+                assert api(port, APPROVALS) == (200, {"approvals": [detail]})
+                assert api(other_port, route, "POST", {"decision": "allow_once"}, token=OTHER_KEY)[0] == 404
+                marker = workspace / ("allowed.txt" if not decisions else "denied.txt")
+                assert not marker.exists()
+                decision = "deny" if decisions else "allow_once"
+                assert api(port, route, "POST", {"decision": decision})[0] == 200
+                assert api(port, route, "POST", {"decision": "allow_once"})[0] in (404, 409)
+                decisions.append(decision)
+            assert decisions == resolved == ["allow_once", "deny"]
+        assert (workspace / "allowed.txt").exists()
+        assert not (workspace / "denied.txt").exists()
+        log = tmp_path / "trajectories" / "desktop" / f"{job['job_id']}.jsonl"
+        assert KEY not in log.read_text()
+
+
+@pytest.mark.parametrize("resolution", ["expiry", "cancel", "disconnect", "shutdown"])
+def test_pending_terminal_approvals_fail_closed(workspace, resolution):
+    service = DesktopStudioService(workspace, approval_timeout=.8 if resolution == "expiry" else 5)
+    service.update_settings({"harness": {"require_command_approval": True}})
+    marker = workspace / "terminal-marker"
+    with running(service, token=TOKEN) as port, connection(port) as client:
+        client.request("POST", TERMINAL + "/exec", json.dumps({"command": "touch terminal-marker"}),
+                       {"X-Harness-Token": TOKEN})
+        with service._changed:
+            assert service._changed.wait_for(lambda: bool(service._approvals), timeout=3)
+        _, listing = api(port, APPROVALS)
+        assert listing["approvals"][0]["source"] == "terminal"
+        if resolution == "cancel":
+            assert api(port, TERMINAL + "/cancel", "POST", {})[1]["cancelled"]
+        elif resolution == "disconnect":
+            client.close()
+        elif resolution == "shutdown":
+            service.shutdown()
+        if resolution != "disconnect":
+            result = client.getresponse()
+            assert result.status == 403
+            assert "Command approval" in json.loads(result.read())["error"]
+        with service._changed:
+            assert service._changed.wait_for(lambda: service._terminal_run is None, timeout=3)
+        assert api(port, APPROVALS) == (200, {"approvals": []})
+        assert not marker.exists()
+
+
+@pytest.mark.parametrize("drift", [None, "index", "worktree"])
+def test_task_rollback_restores_dirty_index_and_worktree_or_refuses_drift(workspace, drift):
+    tracked = workspace / "number.py"
+    untracked = workspace / "preexisting.txt"
+    tracked.write_bytes(b"value = 2\n")
+    subprocess.run(["git", "add", "--", "number.py"], cwd=workspace, check=True)
+    tracked.write_bytes(b"value = 3\n")
+    untracked.write_bytes(b"preexisting\x00\xff")
+    original_index = subprocess.check_output(["git", "show", ":number.py"], cwd=workspace)
+    replies = [
+        LLMResponse(tool_calls=[ToolCallRequest("edit", "run_command", {"command": (
+            "printf 'value = 4\n' > number.py; git add number.py; printf 'value = 5\n' > number.py; "
+            "printf replaced > preexisting.txt; touch created.txt"
+        )})]),
+        LLMResponse(tool_calls=[ToolCallRequest("finish", "finish", {"summary": "Completed"})]),
+    ]
+    service = DesktopStudioService(workspace, llm_factory=lambda _: MockLLMClient(replies))
+    with running(service, token=TOKEN) as port:
+        _, job = api(port, START, "POST", {"task": "Edit staged, unstaged, and untracked files"})
+        job_id = job["job_id"]
+        list(service.subscribe_events(job_id))
+        assert service.get_job(job_id)["rollback_status"] == "available"
+        if drift == "index":
+            subprocess.run(["git", "add", "--", "number.py"], cwd=workspace, check=True)
+        elif drift == "worktree":
+            untracked.write_bytes(b"user edit")
+        route = f"{JOB_PATH}/{job_id}/rollback"
+        assert api(port, route, "POST", {}, token=None)[0] == 401
+        code, result = api(port, route, "POST", {})
+        if drift is None:
+            assert code == 200 and result["rollback_status"] == "rolled_back"
+            assert not result["rollback_available"]
+            assert tracked.read_bytes() == b"value = 3\n"
+            assert untracked.read_bytes() == b"preexisting\x00\xff"
+            assert subprocess.check_output(["git", "show", ":number.py"], cwd=workspace) == original_index
+            assert not (workspace / "created.txt").exists()
+        else:
+            assert code == 409
+            assert service.get_job(job_id)["rollback_status"] == "unavailable_drifted"
+            assert (workspace / "created.txt").exists()
+            assert tracked.read_bytes() == b"value = 5\n"
+            if drift == "worktree":
+                assert untracked.read_bytes() == b"user edit"
+            else:
+                assert subprocess.check_output(["git", "show", ":number.py"], cwd=workspace) == b"value = 5\n"
+        assert api(port, route, "POST", {})[0] == 409
+
+
+def test_same_worktree_writes_take_turns_and_roll_back_independently(workspace):
+    first_written, finish_first = Event(), Event()
+    tracked = workspace / "number.py"
+
+    class FirstWriter(MockLLMClient):
+        def chat(self, messages, tools=None):
+            if self.calls:
+                first_written.set()
+                assert finish_first.wait(5)
+            return super().chat(messages, tools)
+
+    def edits(old, new):
+        return [
+            LLMResponse(tool_calls=[ToolCallRequest("edit", "edit_file", {
+                "path": "number.py", "old_str": f"value = {old}", "new_str": f"value = {new}",
+            })]),
+            LLMResponse(tool_calls=[ToolCallRequest("finish", "finish", {"summary": "Completed"})]),
+        ]
+
+    def factory(config):
+        return FirstWriter(edits(1, 2)) if config.llm.model == "first" else MockLLMClient(edits(2, 3))
+
+    service = DesktopStudioService(workspace, llm_factory=factory)
+    try:
+        first = service.start_solve("Change the first value", model="first")["job_id"]
+        assert first_written.wait(5)
+        second = service.start_solve("Change the next value", model="second")["job_id"]
+        for _, event in service.subscribe_events(second, heartbeat=.1):
+            if event and event["event_type"] == "action":
+                break
+        assert tracked.read_text() == "value = 2\n"
+        finish_first.set()
+        list(service.subscribe_events(first))
+        list(service.subscribe_events(second))
+        assert tracked.read_text() == "value = 3\n"
+        assert service.rollback_job(second)["rollback_status"] == "rolled_back"
+        assert tracked.read_text() == "value = 2\n"
+        assert service.rollback_job(first)["rollback_status"] == "rolled_back"
+        assert tracked.read_text() == "value = 1\n"
+    finally:
+        finish_first.set()
+        service.shutdown()
+
+
+def test_managed_credentials_are_address_bound_and_never_persisted(workspace, tmp_path):
+    path = tmp_path / "settings.json"
+    calls = []
+
+    def probe(url, key, timeout):
+        calls.append((url, key, timeout))
+        return 200, b'{"data":[]}'
+
+    service = DesktopStudioService(workspace, settings_path=path, probe_fn=probe, no_persist_secrets=True)
+    url = "https://example.invalid/v1"
+    with running(service, token=TOKEN) as port:
+        assert api(port, CREDENTIALS, "POST", {"base_url": url, "api_key": KEY}, token=None)[0] == 401
+        assert api(port, SETTINGS, "POST", {"llm": {"base_url": url, "api_key": KEY}})[0] == 200
+        assert KEY not in path.read_text()
+        code, result = api(port, SETTINGS)
+        assert code == 200 and result["llm"]["api_key_hint"] == "configured"
+        presets = result["provider_presets"]
+        assert {item["id"] for item in presets} == {"deepseek", "openai", "glm", "qwen", "ollama"}
+        assert all(item["pricing_date"] and item["models"] for item in presets)
+        assert api(port, PROBE, "POST", {"base_url": "https://other.example.invalid/v1/"})[0] == 400
+        assert not calls
+        assert api(port, CREDENTIALS, "POST", {"base_url": url + "/", "api_keys": [OTHER_KEY]}) == (
+            200, {"configured": True},
+        )
+        assert api(port, PROBE, "POST", {})[1]["ok"]
+        assert calls[-1][:2] == (url + "/models", OTHER_KEY)
+        assert api(port, CREDENTIALS, "POST", {"base_url": url}) == (200, {"configured": False})
+        assert api(port, PROBE, "POST", {})[0] == 400
+        assert api(port, PROBE, "POST", {"base_url": "http://[::1]:11434/v1"})[1]["ok"]
+        assert calls[-1][:2] == ("http://[::1]:11434/v1/models", "")
+        assert all(secret not in path.read_text() for secret in (KEY, OTHER_KEY))
+
+
+def test_solve_budget_is_shared_before_network_io(workspace, tmp_path, monkeypatch):
+    entered, release = Event(), Event()
+    hits = []
+    response = {"choices": [{"message": {"tool_calls": [{
+        "id": "done", "function": {"name": "finish", "arguments": '{"summary":"Done"}'},
+    }]}}], "usage": {"prompt_tokens": 1, "completion_tokens": 30}}
+
+    def send(request, timeout):
+        hits.append(request)
+        entered.set()
+        assert release.wait(5)
+        return BytesIO(json.dumps(response).encode())
+
+    monkeypatch.setattr("urllib.request.build_opener", lambda *args: SimpleNamespace(open=send))
+    settings = tmp_path / "shared" / "settings.json"
+    first = DesktopStudioService(workspace, settings_path=settings)
+    first.update_settings({
+        "harness": {"daily_max_cost_usd": .10, "monthly_max_cost_usd": .20},
+        "llm": {"max_tokens": 64, "output_cost_per_1m_cny": 7200},
+    })
+    other = tmp_path / "other"
+    other.mkdir()
+    second = DesktopStudioService(other, settings_path=settings)
+    try:
+        active = first.start_solve("Hold the reservation")["job_id"]
+        assert entered.wait(5)
+        blocked = second.start_solve("Attempt concurrent request", daily_max_cost_usd=1)["job_id"]
+        list(second.subscribe_events(blocked))
+        assert any("daily LLM budget" in message for message in second.get_job(blocked)["errors"])
+        assert second.get_job(blocked)["rollback_status"] == "unavailable_non_git"
+        assert len(hits) == 1 and not hits[0].has_header("Authorization")
+        assert second.status()["budget"]["daily_reserved_usd"] >= .064
+        release.set()
+        list(first.subscribe_events(active))
+        assert second.status()["budget"]["daily_reserved_usd"] == 0
+        assert second.status()["budget"]["daily_spent_usd"] == .030001
+    finally:
+        release.set()
+        first.shutdown()
+        second.shutdown()

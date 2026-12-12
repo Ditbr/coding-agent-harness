@@ -106,7 +106,7 @@
                 </div>
               </div>
               <div id="events" class="events" role="log" data-i18n-aria="eventLog"></div>
-              <article id="thread-summary" class="thread-summary" hidden><h2 data-i18n="runSummary"></h2><p id="summary-text"></p><pre id="summary-errors" hidden></pre></article>
+              <article id="thread-summary" class="thread-summary" hidden><h2 data-i18n="runSummary"></h2><div id="summary-text"></div><pre id="summary-errors" hidden></pre><div class="thread-actions"><button id="rollback-job" type="button" data-i18n="rollbackUndo" disabled></button><p id="rollback-message" class="message" role="status" hidden></p></div></article>
             </div>
           </div>
           <div class="composer-area">
@@ -283,7 +283,7 @@
     </section>
 
     <section id="settings" class="panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
-      <header class="panel-header drag"><h1 data-i18n="settings"></h1></header>
+      <header class="panel-header drag"><h1 data-i18n="settings"></h1><button id="reopen-onboarding" type="button" data-i18n="onboardingReopen"></button></header>
       <div class="content">
         <section class="card" aria-labelledby="appearance-title">
           <div class="card-heading"><h2 id="appearance-title" data-i18n="appearance"></h2><p data-i18n="appearanceHelp"></p></div>
@@ -298,6 +298,13 @@
         <p class="settings-storage" data-i18n="storageHelp"></p>
         <form id="settings-form" class="form-stack" autocomplete="off">
           <fieldset id="settings-fields" class="form-stack" disabled>
+            <section class="card form-stack" aria-labelledby="provider-title">
+              <div class="card-heading"><h2 id="provider-title" data-i18n="providerPresets"></h2><p data-i18n="providerPresetsHelp"></p></div>
+              <div id="provider-presets" class="preset-row" role="group" data-i18n-aria="providerPresets"></div>
+              <div id="provider-models" class="preset-row" role="group" data-i18n-aria="model"></div>
+              <p id="provider-note" class="muted" hidden></p>
+              <div class="keychain-row"><span data-i18n="keychainLabel"></span><span id="keychain-badge" class="badge"></span><small id="keychain-detail"></small></div>
+            </section>
             <section class="card form-stack" aria-labelledby="gateway-title">
               <div class="card-heading"><h2 id="gateway-title" data-i18n="gatewaySettings"></h2><p data-i18n="gatewayHelp"></p></div>
               <div id="gateway-fields" class="field-grid"></div>
@@ -310,6 +317,11 @@
               <div id="sampling-fields" class="field-grid"></div>
             </section>
             <section class="card form-stack" aria-labelledby="rates-title"><h2 id="rates-title" data-i18n="billing"></h2><div id="billing-fields" class="field-grid"></div></section>
+            <section class="card form-stack" aria-labelledby="budget-title">
+              <div class="card-heading"><h2 id="budget-title" data-i18n="budgetTitle"></h2><p data-i18n="budgetHelp"></p></div>
+              <div id="budget-fields" class="field-grid"></div>
+              <dl id="budget-summary" class="budget-summary" hidden></dl>
+            </section>
             <section class="card form-stack" aria-labelledby="runtime-title">
               <h2 id="runtime-title" data-i18n="runtime"></h2>
               <div class="settings-group"><h3 data-i18n="harness"></h3><div id="harness-fields" class="field-grid"></div></div>
@@ -326,5 +338,61 @@
       </div>
     </section>
   </main>
+
+  <div id="approval" class="modal" role="alertdialog" aria-modal="true" aria-labelledby="approval-title" hidden>
+    <div class="modal-card">
+      <div class="modal-header"><h2 id="approval-title" data-i18n="approvalTitle"></h2><span id="approval-source" class="badge"></span></div>
+      <dl class="approval-facts">
+        <div><dt data-i18n="approvalReason"></dt><dd id="approval-reason"></dd></div>
+        <div><dt data-i18n="approvalDirectory"></dt><dd id="approval-cwd" class="mono"></dd></div>
+      </dl>
+      <h3 class="modal-subtitle" data-i18n="approvalCommand"></h3>
+      <pre id="approval-command" class="details mono" tabindex="0"></pre>
+      <p id="approval-expires" class="muted"></p>
+      <p id="approval-message" class="message" role="status" hidden></p>
+      <div class="modal-actions">
+        <button id="approval-deny" class="danger" type="button" data-i18n="approvalDeny"></button>
+        <button id="approval-allow" type="button" data-i18n="approvalAllowOnce"></button>
+      </div>
+    </div>
+  </div>
+
+  <div id="onboarding" class="modal" role="dialog" aria-modal="true" aria-labelledby="onboarding-title" hidden>
+    <div class="modal-card wide">
+      <div class="modal-header"><h2 id="onboarding-title" data-i18n="onboardingTitle"></h2><button id="onboarding-skip" type="button" data-i18n="onboardingSkip"></button></div>
+      <ol class="onboarding-steps">
+        <li id="onboarding-tab-1"><span data-i18n="onboardingStep1"></span></li>
+        <li id="onboarding-tab-2"><span data-i18n="onboardingStep2"></span></li>
+        <li id="onboarding-tab-3"><span data-i18n="onboardingStep3"></span></li>
+      </ol>
+      <div id="onboarding-panel-1" class="form-stack">
+        <p data-i18n="onboardingStep1Help"></p>
+        <div id="onboarding-providers" class="preset-row" role="group" data-i18n-aria="providerPresets"></div>
+        <div id="onboarding-models" class="preset-row" role="group" data-i18n-aria="model"></div>
+        <div class="field-grid">
+          <label class="field"><span data-i18n="model"></span><input id="onboarding-model" type="text" spellcheck="false"></label>
+          <label class="field"><span data-i18n="daily_max_cost_usd"></span><input id="onboarding-daily" type="number" min="0" step="any" data-i18n-placeholder="budgetNoLimit"></label>
+          <label class="field"><span data-i18n="monthly_max_cost_usd"></span><input id="onboarding-monthly" type="number" min="0" step="any" data-i18n-placeholder="budgetNoLimit"></label>
+        </div>
+        <label class="check"><input id="onboarding-approval" type="checkbox"><span data-i18n="require_command_approval"></span></label>
+      </div>
+      <div id="onboarding-panel-2" class="form-stack" hidden>
+        <p data-i18n="onboardingStep2Help"></p>
+        <label class="field"><span data-i18n="apiKey"></span><input id="onboarding-key" type="password" autocomplete="new-password" spellcheck="false"></label>
+        <p id="onboarding-key-note" class="muted"></p>
+        <div class="field-actions"><button id="onboarding-test" type="button" data-i18n="testConnection"></button></div>
+        <div id="onboarding-probe" class="probe-result" role="status" hidden></div>
+      </div>
+      <div id="onboarding-panel-3" class="form-stack" hidden>
+        <p data-i18n="onboardingStep3Help"></p>
+        <div class="field-actions"><button id="onboarding-switch" type="button" data-i18n="onboardingSwitchWorkspace"></button></div>
+      </div>
+      <p id="onboarding-message" class="message" role="status" hidden></p>
+      <div class="modal-actions">
+        <button id="onboarding-back" type="button" data-i18n="onboardingBack" hidden></button>
+        <button id="onboarding-next" class="primary" type="button" data-i18n="onboardingNext"></button>
+      </div>
+    </div>
+  </div>
 </body>
 </html>

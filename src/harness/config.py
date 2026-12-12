@@ -112,12 +112,17 @@ class HarnessConfig:
     context: ContextConfig = field(default_factory=ContextConfig)
     max_steps: int = 40
     max_cost_usd: float = 0.50
+    daily_max_cost_usd: float | None = None
+    monthly_max_cost_usd: float | None = None
+    require_command_approval: bool = False
     max_consecutive_duplicates: int = 3
     recover_tool_loops: bool = False
     trajectories_dir: Path = field(default_factory=lambda: Path("trajectories"))
 
     @classmethod
     def from_env(cls) -> HarnessConfig:
+        daily_limit = os.getenv("HARNESS_DAILY_MAX_COST_USD")
+        monthly_limit = os.getenv("HARNESS_MONTHLY_MAX_COST_USD")
         return cls(
             llm=LLMConfig.from_env(),
             sandbox=SandboxConfig(
@@ -134,5 +139,8 @@ class HarnessConfig:
             ),
             max_steps=int(os.getenv("HARNESS_MAX_STEPS", "40")),
             max_cost_usd=float(os.getenv("HARNESS_MAX_COST_USD", "0.50")),
+            daily_max_cost_usd=float(daily_limit) if daily_limit else None,
+            monthly_max_cost_usd=float(monthly_limit) if monthly_limit else None,
+            require_command_approval=os.getenv("HARNESS_REQUIRE_COMMAND_APPROVAL", "").lower() in ("1", "true"),
             trajectories_dir=Path(os.getenv("HARNESS_TRAJECTORIES_DIR", "trajectories")),
         )

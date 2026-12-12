@@ -106,7 +106,8 @@ test("renderer uses a restrictive CSP and the preload exposes only approved IPC"
   const exposed = [...preload.matchAll(/ipcRenderer\.invoke\("(harness:[\w-]+)"/g)].map(match => match[1]);
   assert.deepEqual(exposed, [
     "harness:get-session", "harness:pick-directory", "harness:pick-file",
-    "harness:copy-text", "harness:set-workspace", "harness:select-workspace", "harness:close-workspace", "harness:browser",
+    "harness:copy-text", "harness:set-workspace", "harness:select-workspace", "harness:close-workspace",
+    "harness:get-credentials-status", "harness:save-credentials", "harness:clear-credentials", "harness:browser",
   ]);
 });
 
@@ -1322,7 +1323,7 @@ test("workspace trust controls launcher choice, dotenv loading, and duplicate op
   });
   const { findExecutable, setWorkspace, descendants, currentSession, closeWorkspace, initializeWorkspace } = runInNewContext(main +
     "\n({ findExecutable, setWorkspace, descendants, currentSession, closeWorkspace, initializeWorkspace });", {
-    __dirname: dev + "/desktop", setTimeout, clearTimeout,
+    __dirname: dev + "/desktop", setTimeout, clearTimeout, URL,
     process: {
       platform: "linux", env, on() {},
       kill(group, signal) {
@@ -1543,11 +1544,12 @@ test("Studio proxy allows only declared APIs and serves translations alongside t
   const id = "ab".repeat(16);
   for (const allowed of ["status", "git/check", "settings", "settings/test", "solve/start", "solve/jobs", "solve/jobs/" + id,
     "solve/jobs/" + id + "/events", "solve/jobs/" + id + "/cancel", "mcp/discover", "mcp/config-example", "pool/status", "pool/gc",
+    "solve/jobs/" + id + "/rollback", "approvals", "approvals/" + id + "/decision",
     "files/list", "files/read", "files/write", "files/mkdir", "files/rename", "files/delete",
     "terminal/status", "terminal/exec", "terminal/cancel"]) {
     assert.ok(route.test("/api/studio/" + allowed), allowed);
   }
-  for (const denied of ["settings/", "settings/reset", "settings/test/extra", "settings%2ftest", "solve/jobs/", "solve/jobs/cancel",
+  for (const denied of ["credentials", "approvals/decision", "settings/", "settings/reset", "settings/test/extra", "settings%2ftest", "solve/jobs/", "solve/jobs/cancel",
     "solve/jobs/" + id.toUpperCase(), "solve/jobs/" + id + "/extra", "solve/jobs/" + id.slice(1), "../settings", "pool/unknown", "files/exec", "files/read/extra", "terminal/shell", "terminal/exec/extra"]) {
     assert.equal(route.test("/api/studio/" + denied), false, denied);
   }
@@ -1914,7 +1916,8 @@ test("real workspace pool routes tokens, shares settings, and stops backend proc
     : path.join(root, ".venv", "bin", "coding-harness");
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
     !/^(?:LLM_|HARNESS_|SANDBOX_|DOCKER_CONTEXT$)/i.test(name)));
-  const pool = runInNewContext(await read("main.js") + "\n({ setWorkspace, selectWorkspace, closeWorkspace, proxyStudio, workspaces });", {
+  const pool = runInNewContext(await read("main.js") +
+    "\n({ setWorkspace, selectWorkspace, closeWorkspace, proxyStudio, workspaces, credentialsOperation });", {
     __dirname: desktopDir, setTimeout, clearTimeout, Buffer, Request, Response, URL, AbortSignal,
     process: { platform: process.platform, env: { ...env, HARNESS_BIN: executable }, kill: process.kill, on() {} },
     require: name => name === "electron" ? { app, protocol: { registerSchemesAsPrivileged() {} } } : require(name),
@@ -1974,6 +1977,8 @@ test("real workspace pool routes tokens, shares settings, and stops backend proc
     assert.equal(saved.status, 200);
     assert.equal((await saved.json()).llm.model, "synthetic-model");
     assert.equal((await (await request("settings", beta.token)).json()).llm.model, "synthetic-model");
+    assert.doesNotMatch(await readFile(path.join(appData, "harness-config.json"), "utf8"), /api_key|synthetic-fixture-key/);
+    assert.equal((await pool.credentialsOperation("status")).storage, "memory");
 
     const started = await Promise.all([
       request("solve/start", alpha.token, { data: { task: "Solve fixture alpha", max_steps: 1 } }),
@@ -2001,6 +2006,11 @@ test("real workspace pool routes tokens, shares settings, and stops backend proc
     const reopened = await pool.setWorkspace(directories[0], true);
     const reopenedChild = pool.workspaces.get(reopened.activeWorkspaceId).child;
     assert.notEqual(reopened.token, alpha.token);
+    assert.equal((await (await request("settings", reopened.token)).json()).llm.api_key_configured, true);
+    assert.equal((await pool.credentialsOperation("clear")).configured, false);
+    for (const session of [reopened, beta]) {
+      assert.equal((await (await request("settings", session.token)).json()).llm.api_key_configured, false);
+    }
     quit();
     await stopped;
     for (const child of [betaChild, reopenedChild]) {
@@ -2013,5 +2023,732 @@ test("real workspace pool routes tokens, shares settings, and stops backend proc
     quit();
     await stopped;
     await rm(temporary, { recursive: true, force: true });
+  }
+});
+
+test("safeStorage migration verifies persisted ciphertext before removing legacy fields", async () => {
+  const appData = await mkdtemp(path.join(tmpdir(), "harness-credential-migration-"));
+  const configFile = path.join(appData, "harness-config.json");
+  const encryptedFile = path.join(appData, "credentials.enc.json");
+  const config = { llm: {
+    base_url: "https://EXAMPLE.invalid:443/v1/", model: "fixture-model",
+    api_key: "synthetic-migration-primary", api_keys: ["synthetic-migration-secondary"],
+  }, harness: { max_steps: 3 } };
+  const require = createRequire(import.meta.url);
+  const source = await read("main.js") + "\n({ credentialsOperation, loadCredentials, migrateCredentials });";
+  const ciphertext = new Map();
+  let available = true;
+  let decryptions = 0;
+  let failOnReadback = true;
+  const safeStorage = {
+    isEncryptionAvailable: () => available,
+    encryptString(plain) {
+      const blob = randomBytes(32);
+      ciphertext.set(blob.toString("hex"), plain);
+      return blob;
+    },
+    decryptString(blob) {
+      if (failOnReadback && ++decryptions === 2) throw new Error("Synthetic interruption");
+      return ciphertext.get(blob.toString("hex"));
+    },
+  };
+  const context = () => {
+    const app = { isPackaged: false, getPath: () => appData, whenReady: () => new Promise(() => {}), on() {} };
+    return runInNewContext(source, {
+      URL, Buffer, __dirname: desktopDir, process: { platform: process.platform, on() {} },
+      require: name => name === "electron" ? { app, safeStorage, protocol: { registerSchemesAsPrivileged() {} } } : require(name),
+    });
+  };
+  const url = "https://example.invalid/v1";
+  try {
+    await writeFile(configFile, JSON.stringify(config), { mode: 0o600 });
+    await assert.rejects(context().credentialsOperation("status"), /Model credentials could not be read or saved/);
+    assert.deepEqual(JSON.parse(await readFile(configFile, "utf8")), config);
+    assert.doesNotMatch(await readFile(encryptedFile, "utf8"), /synthetic-migration/);
+    failOnReadback = false;
+    const restarted = context();
+    assert.equal((await restarted.credentialsOperation("status")).api_key_count, 2);
+    assert.deepEqual(JSON.parse(await readFile(configFile, "utf8")), {
+      llm: { base_url: config.llm.base_url, model: config.llm.model }, harness: config.harness,
+    });
+    if (!windows) {
+      for (const file of [configFile, encryptedFile]) assert.equal((await stat(file)).mode & 0o777, 0o600);
+    }
+    assert.equal((await context().credentialsOperation("status", url)).api_key_count, 2);
+    assert.equal((await context().credentialsOperation("status", "https://other.example.invalid/v1")).configured, false);
+    assert.equal((await restarted.credentialsOperation("clear", url)).configured, false);
+    assert.equal((await context().credentialsOperation("status", url)).configured, false);
+
+    available = false;
+    const before = await readFile(encryptedFile, "utf8");
+    const status = await restarted.credentialsOperation("save", { base_url: url, api_key: "synthetic-session-only" });
+    assert.equal(status.storage, "memory");
+    assert.equal(status.configured, true);
+    assert.doesNotMatch(JSON.stringify(status), /synthetic-session-only/);
+    assert.equal(await readFile(encryptedFile, "utf8"), before);
+    assert.equal((await context().credentialsOperation("status", url)).configured, false);
+  } finally {
+    await rm(appData, { recursive: true, force: true });
+  }
+});
+
+test("Stage 2B settings presets, keychain, budget, approvals, rollback and onboarding work offline", async t => {
+  const [source, renderer] = await Promise.all([read("renderer/i18n.js"), read("renderer/app.js")]);
+  const { i18n } = i18nContext(source, "zh-CN");
+  const nodes = new Map();
+  const element = (tag = "") => {
+    const node = {
+      tag,
+      children: [],
+      dataset: {},
+      attributes: new Map(),
+      classList: { add() {}, toggle() {} },
+      listeners: new Map(),
+      style: { setProperty(name, value) { this[name] = value; } },
+      type: "",
+      open: false,
+      hidden: false,
+      disabled: false,
+      append(...children) { this.children.push(...children); },
+      before(node) { this.children.unshift(node); },
+      replaceChildren(...children) { this.children = children; },
+      get firstElementChild() { return this.children[0]; },
+      contains(node) { return this.children.includes(node); },
+      addEventListener(type, listener) { this.listeners.set(type, listener); },
+      setAttribute(name, value) { this.attributes.set(name, value); },
+      getAttribute(name) { return this.attributes.get(name); },
+      removeAttribute(name) { this.attributes.delete(name); },
+      querySelector(name) { return this.children.find(child => child.tag === name); },
+      querySelectorAll() { return []; },
+      matches() { return false; },
+      focus() {}, select() {}, setSelectionRange() {},
+    };
+    let stored = "";
+    Object.defineProperty(node, "value", {
+      get: () => stored,
+      set: next => { stored = next == null ? "" : String(next); },
+      enumerable: true,
+    });
+    Object.defineProperty(node, "valueAsNumber", {
+      get: () => (stored === "" ? NaN : Number(stored)),
+      enumerable: true,
+    });
+    return node;
+  };
+  const byId = id => {
+    if (!nodes.has(id)) nodes.set(id, element());
+    return nodes.get(id);
+  };
+  byId("dashboard-frame").contentWindow = { postMessage() {} };
+  const storage = new Map();
+  const themeButtons = themePalettes.flatMap(([id]) => Array.from({ length: 2 }, () => {
+    const button = element("button");
+    button.dataset.themeChoice = id;
+    return button;
+  }));
+  const tabs = ["solve", "dashboard", "mcp", "pool", "settings"].map(panel => {
+    const tab = byId("tab-" + panel);
+    tab.dataset.panel = panel;
+    return tab;
+  });
+  const providerPresets = [
+    { id: "deepseek", label: "DeepSeek", base_url: "https://api.deepseek.com", requires_api_key: true,
+      pricing_date: "2026-12-12", models: [
+        { id: "deepseek-chat", input_cost_per_1m_usd: 0.27, cached_input_cost_per_1m_usd: 0.07,
+          output_cost_per_1m_usd: 1.1, input_cost_per_1m_cny: 1.9, cached_input_cost_per_1m_cny: 0.5,
+          output_cost_per_1m_cny: 7.8 },
+      ] },
+    { id: "ollama", label: "Ollama", base_url: "http://localhost:11434/v1", requires_api_key: false,
+      pricing_date: "2026-12-12", models: [{ id: "qwen3", input_cost_per_1m_usd: 0, cached_input_cost_per_1m_usd: 0,
+        output_cost_per_1m_usd: 0, input_cost_per_1m_cny: 0, cached_input_cost_per_1m_cny: 0,
+        output_cost_per_1m_cny: 0 }] },
+  ];
+  const settingsSnapshot = (overrides = {}) => ({
+    llm: { base_url: "https://api.deepseek.com", model: "deepseek-chat", api_key_configured: false,
+      api_key_count: 0, ...overrides.llm },
+    harness: { daily_max_cost_usd: null, monthly_max_cost_usd: null, require_command_approval: false,
+      ...overrides.harness },
+    context: {}, sandbox: {},
+    model_presets: [],
+    provider_presets: providerPresets,
+    ...Object.fromEntries(Object.entries(overrides).filter(([key]) => key !== "llm" && key !== "harness")),
+  });
+  const budget = {
+    daily_spent_usd: 0.25, monthly_spent_usd: 1.5, daily_reserved_usd: 0.1, monthly_reserved_usd: 0.2,
+    daily_limit_usd: 2, monthly_limit_usd: null,
+  };
+  const approvals = [];
+  const requests = [];
+  const ipc = { status: [], saved: [], cleared: [] };
+  const context = {
+    window: {
+      HarnessI18n: i18n, addEventListener() {},
+      harnessDesktop: {
+        onBrowserState() { return () => {}; },
+        getCredentialsStatus: async payload => {
+          ipc.status.push(payload);
+          return { base_url: payload.base_url, configured: ipc.saved.length > 0, api_key_count: ipc.saved.length,
+            storage: "keychain" };
+        },
+        saveCredentials: async payload => {
+          ipc.saved.push(payload);
+          return { base_url: payload.base_url, configured: true, api_key_count: 1, storage: "keychain" };
+        },
+        clearCredentials: async payload => {
+          ipc.cleared.push(payload);
+          ipc.saved.length = 0;
+          return { base_url: payload.base_url, configured: false, api_key_count: 0, storage: "keychain" };
+        },
+      },
+    },
+    document: {
+      documentElement: { dataset: {} },
+      body: { dataset: {} },
+      getElementById: byId,
+      querySelectorAll: selector => {
+        if (selector === "[data-theme-choice]") return themeButtons;
+        if (selector === "#tabs [role=tab]") return tabs;
+        return [];
+      },
+      createElement: name => element(name),
+      createElementNS: (_namespace, name) => element(name),
+      createTextNode: text => ({ textContent: text }),
+      createDocumentFragment: () => element("fragment"),
+    },
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    AbortController, URL, URLSearchParams, clearTimeout, setTimeout, crypto: webcrypto,
+    ResizeObserver: class { observe() {} },
+  };
+  const setup = renderer.slice(0, renderer.indexOf("\nbuildSettings();")) + `
+    renderKeyHints = renderProbe = renderPool = renderGc = renderDiscovery =
+      scheduleSnapshot = followThread = renderFiles = renderFileAction = renderFileBreadcrumbs =
+      renderBrowserState = translateWorkspaceOutput = () => {};
+    buildSettings();
+    bindThemeControls();
+    bindStage2B();
+    byId("solve-form").reset = () => {};
+    ({
+      applySettings, loadSettings, saveSettings, getSetting, applySession,
+      renderProviderPresets, renderKeychain, renderBudget, renderApproval, renderRollback,
+      refreshCredentialsStatus, refreshApprovals, decideApproval, noteApproval, resolveApproval,
+      rollbackJob, updateSnapshot, openOnboarding, closeOnboarding, renderOnboarding,
+      advanceOnboarding, testOnboardingConnection,
+      setThread: job => { thread = { snapshot: job, abort: new AbortController(), calls: new Map(), cards: [], cursor: 0 }; },
+      append: event => appendEvent(thread, event),
+      approvalList: () => workspace.approvals,
+      budgetState: () => workspace.budget,
+      setRestricted: () => { session.trustWorkspace = false; renderWorkbenchCapabilities(); },
+    });
+  `;
+  const openWindow = (globals = {}) => runInNewContext(setup, { ...context, setInterval() {}, ...globals });
+  const workspaceFixture = (...ids) => {
+    const workspaces = ids.map((id, index) => ({
+      id, workspaceDir: "/fixture/" + id, token: "fixture-" + id,
+      apiBaseUrl: "http://127.0.0.1:" + (49300 + index), trustWorkspace: true,
+    }));
+    return id => ({ ...workspaces.find(entry => entry.id === id), activeWorkspaceId: id, platform: "linux", workspaces });
+  };
+  const reply = (json, ok = true, status = 200) => ({ ok, status, json: async () => json });
+  const baseFetch = (route, { method = "GET", body } = {}) => {
+    requests.push([route, method, body]);
+    if (route === "/api/studio/status") return reply({ default_mcp_config: "", git: null, budget });
+    if (route === "/api/studio/settings" && method === "GET") return reply(settingsSnapshot());
+    if (route === "/api/studio/settings" && method === "POST") return reply(settingsSnapshot({ llm: { model: "deepseek-reasoner" } }));
+    if (route === "/api/studio/approvals" && method === "GET") return reply({ approvals: [...approvals] });
+    if (route === "/api/studio/solve/jobs") return reply({ jobs: [] });
+    return reply({});
+  };
+
+  await t.test("provider presets fill the gateway, model and reference rates", async () => {
+    const fixture = openWindow({ fetch: baseFetch });
+    fixture.applySession(workspaceFixture("alpha")("alpha"));
+    await delay(0);
+    assert.equal(fixture.getSetting("llm", "model").value, "deepseek-chat");
+    const providerButtons = () => byId("provider-presets").children[0].children;
+    assert.deepEqual(providerButtons().map(button => button.textContent), ["DeepSeek", "Ollama"]);
+    fixture.getSetting("llm", "model").value = "unrelated-model";
+    providerButtons()[0].listeners.get("click")();
+    assert.equal(fixture.getSetting("llm", "base_url").value, "https://api.deepseek.com");
+    assert.equal(fixture.getSetting("llm", "model").value, "deepseek-chat");
+    assert.equal(fixture.getSetting("llm", "input_cost_per_1m_cny").value, "1.9");
+    assert.equal(fixture.getSetting("llm", "output_cost_per_1m_cny").value, "7.8");
+    assert.equal(providerButtons()[0].getAttribute("aria-pressed"), "true");
+    assert.match(byId("provider-note").textContent, /0\.27/);
+    assert.equal(byId("provider-note").hidden, false);
+    providerButtons()[1].listeners.get("click")();
+    assert.equal(fixture.getSetting("llm", "base_url").value, "http://localhost:11434/v1");
+    assert.equal(fixture.getSetting("llm", "model").value, "qwen3");
+    assert.match(byId("provider-note").textContent, /本地回环免密/);
+    assert.equal(providerButtons()[1].getAttribute("aria-pressed"), "true");
+    assert.equal(providerButtons()[0].getAttribute("aria-pressed"), "false");
+  });
+
+  await t.test("credentials go through the keychain bridge and show the protection label", async () => {
+    const fixture = openWindow({ fetch: baseFetch });
+    fixture.applySession(workspaceFixture("alpha")("alpha"));
+    await delay(0);
+    assert.equal(byId("keychain-badge").textContent, i18n.t("keychainEncrypted"));
+    assert.equal(byId("keychain-detail").textContent, i18n.t("keychainNone"));
+    assert.equal(ipc.status.at(-1).base_url, "https://api.deepseek.com");
+    byId("api-key").value = "synthetic-keychain-key";
+    await fixture.saveSettings();
+    assert.equal(ipc.saved.at(-1).base_url, "https://api.deepseek.com");
+    assert.equal(ipc.saved.at(-1).api_key, "synthetic-keychain-key");
+    assert.equal(ipc.saved.at(-1).api_keys, "");
+    const posted = JSON.parse(requests.filter(([route, method]) => route === "/api/studio/settings" && method === "POST").at(-1)[2]);
+    assert.equal(Object.hasOwn(posted.llm, "api_key"), false);
+    assert.equal(byId("keychain-badge").textContent, i18n.t("keychainEncrypted"));
+    assert.equal(byId("keychain-detail").textContent, i18n.t("keychainDetail", { count: 1 }));
+    byId("clear-key").setAttribute("aria-pressed", "true");
+    await fixture.saveSettings();
+    assert.equal(ipc.cleared.at(-1).base_url, "https://api.deepseek.com");
+    assert.equal(byId("keychain-detail").textContent, i18n.t("keychainNone"));
+  });
+
+  await t.test("credentials fall back to the settings API without the desktop bridge", async () => {
+    const fixture = openWindow({
+      fetch: baseFetch,
+      window: { HarnessI18n: i18n, addEventListener() {} },
+    });
+    fixture.applySession(workspaceFixture("alpha")("alpha"));
+    await delay(0);
+    assert.equal(byId("keychain-badge").textContent, i18n.t("keychainUnavailable"));
+    byId("api-key").value = "synthetic-http-key";
+    await fixture.saveSettings();
+    const posted = JSON.parse(requests.filter(([route, method]) => route === "/api/studio/settings" && method === "POST").at(-1)[2]);
+    assert.equal(posted.llm.api_key, "synthetic-http-key");
+    assert.equal(ipc.saved.length, 0);
+  });
+
+  await t.test("budget caps round-trip and the status summary renders", async () => {
+    const fixture = openWindow({
+      fetch: async (route, options) => route === "/api/studio/settings" && options.method === "GET"
+        ? reply(settingsSnapshot({ harness: { daily_max_cost_usd: 2, monthly_max_cost_usd: 20 } }))
+        : baseFetch(route, options),
+    });
+    fixture.applySession(workspaceFixture("alpha")("alpha"));
+    await delay(0);
+    assert.equal(fixture.getSetting("harness", "daily_max_cost_usd").value, "2");
+    assert.equal(fixture.getSetting("harness", "monthly_max_cost_usd").value, "20");
+    assert.equal(fixture.getSetting("harness", "require_command_approval").checked, false);
+    assert.equal(byId("budget-summary").hidden, false);
+    assert.deepEqual(byId("budget-summary").children.map(row => [row.children[0].textContent, row.children[1].textContent]), [
+      [i18n.t("budgetDaily"), i18n.t("budgetUsage", { spent: "$0.25", reserved: "$0.10", limit: "$2.00" })],
+      [i18n.t("budgetMonthly"), i18n.t("budgetUsage", { spent: "$1.50", reserved: "$0.20", limit: i18n.t("budgetNoLimit") })],
+    ]);
+    fixture.getSetting("harness", "daily_max_cost_usd").value = "5";
+    fixture.getSetting("harness", "monthly_max_cost_usd").value = "";
+    fixture.getSetting("harness", "require_command_approval").checked = true;
+    await fixture.saveSettings();
+    const posted = JSON.parse(requests.filter(([route, method]) => route === "/api/studio/settings" && method === "POST").at(-1)[2]);
+    assert.equal(posted.harness.daily_max_cost_usd, 5);
+    assert.equal(posted.harness.monthly_max_cost_usd, null);
+    assert.equal(posted.harness.require_command_approval, true);
+  });
+
+  await t.test("dangerous commands surface an approval modal and deny is the default", async () => {
+    const approval = {
+      id: "approval-fixture", source: "terminal", job_id: null, command: "rm -rf ***", reason: "Recursive delete",
+      cwd: "/fixture/alpha", created_at: "2026-12-12T00:00:00+00:00", expires_at: "2026-12-12T00:05:00+00:00",
+    };
+    const decisions = [];
+    const fixture = openWindow({
+      fetch: async (route, options) => {
+        if (route === "/api/studio/approvals/approval-fixture/decision") {
+          decisions.push(JSON.parse(options.body));
+          approvals.length = 0;
+          return reply({ id: approval.id, decision: JSON.parse(options.body).decision });
+        }
+        return baseFetch(route, options);
+      },
+    });
+    fixture.applySession(workspaceFixture("alpha")("alpha"));
+    await delay(0);
+    assert.equal(byId("approval").hidden, true);
+    approvals.push(approval);
+    await fixture.refreshApprovals();
+    assert.equal(byId("approval").hidden, false);
+    assert.equal(byId("approval-source").textContent, i18n.t("approvalSourceTerminal"));
+    assert.equal(byId("approval-reason").textContent, "Recursive delete");
+    assert.equal(byId("approval-cwd").textContent, "/fixture/alpha");
+    assert.equal(byId("approval-command").textContent, "rm -rf ***");
+    assert.match(byId("approval-expires").textContent, /有效期至/);
+    const deny = byId("approval-deny");
+    const allow = byId("approval-allow");
+    assert.equal(deny.disabled, false);
+    assert.equal(allow.disabled, false);
+    allow.listeners.get("click")();
+    assert.equal(deny.disabled, true);
+    assert.equal(allow.disabled, true);
+    await delay(0);
+    assert.deepEqual(decisions, [{ decision: "allow_once" }]);
+    assert.equal(byId("approval").hidden, true);
+    approvals.push(approval);
+    await fixture.refreshApprovals();
+    assert.equal(byId("approval").hidden, false);
+    deny.listeners.get("click")();
+    await delay(0);
+    assert.deepEqual(decisions.at(-1), { decision: "deny" });
+    assert.equal(byId("approval").hidden, true);
+    fixture.noteApproval({ ...approval, source: "solve" });
+    assert.equal(byId("approval").hidden, false);
+    assert.equal(byId("approval-source").textContent, i18n.t("approvalSourceSolve"));
+    fixture.resolveApproval({ id: approval.id, decision: "deny" });
+    assert.equal(byId("approval").hidden, true);
+  });
+
+  await t.test("Solve SSE approval events open and close the same modal", async () => {
+    const fixture = openWindow({ fetch: baseFetch });
+    fixture.applySession(workspaceFixture("alpha")("alpha"));
+    await delay(0);
+    fixture.setThread({ job_id: "job-fixture", status: "running", task: "fixture task", steps: 0 });
+    fixture.append({ step: 1, event_type: "approval_required", payload: {
+      id: "sse-approval", source: "solve", job_id: "job-fixture", command: "git reset --hard", reason: "History rewrite",
+      cwd: "/fixture/alpha", created_at: "2026-12-12T00:00:00+00:00", expires_at: "2026-12-12T00:05:00+00:00",
+    } });
+    assert.equal(byId("approval").hidden, false);
+    assert.equal(byId("approval-source").textContent, i18n.t("approvalSourceSolve"));
+    assert.equal(fixture.approvalList().map(item => item.id).join(","), "sse-approval");
+    fixture.append({ step: 1, event_type: "approval_resolved", payload: { id: "sse-approval", decision: "deny" } });
+    assert.equal(byId("approval").hidden, true);
+    assert.equal(fixture.approvalList().length, 0);
+  });
+
+  await t.test("one-click rollback undoes the task and explains a drift conflict", async () => {
+    const fixture = openWindow({
+      fetch: async (route, options) => {
+        if (route.endsWith("/rollback")) {
+          requests.push([route, options.method, options.body]);
+          if (route.includes("drifted")) {
+            return reply({ error: "The workspace changed after the task finished" }, false, 409);
+          }
+          return reply({ job_id: "job-clean", status: "success", task: "fixture task", steps: 2,
+            rollback_available: false, rollback_status: "rolled_back", rollback_reason: null, patch: "" });
+        }
+        return baseFetch(route, options);
+      },
+    });
+    fixture.applySession(workspaceFixture("alpha")("alpha"));
+    await delay(0);
+    fixture.setThread({ job_id: "job-clean", status: "success", task: "fixture task", steps: 2, patch: "diff",
+      rollback_available: true, rollback_status: "available", rollback_reason: null });
+    fixture.renderRollback();
+    assert.equal(byId("rollback-job").hidden, false);
+    assert.equal(byId("rollback-job").disabled, false);
+    byId("rollback-job").listeners.get("click")();
+    await delay(0);
+    assert.equal(byId("rollback-message").textContent, i18n.t("rollbackDone"));
+    assert.equal(byId("rollback-job").disabled, true);
+    const rollback = requests.filter(([route]) => route.endsWith("/rollback")).at(-1);
+    assert.equal(rollback[0], "/api/studio/solve/jobs/job-clean/rollback");
+    assert.equal(rollback[2], "{}");
+
+    fixture.setThread({ job_id: "job-drifted", status: "success", task: "fixture task", steps: 2, patch: "diff",
+      rollback_available: true, rollback_status: "available", rollback_reason: null });
+    fixture.renderRollback();
+    byId("rollback-job").listeners.get("click")();
+    await delay(0);
+    assert.equal(byId("rollback-message").hidden, false);
+    assert.match(byId("rollback-message").textContent, /工作区在任务结束后已被修改/);
+    assert.match(byId("rollback-message").textContent, /The workspace changed after the task finished/);
+
+    fixture.setThread({ job_id: "job-plain", status: "success", task: "fixture task", steps: 2,
+      rollback_available: false, rollback_status: "unavailable_drifted", rollback_reason: "Workspace drifted" });
+    fixture.renderRollback();
+    assert.equal(byId("rollback-job").disabled, true);
+    assert.equal(byId("rollback-job").title, "Workspace drifted");
+    fixture.setThread({ job_id: "job-restricted", status: "success", task: "fixture task", steps: 2,
+      rollback_available: true, rollback_status: "available", rollback_reason: null });
+    fixture.setRestricted();
+    assert.equal(byId("rollback-job").disabled, true);
+  });
+
+  await t.test("onboarding opens for an unconfigured workspace, skips, and reopens from Settings", async () => {
+    const fixture = openWindow({ fetch: baseFetch });
+    fixture.applySession(workspaceFixture("alpha")("alpha"));
+    await delay(0);
+    assert.equal(byId("onboarding").hidden, false);
+    assert.equal(byId("onboarding-panel-1").hidden, false);
+    assert.equal(byId("onboarding-panel-2").hidden, true);
+    assert.equal(byId("onboarding-back").hidden, true);
+    const [, ollama] = byId("onboarding-providers").children[0].children;
+    ollama.listeners.get("click")();
+    assert.equal(byId("onboarding-model").value, "qwen3");
+    byId("onboarding-daily").value = "3";
+    byId("onboarding-approval").checked = true;
+    await byId("onboarding-next").listeners.get("click")();
+    assert.equal(byId("onboarding-panel-2").hidden, false);
+    assert.match(byId("onboarding-key-note").textContent, /本地回环免密/);
+    assert.equal(fixture.getSetting("llm", "base_url").value, "http://localhost:11434/v1");
+    assert.equal(fixture.getSetting("harness", "daily_max_cost_usd").value, "3");
+    assert.equal(fixture.getSetting("harness", "require_command_approval").checked, true);
+    byId("onboarding-key").value = "synthetic-onboarding-key";
+    byId("onboarding-test").listeners.get("click")();
+    await delay(0);
+    const probe = requests.filter(([route]) => route === "/api/studio/settings/test").at(-1);
+    assert.equal(JSON.parse(probe[2]).api_key, "synthetic-onboarding-key");
+    assert.equal(byId("onboarding-probe").hidden, false);
+    byId("onboarding-next").listeners.get("click")();
+    await delay(0);
+    assert.equal(byId("onboarding-panel-3").hidden, false);
+    assert.equal(byId("onboarding-next").textContent, i18n.t("onboardingFinish"));
+    byId("onboarding-next").listeners.get("click")();
+    assert.equal(byId("onboarding").hidden, true);
+    assert.equal(storage.get("harness.desktop.onboarding.alpha"), "done");
+
+    byId("reopen-onboarding").listeners.get("click")();
+    assert.equal(byId("onboarding").hidden, false);
+    assert.equal(byId("onboarding-panel-1").hidden, false);
+    byId("onboarding-skip").listeners.get("click")();
+    assert.equal(byId("onboarding").hidden, true);
+    assert.equal(storage.get("harness.desktop.onboarding.alpha"), "skipped");
+  });
+
+  await t.test("onboarding stays closed when the workspace already has credentials", async () => {
+    storage.delete("harness.desktop.onboarding.alpha");
+    const fixture = openWindow({
+      fetch: async (route, options) => route === "/api/studio/settings" && options.method === "GET"
+        ? reply(settingsSnapshot({ llm: { api_key_configured: true, api_key_count: 1 } }))
+        : baseFetch(route, options),
+    });
+    fixture.applySession(workspaceFixture("alpha")("alpha"));
+    await delay(0);
+    assert.equal(byId("onboarding").hidden, true);
+    assert.equal(storage.has("harness.desktop.onboarding.alpha"), false);
+  });
+});
+
+test("Markdown answers render as injection-free DOM previews with a Preview/Raw toggle", async () => {
+  const [source, renderer, css] = await Promise.all([
+    read("renderer/i18n.js"), read("renderer/app.js"), read("renderer/styles.css"),
+  ]);
+  const { i18n } = i18nContext(source, "zh-CN");
+  const copied = [];
+  const nodes = new Map();
+
+  const datasetKey = name => name.startsWith("data-")
+    ? name.slice(5).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase()) : null;
+  const hasAttribute = (node, name) => node.attributes.has(name)
+    || (datasetKey(name) !== null && Object.hasOwn(node.dataset, datasetKey(name)));
+  const matches = (node, selector) => !node.isText && selector.split(",").map(part => part.trim()).some(part => {
+    if (part.startsWith(".")) return node.className.split(/\s+/).includes(part.slice(1));
+    if (part.startsWith("[")) return hasAttribute(node, part.slice(1, -1));
+    return node.tag === part;
+  });
+  const descendants = node => (node.children ?? []).flatMap(child => [child, ...descendants(child)]);
+  const element = (tag = "") => {
+    const node = {
+      tag, children: [], dataset: {}, attributes: new Map(), listeners: new Map(),
+      className: "", hidden: false, disabled: false, open: false, type: "", value: "",
+      scrollHeight: 0, scrollTop: 0, clientHeight: 0,
+      classList: { add() {}, toggle() {} },
+      style: { setProperty(name, value) { this[name] = value; } },
+      append(...children) { node.children.push(...children); },
+      replaceChildren(...children) { node.children = children; },
+      before(child) { node.children.unshift(child); },
+      contains(other) { return node.children.includes(other); },
+      get firstElementChild() { return node.children[0]; },
+      addEventListener(type, listener) { node.listeners.set(type, listener); },
+      setAttribute(name, value) { node.attributes.set(name, String(value)); },
+      getAttribute(name) {
+        if (node.attributes.has(name)) return node.attributes.get(name);
+        const key = datasetKey(name);
+        return key !== null && Object.hasOwn(node.dataset, key) ? String(node.dataset[key]) : null;
+      },
+      removeAttribute(name) { node.attributes.delete(name); },
+      matches: selector => matches(node, selector),
+      querySelectorAll(selector) { return descendants(node).filter(child => matches(child, selector)); },
+      querySelector(selector) { return node.querySelectorAll(selector)[0] ?? null; },
+      focus() {}, select() {}, setSelectionRange() {},
+    };
+    let own = "";
+    Object.defineProperty(node, "textContent", {
+      get: () => own + node.children.map(child => child.textContent ?? "").join(""),
+      set: value => { own = String(value ?? ""); node.children = []; },
+      enumerable: true,
+    });
+    return node;
+  };
+  const byId = id => {
+    if (!nodes.has(id)) nodes.set(id, element());
+    return nodes.get(id);
+  };
+  const document = {
+    documentElement: { dataset: {}, lang: "" },
+    body: { dataset: {} },
+    getElementById: byId,
+    querySelectorAll: () => [],
+    createElement: tag => element(tag),
+    createElementNS: (_namespace, tag) => element(tag),
+    createTextNode: text => ({ isText: true, children: [], textContent: String(text) }),
+    createDocumentFragment: () => element("fragment"),
+  };
+  const setup = renderer.slice(0, renderer.indexOf("\nbuildSettings();")) + `
+    ({
+      renderMarkdown, createMarkdownBlock,
+      appendEvent: (view, event) => appendEvent(view, event),
+      setThread: view => { thread = view; },
+      renderThreadHeader,
+      showFile: file => { currentFile = file; editingFile = false; renderFileViewer(); },
+      editFile: () => { editingFile = true; renderFileViewer(); },
+      translate: node => applyDomTranslations(node),
+    });
+  `;
+  const vm = runInNewContext(setup, {
+    window: {
+      HarnessI18n: i18n, addEventListener() {},
+      harnessDesktop: { copyText: async text => { copied.push(text); } },
+    },
+    document,
+    localStorage: { getItem: () => null, setItem() {} },
+    AbortController, URL, URLSearchParams, clearTimeout, setTimeout, crypto: webcrypto,
+    ResizeObserver: class { observe() {} },
+  });
+  const tags = node => node.children.filter(child => !child.isText).map(child => child.tag);
+  const text = node => node.textContent;
+  const click = node => node.listeners.get("click")();
+
+  const body = vm.renderMarkdown([
+    "# Title",
+    "",
+    "Intro with **bold**, *italic*, `code`, ~~gone~~ and [docs](https://example.com/a).",
+    "",
+    "- first",
+    "- second",
+    "",
+    "1. one",
+    "2. two",
+    "",
+    "> quoted line",
+    "",
+    "| Name | Value |",
+    "| --- | --- |",
+    "| a | 1 |",
+    "| b | 2 |",
+    "",
+    "```python",
+    "print(1)",
+    "```",
+    "",
+    "---",
+  ].join("\n"));
+  assert.equal(body.className, "md-body");
+  assert.deepEqual(tags(body), ["h1", "p", "ul", "ol", "blockquote", "div", "div", "hr"]);
+  assert.equal(text(body.children[0]), "Title");
+
+  const paragraph = body.children[1];
+  assert.deepEqual(tags(paragraph), ["strong", "em", "code", "del", "a"]);
+  assert.deepEqual(tags(paragraph).map(tag => text(paragraph.children.find(child => child.tag === tag))),
+    ["bold", "italic", "code", "gone", "docs"]);
+  const link = paragraph.children.find(child => child.tag === "a");
+  assert.deepEqual([link.getAttribute("href"), link.getAttribute("target"), link.getAttribute("rel")],
+    ["https://example.com/a", "_blank", "noopener noreferrer"]);
+  assert.equal(body.children[2].children.map(text).join(","), "first,second");
+  assert.equal(body.children[3].children.map(text).join(","), "one,two");
+  assert.deepEqual(tags(body.children[4]), ["p"]);
+  assert.equal(text(body.children[4]), "quoted line");
+
+  const [head, rows] = body.children[5].children[0].children;
+  assert.deepEqual(tags(body.children[5].children[0]), ["thead", "tbody"]);
+  assert.deepEqual(head.children[0].children.map(text), ["Name", "Value"]);
+  assert.deepEqual(rows.children.map(row => row.children.map(text)), [["a", "1"], ["b", "2"]]);
+
+  const [codeHead, codePre] = body.children[6].children;
+  assert.equal(text(codeHead.children[0]), "python");
+  assert.equal(text(codePre.children[0]), "print(1)");
+  click(codeHead.children[1]);
+  await delay(0);
+  assert.deepEqual(copied, ["print(1)"]);
+  assert.equal(text(codeHead.children[1]), i18n.t("mdCopied"));
+
+  const hostile = vm.renderMarkdown([
+    "[click](javascript:alert(1))",
+    "",
+    "<img src=x onerror=alert(1)>",
+    "",
+    "[payload](data:text/html,<script>alert(1)</script>)",
+    "",
+    "[relative](/etc/passwd)",
+  ].join("\n"));
+  assert.deepEqual(hostile.querySelectorAll("a"), []);
+  assert.equal(hostile.querySelectorAll("img").length, 0);
+  assert.match(text(hostile), /\[click\]\(javascript:alert\(1\)\)/);
+  assert.match(text(hostile), /<img src=x onerror=alert\(1\)>/);
+  assert.match(text(hostile), /\[payload\]\(data:text\/html/);
+  assert.match(text(hostile), /\[relative\]\(\/etc\/passwd\)/);
+
+  const view = {
+    snapshot: { job_id: "job", task: "fixture", status: "success", summary: "## Done\n\n- shipped" },
+    abort: new AbortController(), calls: new Map(), cards: [], cursor: "0",
+  };
+  vm.setThread(view);
+  vm.appendEvent(view, { step: 1, event_type: "llm_response", payload: { content: "# Answer\n\ntext" } });
+  vm.appendEvent(view, { step: 2, event_type: "action", payload: { tool: "read", call_id: "c1", thought: "**think**" } });
+  vm.appendEvent(view, { step: 3, event_type: "checkpoint", payload: { message: "*note*" } });
+  vm.appendEvent(view, { step: 4, event_type: "compaction", payload: { tokens: 12 } });
+  const bodies = byId("events").children.map(card => card.children[1]);
+  assert.equal(bodies.length, 4);
+  const block = bodies[0].children[0];
+  assert.equal(block.className, "md-block");
+  assert.deepEqual(tags(block), ["div", "div", "pre"]);
+  const [toolbar, preview, raw] = block.children;
+  assert.equal(preview.className, "md-body");
+  assert.equal(raw.className, "md-raw");
+  assert.equal(text(raw), "# Answer\n\ntext");
+  assert.deepEqual(tags(preview), ["h1", "p"]);
+  assert.equal(preview.hidden, false);
+  assert.equal(raw.hidden, true);
+  const [previewButton, rawButton] = toolbar.children[0].children;
+  assert.deepEqual([text(previewButton), text(rawButton)], [i18n.t("mdPreview"), i18n.t("mdRaw")]);
+  assert.deepEqual([previewButton.getAttribute("aria-pressed"), rawButton.getAttribute("aria-pressed")], ["true", "false"]);
+  click(rawButton);
+  assert.equal(preview.hidden, true);
+  assert.equal(raw.hidden, false);
+  assert.equal(rawButton.getAttribute("aria-pressed"), "true");
+  click(previewButton);
+  assert.equal(preview.hidden, false);
+  assert.equal(raw.hidden, true);
+  assert.equal(previewButton.getAttribute("aria-pressed"), "true");
+
+  assert.equal(bodies[1].children[0].className, "md-block");
+  assert.equal(text(bodies[1].children[0].children[1].children[0]), "think");
+  assert.equal(bodies[2].children[0].className, "md-block");
+  assert.equal(text(bodies[2].children[0].children[1].children[0]), "note");
+  assert.equal(bodies[3].children[0].tag, "pre");
+  assert.equal(text(bodies[3].children[0]), JSON.stringify({ tokens: 12 }, null, 2));
+
+  i18n.setLang("en");
+  vm.translate(block);
+  assert.deepEqual([text(previewButton), text(rawButton)], ["Preview", "Raw"]);
+  assert.equal(toolbar.children[0].getAttribute("aria-label"), "Markdown view");
+  i18n.setLang("zh-CN");
+
+  vm.renderThreadHeader();
+  const summary = byId("summary-text").children[0];
+  assert.equal(summary.className, "md-block");
+  assert.deepEqual(tags(summary.children[1]), ["h2", "ul"]);
+  assert.equal(summary.children[1].hidden, false);
+  assert.equal(summary.children[2].hidden, true);
+
+  vm.showFile({ path: "docs/guide.md", content: "# Guide\n\nbody", is_binary: false });
+  const fileBlock = byId("file-code").children[0];
+  assert.equal(fileBlock.className, "md-block");
+  assert.deepEqual(tags(fileBlock.children[1]), ["h1", "p"]);
+  assert.equal(fileBlock.children[1].hidden, false);
+  click(fileBlock.children[0].children[0].children[1]);
+  assert.equal(fileBlock.children[1].hidden, true);
+  assert.equal(fileBlock.children[2].hidden, false);
+  click(fileBlock.children[0].children[0].children[0]);
+  assert.equal(fileBlock.children[1].hidden, false);
+  vm.editFile();
+  assert.equal(byId("file-code").hidden, true);
+  assert.equal(byId("file-editor").hidden, false);
+
+  vm.showFile({ path: "notes.txt", content: "first\nsecond", is_binary: false });
+  assert.deepEqual(tags(byId("file-code")), ["pre", "pre"]);
+
+  for (const selector of [".md-body", ".md-block .md-raw", ".md-table-wrap", ".md-inline-code",
+    ".md-code-copy", ".md-toggle button[aria-pressed=true]"]) {
+    assert.ok(css.includes(selector), selector);
   }
 });

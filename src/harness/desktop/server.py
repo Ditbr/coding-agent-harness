@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 import re
+import select
 import signal
 import socket
 import sys
@@ -32,6 +33,8 @@ _SETTINGS = _STUDIO + "settings"
 _SETTINGS_TEST = _SETTINGS + "/test"
 _FILES = _STUDIO + "files/"
 _TERMINAL = _STUDIO + "terminal/"
+_APPROVALS = _STUDIO + "approvals"
+_CREDENTIALS = _STUDIO + "credentials"
 _FILE_WRITE = _FILES + "write"
 _HEARTBEAT = 10.0
 _DESKTOP_DASHBOARD_CSP = _CSP.replace("frame-ancestors 'none'", "frame-ancestors harness-studio://workbench")
@@ -160,14 +163,14 @@ def create_desktop_server(
                 return self._dispatch
             raise AttributeError(name)
 
-        def _check_host(self) -> None:
+        def _check_host(self, *, required: bool = False) -> None:
             port = cast(_DesktopServer, self.server).server_port
             names = ("127.0.0.1", "localhost", "[::1]")
             valid_hosts = {*names, *(f"{name}:{port}" for name in names)}
             hosts = self.headers.get_all("Host", [])
             if hosts and (len(hosts) != 1 or hosts[0].lower() not in valid_hosts):
                 raise _RequestError(403, "Expected a loopback Host header")
-            if not hosts and self.request_version == "HTTP/1.1":
+            if not hosts and (required or self.request_version == "HTTP/1.1"):
                 raise _RequestError(400, "Host header is required")
             if self.command == "POST" and not token:
                 origins = self.headers.get_all("Origin", [])
@@ -213,11 +216,13 @@ def create_desktop_server(
         def _dispatch(self) -> None:
             try:
                 path, query = _target(self.requestline)
-                self._check_host()
+                sensitive = (path == _CREDENTIALS or path == _APPROVALS or path.startswith(_APPROVALS + "/")
+                             or (path.startswith(_JOBS + "/") and path.endswith("/rollback")))
+                self._check_host(required=sensitive)
                 is_studio = path.startswith(_STUDIO)
                 is_workbench = path.startswith((_FILES, _TERMINAL))
                 if is_studio:
-                    self._authenticate(required=is_workbench or path in (_SETTINGS, _SETTINGS_TEST))
+                    self._authenticate(required=sensitive or is_workbench or path in (_SETTINGS, _SETTINGS_TEST))
                 has_body = self.command == "POST" or (
                     is_workbench and ("Content-Length" in self.headers or "Transfer-Encoding" in self.headers)
                 )
@@ -251,6 +256,13 @@ def create_desktop_server(
 
         do_GET = do_HEAD = do_POST = _dispatch
 
+        def _disconnected(self) -> bool:
+            try:
+                ready, _, _ = select.select([self.connection], [], [], 0)
+                return bool(ready) and self.connection.recv(1, socket.MSG_PEEK) == b""
+            except (OSError, ValueError):
+                return True
+
         def _workbench(self, path: str, query: dict[str, list[str]], body: dict[str, Any]) -> None:
             if self.command in ("GET", "HEAD"):
                 if path == _FILES + "list":
@@ -271,11 +283,12 @@ def create_desktop_server(
                     _FILES + "mkdir": studio.create_directory,
                     _FILES + "rename": studio.rename_path,
                     _FILES + "delete": studio.delete_path,
-                    _TERMINAL + "exec": studio.exec_terminal,
                     _TERMINAL + "cancel": studio.cancel_terminal,
                 }
                 action = actions.get(path)
-                if action is None:
+                if path == _TERMINAL + "exec":
+                    self._json(200, studio._exec_terminal(**body, disconnected=self._disconnected))
+                elif action is None:
                     self.send_error(404)
                 else:
                     self._json(200, action(**body))
@@ -346,6 +359,8 @@ def create_desktop_server(
                     self._json(200, studio.check_git())
                 elif path == _SETTINGS:
                     self._json(200, studio.get_settings())
+                elif path == _APPROVALS:
+                    self._json(200, {"approvals": studio.pending_approvals()})
                 elif path == _JOBS:
                     self._json(200, {"jobs": studio.list_jobs()})
                 elif path == _STUDIO + "pool/status":
@@ -366,7 +381,7 @@ def create_desktop_server(
                 if path == _STUDIO + "solve/start":
                     if any(key in body and body[key] is None for key in (
                         "repo", "max_steps", "max_cost_usd", "thinking", "with_compaction",
-                        "with_loop_recovery",
+                        "with_loop_recovery", "daily_max_cost_usd", "monthly_max_cost_usd",
                     )):
                         raise ValueError("Solve parameters must be omitted or have a value")
                     self._json(202, studio.start_solve(**body))
@@ -374,6 +389,14 @@ def create_desktop_server(
                     self._json(200, studio.update_settings(body))
                 elif path == _SETTINGS_TEST:
                     self._json(200, studio.test_llm_connection(body))
+                elif path == _CREDENTIALS:
+                    self._json(200, studio.set_credentials(**body))
+                elif path.startswith(_APPROVALS + "/"):
+                    match = re.fullmatch(re.escape(_APPROVALS) + r"/([^/]+)/decision", path)
+                    if match is None:
+                        self.send_error(404)
+                    else:
+                        self._json(200, studio.decide_approval(match[1], **body))
                 elif path == _STUDIO + "mcp/discover":
                     self._json(200, studio.discover_mcp(**body))
                 elif path == _STUDIO + "pool/gc":
@@ -384,7 +407,7 @@ def create_desktop_server(
                 self.send_error(405)
 
         def _solve_job(self, path: str, body: dict[str, Any]) -> None:
-            match = re.fullmatch(re.escape(_JOBS) + r"/([^/]+)(?:/(events|cancel))?", path)
+            match = re.fullmatch(re.escape(_JOBS) + r"/([^/]+)(?:/(events|cancel|rollback))?", path)
             if match is None:
                 self.send_error(404)
                 return
@@ -393,6 +416,10 @@ def create_desktop_server(
                 if body:
                     raise ValueError("Cancel does not accept parameters")
                 self._json(200, studio.cancel_job(job_id))
+            elif self.command == "POST" and action == "rollback":
+                if body:
+                    raise ValueError("Rollback does not accept parameters")
+                self._json(200, studio.rollback_job(job_id))
             elif self.command in ("GET", "HEAD") and action is None:
                 self._json(200, studio.get_job(job_id))
             elif self.command in ("GET", "HEAD") and action == "events":
@@ -404,7 +431,14 @@ def create_desktop_server(
             cursor = self.headers.get("Last-Event-ID", "0")
             if not re.fullmatch(r"[0-9]{1,18}", cursor):
                 raise ValueError("Invalid Last-Event-ID")
-            events, snapshot = studio._subscribe_job(job_id, after=int(cursor), heartbeat=_HEARTBEAT)
+            if self.command == "HEAD":
+                self._write_sse(job_id, int(cursor))
+            else:
+                with studio.watch_job_stream(job_id, self._disconnected):
+                    self._write_sse(job_id, int(cursor))
+
+        def _write_sse(self, job_id: str, cursor: int) -> None:
+            events, snapshot = studio._subscribe_job(job_id, after=cursor, heartbeat=_HEARTBEAT)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache, no-store")

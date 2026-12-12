@@ -10,7 +10,7 @@ from email.message import Message
 from http.client import RemoteDisconnected
 from io import BytesIO
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from harness.config import LLMConfig
 from harness.llm.client import OpenAICompatibleClient
@@ -33,9 +33,48 @@ GATEWAY_RESPONSE = {
 
 
 class TestOpenAICompatibleClient(unittest.TestCase):
+    def test_keyless_chat_is_loopback_only(self):
+        payload = json.dumps(GATEWAY_RESPONSE).encode()
+        for base_url in ("http://127.0.0.1:11434/v1/", "http://localhost:11434/v1", "http://[::1]:11434/v1"):
+            with self.subTest(base_url=base_url), patch("urllib.request.build_opener") as opener:
+                send = opener.return_value.open
+                send.return_value = BytesIO(payload)
+                OpenAICompatibleClient(LLMConfig(base_url=base_url)).chat([])
+                self.assertFalse(send.call_args.args[0].has_header("Authorization"))
+        for base_url in ("https://example.invalid/v1", "http://localhost.example.invalid/v1", "http://127.0.0.2/v1"):
+            with self.subTest(base_url=base_url), patch("urllib.request.urlopen") as send:
+                with self.assertRaisesRegex(ValueError, "non-loopback"):
+                    OpenAICompatibleClient(LLMConfig(base_url=base_url)).chat([])
+                send.assert_not_called()
+
+    def test_retry_budget_releases_only_definite_nonbilling_failures(self):
+        budget = Mock()
+        budget.reserve.side_effect = ["refused", "unknown", "billed"]
+        replies = [
+            urllib.error.URLError(ConnectionRefusedError()),
+            RemoteDisconnected("no response"),
+            BytesIO(json.dumps(GATEWAY_RESPONSE).encode()),
+        ]
+        with patch("urllib.request.build_opener") as opener, patch("time.sleep"):
+            opener.return_value.open.side_effect = replies
+            result = OpenAICompatibleClient(LLMConfig(base_url="http://localhost"), budget=budget).chat([])
+        self.assertEqual(budget.reserve.call_count, 3)
+        budget.release.assert_called_once_with("refused")
+        budget.settle.assert_called_once_with("billed", result.usage.cost_usd)
+
+    def test_request_is_never_sent_after_budget_rejection(self):
+        budget = Mock()
+        budget.reserve.side_effect = RuntimeError("budget rejected")
+        with patch("urllib.request.build_opener") as opener:
+            with self.assertRaisesRegex(RuntimeError, "budget rejected"):
+                OpenAICompatibleClient(LLMConfig(base_url="http://localhost"), budget=budget).chat_report([])
+            opener.return_value.open.assert_not_called()
+        budget.release.assert_not_called()
+        budget.settle.assert_not_called()
+
     def test_deepseek_tool_call_and_cache_pricing(self):
         config = LLMConfig(
-            base_url="https://api.deepseek.com", model="deepseek-flash", thinking="disabled",
+            base_url="https://api.deepseek.com", api_key="test-key", model="deepseek-flash", thinking="disabled",
             input_cost_per_1m_usd=0.30, cached_input_cost_per_1m_usd=0.006,
             output_cost_per_1m_usd=1.20,
         )
@@ -115,7 +154,7 @@ class TestOpenAICompatibleClient(unittest.TestCase):
             "https://api.example.com/v1/chat/completions", 429, "Too Many Requests", hdrs, None,
         )
         ok_resp = BytesIO(json.dumps(GATEWAY_RESPONSE).encode())
-        client = OpenAICompatibleClient(LLMConfig(max_retries=2), rpm_limit=0)
+        client = OpenAICompatibleClient(LLMConfig(api_key="test-key", max_retries=2), rpm_limit=0)
         now = 100.0
 
         def advance(seconds):
@@ -209,7 +248,7 @@ class TestOpenAICompatibleClient(unittest.TestCase):
         )
 
     def test_http_400_preserves_status_when_body_is_unavailable(self):
-        client = OpenAICompatibleClient(LLMConfig(), rpm_limit=0)
+        client = OpenAICompatibleClient(LLMConfig(api_key="test-key"), rpm_limit=0)
         for read_error in (None, OSError("read failed")):
             with self.subTest(read_error=read_error):
                 error = urllib.error.HTTPError(
@@ -223,7 +262,7 @@ class TestOpenAICompatibleClient(unittest.TestCase):
                     client.chat([])
 
     def test_auto_detects_rpm_limit_from_gateway_headers(self):
-        client = OpenAICompatibleClient(LLMConfig(), rpm_limit=0)
+        client = OpenAICompatibleClient(LLMConfig(api_key="test-key"), rpm_limit=0)
         response = BytesIO(json.dumps(GATEWAY_RESPONSE).encode())
         response.headers = {"x-ratelimit-api_key-limit-requests": "20"}
         with patch("urllib.request.urlopen", return_value=response):
@@ -468,7 +507,7 @@ class TestOpenAICompatibleClient(unittest.TestCase):
             patch("urllib.request.urlopen", side_effect=[RemoteDisconnected("dropped"), response]) as send,
             patch("time.sleep"),
         ):
-            result = OpenAICompatibleClient(LLMConfig(max_retries=2)).chat([])
+            result = OpenAICompatibleClient(LLMConfig(api_key="test-key", max_retries=2)).chat([])
         self.assertEqual(send.call_count, 2)
         self.assertEqual(result.tool_calls[0].name, "view_file")
 
@@ -531,7 +570,7 @@ class TestOpenAICompatibleClient(unittest.TestCase):
                 })
 
     def test_thinking_enabled_enforces_min_max_tokens(self):
-        config = LLMConfig(base_url="https://api.example.com/v1", thinking="enabled", max_tokens=2048)
+        config = LLMConfig(base_url="https://api.example.com/v1", api_key="test-key", thinking="enabled", max_tokens=2048)
         with patch("urllib.request.urlopen", return_value=BytesIO(json.dumps(GATEWAY_RESPONSE).encode())) as send:
             OpenAICompatibleClient(config).chat([{"role": "user", "content": "hi"}])
         payload = json.loads(send.call_args.args[0].data)
@@ -539,7 +578,7 @@ class TestOpenAICompatibleClient(unittest.TestCase):
         self.assertGreaterEqual(payload["max_tokens"], 16384)
 
     def test_report_request_caps_output_without_enabling_reasoning(self):
-        config = LLMConfig(thinking="enabled", max_tokens=16384)
+        config = LLMConfig(api_key="test-key", thinking="enabled", max_tokens=16384)
         response = BytesIO(json.dumps(GATEWAY_RESPONSE).encode())
         with patch("urllib.request.urlopen", return_value=response) as send:
             OpenAICompatibleClient(config).chat_report([{"role": "user", "content": "report"}])
@@ -550,7 +589,7 @@ class TestOpenAICompatibleClient(unittest.TestCase):
         self.assertEqual(config.thinking, "enabled")
 
     def test_glm_report_omits_unsupported_thinking_override(self):
-        config = LLMConfig(model="glm-5.3-flash", thinking="enabled", max_tokens=16384)
+        config = LLMConfig(api_key="test-key", model="glm-5.3-flash", thinking="enabled", max_tokens=16384)
         response = BytesIO(json.dumps(GATEWAY_RESPONSE).encode())
         with patch("urllib.request.urlopen", return_value=response) as send:
             OpenAICompatibleClient(config).chat_report([{"role": "user", "content": "report"}])
