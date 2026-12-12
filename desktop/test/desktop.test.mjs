@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes, webcrypto } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { readFile, readdir, mkdtemp, rm, stat, mkdir, writeFile, realpath } from "node:fs/promises";
+import { chmod, readFile, readdir, mkdtemp, rm, stat, mkdir, writeFile, realpath, rename, symlink } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -38,6 +38,7 @@ test("package declares the desktop entry points and macOS, Windows, and Linux ta
   assert.deepEqual(manifest.build.files, [
     "main.js", "preload.js", "renderer/**/*", "build/icon.png", "package.json",
   ]);
+  assert.deepEqual(manifest.build.extraResources, [{ from: "build/backend", to: "backend" }]);
   assert.deepEqual(manifest.build.mac.target, ["dir", "dmg"]);
   assert.equal(manifest.build.mac.category, "public.app-category.developer-tools");
   assert.equal(manifest.build.mac.icon, "build/icon.png");
@@ -1150,6 +1151,120 @@ test("Solve controls and Dashboard preferences sync offline", async t => {
       { dry_run: true, max_age: 1800 }, { dry_run: false, max_age: 1800 },
     ]);
   });
+
+  await t.test("Git banner follows each workspace status, platform hints, recheck and language", async () => {
+    const requests = [];
+    const checks = [];
+    const gitStates = {
+      "fixture-alpha": { installed: false, version: null, is_repo: null, status: "missing_git",
+        message: "Git is not installed or is unavailable on PATH." },
+      "fixture-beta": { installed: true, version: "git version 2.45.0", is_repo: false, status: "not_a_repo",
+        message: "The workspace is not inside a Git work tree." },
+    };
+    const ready = { installed: true, version: "git version 2.45.0", is_repo: true, status: "ready", message: "" };
+    const snapshot = (id, platform = "linux") => ({ ...workspaceFixture("alpha", "beta")(id), platform });
+    const vm = openWindow({
+      fetch: async (route, { headers, method }) => {
+        const token = headers["X-Harness-Token"];
+        requests.push({ route, method, token });
+        if (route === "/api/studio/git/check") {
+          const { promise, resolve } = Promise.withResolvers();
+          checks.push({ token, resolve });
+          return promise;
+        }
+        return { ok: true, json: async () => route === "/api/studio/status"
+          ? { default_mcp_config: "", git: gitStates[token] }
+          : { jobs: [] } };
+      },
+    });
+    const recheck = () => byId("git-banner-recheck").listeners.get("click")();
+    const banner = () => ({
+      hidden: byId("git-banner").hidden,
+      tone: byId("git-banner").dataset.tone,
+      title: byId("git-banner-title").textContent,
+      text: byId("git-banner-text").textContent,
+      hint: byId("git-banner-hint").hidden ? null : byId("git-banner-hint").textContent,
+      error: byId("git-banner-error").hidden ? null : byId("git-banner-error").textContent,
+      button: byId("git-banner-recheck").textContent,
+      busy: byId("git-banner-recheck").disabled,
+      diff: byId("diff-git-notice").hidden ? null : byId("diff-git-notice").textContent,
+      patch: byId("copy-patch").disabled,
+      preset: terminalPreset.disabled,
+    });
+
+    vm.applySession(snapshot("alpha"));
+    await delay(0);
+    vm.changeLanguage("zh-CN");
+    assert.deepEqual(banner(), {
+      hidden: false, tone: "warn",
+      title: i18n.dictionaries["zh-CN"].gitMissingTitle,
+      text: i18n.dictionaries["zh-CN"].gitMissingText,
+      hint: i18n.dictionaries["zh-CN"].gitHintLinux, error: null,
+      button: i18n.dictionaries["zh-CN"].gitRecheck, busy: false,
+      diff: i18n.dictionaries["zh-CN"].gitDiffMissing, patch: true, preset: true,
+    });
+    vm.setPatch("@@ fixture @@\n+line", true);
+    assert.equal(byId("copy-patch").disabled, true);
+
+    vm.changeLanguage("en");
+    assert.deepEqual(banner(), {
+      hidden: false, tone: "warn",
+      title: i18n.dictionaries.en.gitMissingTitle,
+      text: i18n.dictionaries.en.gitMissingText,
+      hint: i18n.dictionaries.en.gitHintLinux, error: null,
+      button: i18n.dictionaries.en.gitRecheck, busy: false,
+      diff: i18n.dictionaries.en.gitDiffMissing, patch: true, preset: true,
+    });
+    vm.changeLanguage("zh-CN");
+
+    for (const [platform, key] of [["darwin", "gitHintMac"], ["win32", "gitHintWin"], ["linux", "gitHintLinux"]]) {
+      vm.applySession(snapshot("alpha", platform));
+      assert.equal(byId("git-banner-hint").textContent, i18n.t(key), platform);
+    }
+
+    recheck();
+    assert.deepEqual(requests.at(-1), { route: "/api/studio/git/check", method: "GET", token: "fixture-alpha" });
+    assert.equal(banner().busy, true);
+    assert.equal(banner().button, i18n.t("gitRechecking"));
+    recheck();
+    assert.equal(checks.length, 1);
+    checks[0].resolve({ ok: true, json: async () => ready });
+    await delay(0);
+    assert.deepEqual(banner(), {
+      hidden: true, tone: "warn",
+      title: i18n.dictionaries["zh-CN"].gitMissingTitle,
+      text: i18n.dictionaries["zh-CN"].gitMissingText,
+      hint: null, error: null,
+      button: i18n.dictionaries["zh-CN"].gitRecheck, busy: false,
+      diff: null, patch: false, preset: false,
+    });
+
+    vm.applySession(snapshot("beta"));
+    await delay(0);
+    assert.deepEqual(banner(), {
+      hidden: false, tone: "info",
+      title: i18n.t("gitNotRepoTitle"), text: i18n.t("gitNotRepoText"),
+      hint: null, error: null, button: i18n.t("gitRecheck"), busy: false,
+      diff: i18n.t("gitDiffNotRepo"), patch: true, preset: true,
+    });
+
+    recheck();
+    const stale = checks.at(-1);
+    vm.applySession(snapshot("alpha"));
+    await delay(0);
+    stale.resolve({ ok: true, json: async () => ready });
+    await delay(0);
+    assert.equal(banner().hidden, false);
+    assert.equal(banner().title, i18n.t("gitMissingTitle"));
+
+    gitStates["fixture-alpha"] = { installed: false, version: null, is_repo: null, status: "restricted", message: "" };
+    vm.applySession(snapshot("beta"));
+    await delay(0);
+    vm.applySession(snapshot("alpha"));
+    await delay(0);
+    assert.equal(banner().hidden, true);
+    assert.equal(banner().diff, null);
+  });
 });
 
 test("workspace trust controls launcher choice, dotenv loading, and duplicate opens", async () => {
@@ -1232,9 +1347,14 @@ test("workspace trust controls launcher choice, dotenv loading, and duplicate op
           callback(null, "456 123 456\n789 456 456\n");
         },
         spawn(executable, args, options) {
-          launches.push({ executable, args: [...args], env: options.env });
+          const launch = { executable, args: [...args], env: options.env, stdio: [...options.stdio], stdinEnds: 0 };
+          launches.push(launch);
           const child = Object.assign(new EventEmitter(), {
             pid: 1000 + launches.length, exitCode: null, signalCode: null,
+            stdin: Object.assign(new EventEmitter(), { end() {
+              launch.stdinEnds++;
+              this.emit("error", Object.assign(new Error("Broken fixture pipe"), { code: "EPIPE" }));
+            } }),
             stdout: Object.assign(new EventEmitter(), { setEncoding() { return this; }, resume() {} }),
           });
           children.set(child.pid, child);
@@ -1275,6 +1395,8 @@ test("workspace trust controls launcher choice, dotenv loading, and duplicate op
   assert.equal(launches[0].executable, installed);
   assert.ok(launches[0].args.includes("--no-workspace-dotenv"));
   assert.ok(launches[0].args.includes("--restricted"));
+  assert.ok(launches[0].args.includes("--parent-watch-stdin"));
+  assert.deepEqual(launches[0].stdio, ["pipe", "pipe", "ignore"]);
   assert.equal(reads.includes(envFile), false);
   for (const key of ["LLM_MODEL", "HARNESS_MAX_STEPS", "SANDBOX_IMAGE", "DOCKER_CONTEXT"]) {
     assert.equal(Object.hasOwn(launches[0].env, key), false, key);
@@ -1287,6 +1409,7 @@ test("workspace trust controls launcher choice, dotenv loading, and duplicate op
   assert.equal((await setWorkspace(workspace, true)).token, opened.token);
   assert.equal(launches.length, 2);
   await closeWorkspace(opened.activeWorkspaceId);
+  assert.equal(launches[0].stdinEnds, 1);
   assert.equal(currentSession().activeWorkspaceId, second.activeWorkspaceId);
   answer = 0;
   await setWorkspace(workspace, true);
@@ -1342,13 +1465,83 @@ test("workspace trust controls launcher choice, dotenv loading, and duplicate op
   assert.equal(currentSession().workspaceDir, dev);
 });
 
+test("packaged launchers must come from the bundled backend directory", async () => {
+  const fixture = await mkdtemp(path.join(tmpdir(), "harness-bundle-test-"));
+  const resourcesPath = path.join(fixture, "resources");
+  const backend = path.join(resourcesPath, "backend");
+  const workspace = path.join(fixture, "workspace");
+  const cli = windows ? "coding-harness.exe" : "coding-harness";
+  const bundled = path.join(backend, cli);
+  const manifest = path.join(backend, "manifest.json");
+  const external = path.join(workspace, ".venv", windows ? "Scripts" : "bin", cli);
+  const errors = [];
+  const app = Object.assign(new EventEmitter(), {
+    isPackaged: true, whenReady: () => new Promise(() => {}), getPath: () => path.join(fixture, "user-data"),
+  });
+  const require = createRequire(import.meta.url);
+  const { findExecutable, setWorkspace, initializeWorkspace } = runInNewContext(await read("main.js") +
+    "\n({ findExecutable, setWorkspace, initializeWorkspace });", {
+    __dirname: desktopDir,
+    process: { platform: process.platform, resourcesPath, env: { HARNESS_BIN: external, PATH: path.dirname(external) }, on() {} },
+    require: name => name === "electron" ? {
+      app, protocol: { registerSchemesAsPrivileged() {} }, dialog: { showErrorBox: (...args) => errors.push(args) },
+    } : require(name),
+  });
+  const find = (allowWorkspaceVenv = true) => findExecutable(workspace, external, { allowWorkspaceVenv });
+  try {
+    await mkdir(path.dirname(external), { recursive: true });
+    await writeFile(external, "synthetic launcher", { mode: 0o755 });
+    assert.equal(await find(), null);
+    await assert.rejects(setWorkspace(workspace, true), /The bundled Harness backend is missing or damaged/);
+    await initializeWorkspace();
+    assert.match(errors[0][1], /Please reinstall the app/);
+
+    await mkdir(backend, { recursive: true });
+    await writeFile(bundled, "synthetic launcher", { mode: 0o755 });
+    assert.equal(await find(false), await realpath(bundled));
+    for (const invalid of ["{", "null", JSON.stringify({ executable: "elsewhere" }),
+      JSON.stringify({ executable: cli, platform: "different-platform" })]) {
+      await writeFile(manifest, invalid);
+      assert.equal(await find(), null);
+    }
+    await writeFile(manifest, JSON.stringify({ executable: cli, platform: process.platform }));
+    assert.equal(await find(), await realpath(bundled));
+    await writeFile(manifest, JSON.stringify({ executable: cli }));
+    assert.equal(await find(), await realpath(bundled));
+    if (!windows) {
+      await chmod(bundled, 0o644);
+      assert.equal(await find(), null);
+      await chmod(bundled, 0o755);
+
+      const externalManifest = path.join(fixture, "external-manifest.json");
+      await rename(manifest, externalManifest);
+      await symlink(externalManifest, manifest);
+      assert.equal(await find(), null);
+      await rm(manifest);
+
+      await rm(bundled);
+      await symlink(external, bundled);
+      assert.equal(await find(), null);
+      await rm(bundled);
+      await writeFile(bundled, "synthetic launcher", { mode: 0o755 });
+
+      const externalBackend = path.join(fixture, "external-backend");
+      await rename(backend, externalBackend);
+      await symlink(externalBackend, backend);
+      assert.equal(await find(), null);
+    }
+  } finally {
+    await rm(fixture, { recursive: true, force: true });
+  }
+});
+
 test("Studio proxy allows only declared APIs and serves translations alongside the renderer", async () => {
   const main = await read("main.js");
   const literal = main.match(/^const studioRoute = (\/.*\/);$/m)?.[1];
   assert.ok(literal);
   const route = runInNewContext(literal);
   const id = "ab".repeat(16);
-  for (const allowed of ["status", "settings", "settings/test", "solve/start", "solve/jobs", "solve/jobs/" + id,
+  for (const allowed of ["status", "git/check", "settings", "settings/test", "solve/start", "solve/jobs", "solve/jobs/" + id,
     "solve/jobs/" + id + "/events", "solve/jobs/" + id + "/cancel", "mcp/discover", "mcp/config-example", "pool/status", "pool/gc",
     "files/list", "files/read", "files/write", "files/mkdir", "files/rename", "files/delete",
     "terminal/status", "terminal/exec", "terminal/cancel"]) {
@@ -1576,7 +1769,7 @@ function groupExists(pid) {
   }
 }
 
-test("real Harness handshake, token enforcement, Dashboard, and SIGTERM cleanup", { timeout: 15000 }, async () => {
+test("real Harness handshake, token enforcement, Dashboard, and parent pipe cleanup", { timeout: 15000 }, async () => {
   const workspace = await mkdtemp(path.join(tmpdir(), "harness-desktop-test-"));
   const settingsFile = path.join(workspace, "app-data", "harness-config.json");
   const executable = windows
@@ -1589,9 +1782,9 @@ test("real Harness handshake, token enforcement, Dashboard, and SIGTERM cleanup"
     "desktop", "serve", "--host", "127.0.0.1", "--port", "0",
     "--repo", workspace, "--runs-dir", path.join(workspace, "runs"),
     "--settings-file", settingsFile,
-    "--token-env", "HARNESS_DESKTOP_TOKEN", "--print-ready-json", "--no-workspace-dotenv",
+    "--token-env", "HARNESS_DESKTOP_TOKEN", "--print-ready-json", "--no-workspace-dotenv", "--parent-watch-stdin",
   ], {
-    cwd: workspace, detached: true, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
+    cwd: workspace, detached: true, windowsHide: true, stdio: ["pipe", "pipe", "ignore"],
     env: { ...env, HARNESS_DESKTOP_TOKEN: token },
   });
   const closed = new Promise(resolve => child.once("close", (code, signal) => resolve({ code, signal })));
@@ -1617,6 +1810,9 @@ test("real Harness handshake, token enforcement, Dashboard, and SIGTERM cleanup"
     const details = await status.json();
     assert.equal(details.active_job, null);
     assert.equal(typeof details.version, "string");
+    const git = await get("/api/studio/git/check", { headers });
+    assert.equal(git.status, 200);
+    assert.deepEqual(await git.json(), details.git);
 
     const settings = await get("/api/studio/settings", { headers });
     assert.equal(settings.status, 200);
@@ -1689,10 +1885,9 @@ test("real Harness handshake, token enforcement, Dashboard, and SIGTERM cleanup"
     assert.equal(dashboard.status, 200);
     assert.match(await dashboard.text(), /Overview[\s\S]*Compare[\s\S]*Replay/i);
 
-    process.kill(windows ? handshake.pid : processGroup, "SIGTERM");
+    child.stdin.end();
     const exit = await Promise.race([closed, delay(3000, null, { ref: false })]);
-    assert.ok(exit, "Backend must terminate after SIGTERM");
-    if (!windows) assert.deepEqual(exit, { code: 0, signal: null });
+    assert.deepEqual(exit, { code: 0, signal: null });
     assert.equal(groupExists(child.pid), false, "Backend PID must be gone");
     assert.equal(groupExists(handshake.pid), false, "Python listener PID must be gone");
     assert.equal(groupExists(processGroup), false, "Backend process group must be gone");
@@ -1711,7 +1906,7 @@ test("real workspace pool routes tokens, shares settings, and stops backend proc
   const appData = path.join(temporary, "user-data");
   const stopped = new Promise(resolve => { app.quit = resolve; });
   Object.assign(app, {
-    isPackaged: true, getPath: () => appData, whenReady: () => new Promise(() => {}),
+    isPackaged: false, getPath: () => appData, whenReady: () => new Promise(() => {}),
     commandLine: { hasSwitch: () => true },
   });
   const require = createRequire(import.meta.url);

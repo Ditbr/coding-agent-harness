@@ -16,6 +16,7 @@ const studioOrigin = scheme + "://workbench";
 const studioUrl = studioOrigin + "/index.html";
 const windows = process.platform === "win32";
 const cliName = windows ? "coding-harness.exe" : "coding-harness";
+const bundledBackendError = "内置 Harness 后端缺失或已损坏，请重新安装应用。 / The bundled Harness backend is missing or damaged. Please reinstall the app.";
 const developmentRepo = !app.isPackaged ? path.resolve(__dirname, "..") : null;
 const files = new Map([
   ["/index.html", "text/html; charset=utf-8"],
@@ -23,7 +24,7 @@ const files = new Map([
   ["/i18n.js", "text/javascript; charset=utf-8"],
   ["/app.js", "text/javascript; charset=utf-8"],
 ]);
-const studioRoute = /^\/api\/studio\/(?:status|settings(?:\/test)?|solve\/(?:start|jobs(?:\/[a-f0-9]{32}(?:\/(?:events|cancel))?)?)|files\/(?:list|read|write|mkdir|rename|delete)|terminal\/(?:status|exec|cancel)|mcp\/(?:discover|config-example)|pool\/(?:status|gc))$/;
+const studioRoute = /^\/api\/studio\/(?:status|git\/check|settings(?:\/test)?|solve\/(?:start|jobs(?:\/[a-f0-9]{32}(?:\/(?:events|cancel))?)?)|files\/(?:list|read|write|mkdir|rename|delete)|terminal\/(?:status|exec|cancel)|mcp\/(?:discover|config-example)|pool\/(?:status|gc))$/;
 protocol.registerSchemesAsPrivileged([{
   scheme,
   privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
@@ -122,7 +123,36 @@ async function isExecutable(file) {
   }
 }
 
+async function bundledBackendExecutable() {
+  if (!process.resourcesPath) return null;
+  const directory = path.join(process.resourcesPath, "backend");
+  try {
+    const resources = await fs.realpath(process.resourcesPath);
+    const backend = await fs.realpath(directory);
+    if (backend !== path.join(resources, "backend")) return null;
+    const executable = await fs.realpath(path.join(directory, cliName));
+    if (!insideDirectory(backend, executable) || !(await isExecutable(executable))) return null;
+
+    const manifestPath = path.join(directory, "manifest.json");
+    const manifestInfo = await fs.lstat(manifestPath).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (manifestInfo) {
+      const manifestFile = await fs.realpath(manifestPath);
+      if (!insideDirectory(backend, manifestFile) || !(await fs.stat(manifestFile)).isFile()) return null;
+      const manifest = JSON.parse(await fs.readFile(manifestFile, "utf8"));
+      if (manifest?.executable !== cliName ||
+          (Object.hasOwn(manifest, "platform") && manifest.platform !== process.platform)) return null;
+    }
+    return executable;
+  } catch {
+    return null;
+  }
+}
+
 async function findExecutable(workspaceDir, previousExecutable, { allowWorkspaceVenv }) {
+  if (app.isPackaged) return bundledBackendExecutable();
   const pathEntries = (process.env.PATH ?? "").split(path.delimiter).filter(entry => path.isAbsolute(entry));
   const explicit = process.env.HARNESS_BIN?.trim();
   const pathKeys = explicit && path.basename(explicit) === explicit
@@ -224,13 +254,14 @@ async function launchBackend(workspaceDir, executable, { trustWorkspace }) {
     "desktop", "serve", "--host", "127.0.0.1", "--port", "0",
     "--runs-dir", path.join(workspaceDir, "runs"), "--repo", workspaceDir,
     "--settings-file", path.join(app.getPath("userData"), "harness-config.json"),
-    "--token-env", "HARNESS_DESKTOP_TOKEN", "--print-ready-json",
+    "--token-env", "HARNESS_DESKTOP_TOKEN", "--print-ready-json", "--parent-watch-stdin",
     ...(loadWorkspaceDotenv ? [] : ["--no-workspace-dotenv"]),
     ...(trustWorkspace ? [] : ["--restricted"]),
-  ], { cwd: workspaceDir, env, detached: true, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+  ], { cwd: workspaceDir, env, detached: true, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
   const instance = { child, token, workspaceDir, executable, trustWorkspace, id: workspaceId(workspaceDir) };
   launched.add(instance);
   child.on("error", () => {});
+  child.stdin?.on("error", () => {});
   child.stdout.on("error", () => {});
   instance.exited = new Promise(resolve => child.once("close", resolve));
   try {
@@ -319,6 +350,7 @@ function stopBackend(instance) {
   if (instance.stopping) return instance.stopping;
   instance.stopping = (async () => {
     const { child, backendPid, exited } = instance;
+    child.stdin?.end();
     if (windows) {
       await stopWindows(child, backendPid);
     } else {
@@ -428,7 +460,7 @@ async function loadWorkspaceSettings() {
   const trustedWorkspaces = Array.isArray(saved.trustedWorkspaces)
     ? saved.trustedWorkspaces.filter(value => typeof value === "string" && path.isAbsolute(value)) : [];
   // Legacy settings can reference a launcher chosen before workspace trust existed.
-  const executable = await savedLauncher(saved, trustedWorkspaces);
+  const executable = app.isPackaged ? null : await savedLauncher(saved, trustedWorkspaces);
   return { ...saved, executable, trustedWorkspaces };
 }
 
@@ -449,16 +481,17 @@ async function setWorkspace(directory, persist) {
     const resolvedDevelopmentRepo = developmentRepo && await fs.realpath(developmentRepo).catch(() => null);
     let trustWorkspace = workspaceDir === resolvedDevelopmentRepo || trustedWorkspaces.includes(workspaceDir);
     let executable = await findExecutable(workspaceDir, previousExecutable, { allowWorkspaceVenv: trustWorkspace });
+    if (app.isPackaged && !executable) throw new Error(bundledBackendError);
     if (persist && !trustWorkspace) {
       const launcher = workspaceLauncher(workspaceDir);
       const hasLauncher = await isExecutable(launcher);
       const hasDotenv = await fs.lstat(path.join(workspaceDir, ".env")).then(() => true, () => false);
       if (hasDotenv || hasLauncher) {
-        const choice = await confirmWorkspace(workspaceDir, hasLauncher ? launcher : null, !executable);
+        const choice = await confirmWorkspace(workspaceDir, hasLauncher && !app.isPackaged ? launcher : null, !executable);
         if (choice !== 0 && (choice !== 1 || !executable)) return currentSession();
         if (choice === 0) {
           trustWorkspace = true;
-          executable = await findExecutable(workspaceDir, previousExecutable, { allowWorkspaceVenv: true });
+          if (!app.isPackaged) executable = await findExecutable(workspaceDir, previousExecutable, { allowWorkspaceVenv: true });
         }
       }
     }
@@ -511,6 +544,10 @@ async function chooseDirectory(owner) {
 }
 
 async function initializeWorkspace() {
+  if (app.isPackaged && !(await bundledBackendExecutable())) {
+    dialog.showErrorBox("Harness 后端不可用 / Harness backend unavailable", bundledBackendError);
+    return;
+  }
   workspaceSettings = await loadWorkspaceSettings();
   const saved = workspaceSettings;
   if (Array.isArray(saved.openWorkspaces)) {

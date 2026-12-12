@@ -281,10 +281,12 @@ def _capture_terminal(
 class _SolveWorkspaceRuntime(LocalWorkspaceRuntime):
     def __init__(
         self, repo: Path, config: SandboxConfig, git_lock: LockType, settings_path: Path | None,
+        *, stop: StopEvent | None = None,
     ) -> None:
         super().__init__(repo, config)
         self._git_lock = git_lock
         self._settings_path = settings_path
+        self._stop = stop if stop is not None else StopEvent()
 
     def _check_path(self, relative: Path) -> None:
         candidate = self.workspace_root / relative
@@ -327,18 +329,31 @@ class _SolveWorkspaceRuntime(LocalWorkspaceRuntime):
         # Skip shell startup files so they cannot reload credentials.
         environment.pop("BASH_ENV", None)
         start = time.monotonic()
+        deadline = start + effective_timeout
         timed_out = False
+        _check_cancelled(self._stop)
         with subprocess.Popen(
             ["bash", *(["-o", "pipefail"] if self.config.pipefail else []), "-c", command],
-            cwd=self.workspace_root, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, start_new_session=True,
+            cwd=self.workspace_root, env=environment, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
         ) as process:
             try:
-                stdout, stderr = process.communicate(timeout=effective_timeout)
+                while True:
+                    _check_cancelled(self._stop)
+                    remaining = deadline - time.monotonic()
+                    try:
+                        stdout, stderr = process.communicate(timeout=min(remaining, 0.1))
+                        break
+                    except subprocess.TimeoutExpired:
+                        if remaining <= 0.1:
+                            raise
                 exit_code = process.returncode
             except BaseException as exc:
-                with suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
+                if os.name == "posix":
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                else:
+                    process.kill()
                 process.wait()
                 if not isinstance(exc, subprocess.TimeoutExpired):
                     raise
@@ -1398,6 +1413,43 @@ class DesktopStudioService:
             "model": redactor.text(model), "model_found": model_found, "detail": redactor.text(detail)[:1000],
         }
 
+    def check_git(self) -> dict[str, Any]:
+        executable = shutil.which("git")
+        result: dict[str, Any] = {
+            "installed": executable is not None, "version": None, "is_repo": None,
+            "status": "restricted", "message": "",
+        }
+        if self._restricted:
+            return result
+        if executable is None:
+            return {**result, "status": "missing_git", "message": "Git is not installed or is unavailable on PATH."}
+
+        env = _clean_subprocess_env(os.environ)
+        for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
+            env.pop(name, None)
+        env.update(GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+        try:
+            version = subprocess.run(
+                [executable, "--version"], env=env, stdin=subprocess.DEVNULL,
+                capture_output=True, encoding="utf-8", errors="replace", timeout=5, check=True,
+            )
+            result["version"] = _Redactor(self._secrets()).text(version.stdout.strip()) or None
+            probe = subprocess.run(
+                [executable, "-C", str(self.repo), "rev-parse", "--is-inside-work-tree"],
+                env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                encoding="utf-8", errors="replace", timeout=5, check=False,
+            )
+            if probe.returncode == 0 and probe.stdout.strip() == "true":
+                return {**result, "status": "ready", "is_repo": True}
+            if probe.returncode == 0 or "not a git repository" in probe.stderr.lower():
+                return {**result, "status": "not_a_repo", "is_repo": False,
+                        "message": "The workspace is not inside a Git work tree."}
+        except subprocess.TimeoutExpired:
+            return {**result, "status": "permission_denied", "message": "The Git check timed out."}
+        except (OSError, subprocess.CalledProcessError):
+            pass
+        return {**result, "status": "permission_denied", "message": "Git could not inspect the workspace."}
+
     def status(self) -> dict[str, Any]:
         config_path = next((
             self.repo / name for name in (".mcp.json", ".mcp.json.example")
@@ -1423,6 +1475,7 @@ class DesktopStudioService:
             "active_jobs": active_jobs,
             "active_job_count": len(active_jobs),
             "max_concurrent_jobs": self._max_concurrent_jobs,
+            "git": self.check_git(),
         })
 
     def start_solve(
@@ -1563,7 +1616,7 @@ class DesktopStudioService:
             return job.redactor
 
         try:
-            runtime = _SolveWorkspaceRuntime(job.repo, cfg.sandbox, git_lock, self._settings_path)
+            runtime = _SolveWorkspaceRuntime(job.repo, cfg.sandbox, git_lock, self._settings_path, stop=job.stop)
             logger = JsonlTrajectoryLogger(cfg.trajectories_dir / "desktop" / f"{job.id}.jsonl")
             with ExitStack() as resources:
                 resources.enter_context(runtime)

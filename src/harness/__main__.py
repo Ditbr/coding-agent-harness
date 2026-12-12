@@ -131,6 +131,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_desktop.add_argument("--restricted", action="store_true", help="Disable workspace code execution and writes")
     p_desktop.add_argument("--token-env", default="HARNESS_DESKTOP_TOKEN")
     p_desktop.add_argument("--print-ready-json", action="store_true")
+    p_desktop.add_argument("--parent-watch-stdin", action="store_true", help="Shut down when stdin reaches EOF")
 
     ci = sub.add_parser("ci", help="Heal failed CI runs or receive GitHub webhooks")
     ci_sub = ci.add_subparsers(dest="ci_command", required=True)
@@ -571,6 +572,7 @@ def _run_desktop(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
         serve_desktop(
             args.runs_dir, repo=args.repo, host=args.host, port=args.port,
             auth_token=os.getenv(args.token_env), print_ready_json=args.print_ready_json, service=service,
+            watch_parent_stdin=args.parent_watch_stdin,
         )
     except ValueError:
         print("Desktop error: invalid repository directory or configuration.", file=sys.stderr)

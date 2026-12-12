@@ -69,6 +69,16 @@
           <button id="toggle-browser" type="button" data-side-toggle="browser" data-i18n-aria="browser" data-i18n-title="browser" aria-expanded="false" aria-controls="side-panel"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3Zm0 4h18m-14-2h.01m3 0h.01"/></svg><span class="side-shortcut-label" data-i18n="browser"></span></button>
         </div>
       </header>
+      <div id="git-banner" class="git-banner" role="group" data-i18n-aria="gitNotice" hidden>
+        <span class="git-banner-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 8.5v4.5m0 3.5h.01M10.3 4.3 2.8 17.3a2 2 0 0 0 1.7 3h15a2 2 0 0 0 1.7-3L13.7 4.3a2 2 0 0 0-3.4 0Z"/></svg></span>
+        <div class="git-banner-body" role="status">
+          <strong id="git-banner-title"></strong>
+          <span id="git-banner-text"></span>
+          <code id="git-banner-hint" class="mono" hidden></code>
+          <span id="git-banner-error" hidden></span>
+        </div>
+        <button id="git-banner-recheck" type="button" data-i18n="gitRecheck"></button>
+      </div>
       <div class="solve-body">
         <div class="conversation">
           <div id="thread-scroll" class="thread-scroll">
@@ -141,6 +151,7 @@
           <section id="side-diff" class="side-content" role="tabpanel" aria-labelledby="side-tab-diff">
             <header class="section-header"><h2 data-i18n="gitDiff"></h2><button id="copy-patch" type="button" data-i18n="copyPatch" disabled></button></header>
             <p id="diff-message" class="message" role="status" hidden></p>
+            <p id="diff-git-notice" class="message" role="status" hidden></p>
             <pre id="diff" class="diff" tabindex="0"></pre>
           </section>
           <section id="side-files" class="side-content" role="tabpanel" aria-labelledby="side-tab-files" hidden>

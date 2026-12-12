@@ -8,6 +8,7 @@ import os
 import re
 import signal
 import socket
+import sys
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -341,6 +342,8 @@ def create_desktop_server(
             if self.command in ("GET", "HEAD"):
                 if path == _STUDIO + "status":
                     self._json(200, studio.status())
+                elif path == _STUDIO + "git/check":
+                    self._json(200, studio.check_git())
                 elif path == _SETTINGS:
                     self._json(200, studio.get_settings())
                 elif path == _JOBS:
@@ -427,7 +430,7 @@ def create_desktop_server(
 def serve_desktop(
     runs_dir: str | Path = "runs", *, repo: str | Path = ".", host: str = "127.0.0.1",
     port: int = 0, auth_token: str | None = None, print_ready_json: bool = False,
-    service: DesktopStudioService | None = None,
+    service: DesktopStudioService | None = None, watch_parent_stdin: bool = False,
 ) -> None:
     """Run the desktop HTTP server until interrupted."""
     server = create_desktop_server(
@@ -442,6 +445,18 @@ def serve_desktop(
             stopper = Thread(target=server.shutdown, name="desktop-http-shutdown")
             stopper.start()
 
+    def watch_stdin() -> None:
+        try:
+            if sys.stdin is not None:
+                # A blocked read on sys.stdin.buffer can hold its lock during interpreter shutdown.
+                with os.fdopen(os.dup(sys.stdin.fileno()), "rb", buffering=0) as pipe:
+                    while pipe.read(1) != b"":
+                        pass
+        except (OSError, ValueError):
+            # A failed pipe is no longer a reliable indication that the parent is alive.
+            pass
+        server.shutdown()
+
     try:
         if current_thread() is main_thread():
             for signum in (signal.SIGTERM, signal.SIGINT):
@@ -454,6 +469,8 @@ def serve_desktop(
             }), flush=True)
         else:
             print(f"Desktop {url}", flush=True)
+        if watch_parent_stdin:
+            Thread(target=watch_stdin, name="desktop-parent-watch", daemon=True).start()
         server.serve_forever(poll_interval=0.1)
     finally:
         # Keep signal handlers installed through cancellation and resource cleanup.

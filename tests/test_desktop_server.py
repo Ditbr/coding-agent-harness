@@ -40,6 +40,7 @@ JOB_PATH = "/api/studio/solve/jobs"
 START = "/api/studio/solve/start"
 SETTINGS = "/api/studio/settings"
 PROBE = SETTINGS + "/test"
+GIT_CHECK = "/api/studio/git/check"
 FILES = "/api/studio/files"
 TERMINAL = "/api/studio/terminal"
 RESTRICTED_ERROR = "Workspace is in restricted mode; trust the workspace to run code or modify files"
@@ -221,7 +222,7 @@ def test_token_auth_status_and_browser_boundaries(studio, workspace, monkeypatch
     monkeypatch.setattr(desktop_http.hmac, "compare_digest", record)
     with running(studio, token=TOKEN) as port:
         for method, path in (
-            ("GET", "/api/studio/status"), ("GET", JOB_PATH),
+            ("GET", "/api/studio/status"), ("GET", GIT_CHECK), ("GET", JOB_PATH),
             ("GET", f"{JOB_PATH}/missing/events"), ("HEAD", f"{JOB_PATH}/missing"),
             ("POST", START), ("POST", f"{JOB_PATH}/missing/cancel"),
             ("POST", "/api/studio/mcp/discover"), ("GET", "/api/studio/mcp/config-example"),
@@ -235,6 +236,12 @@ def test_token_auth_status_and_browser_boundaries(studio, workspace, monkeypatch
         code, data = api(port, "/api/studio/status")
         assert code == 200
         assert calls[-1] == (TOKEN.encode(), TOKEN.encode())
+        git = data.pop("git")
+        assert git["status"] == "ready" and git["is_repo"] is True and git["installed"] is True
+        assert git["version"].startswith("git version ") and git["message"] == ""
+        assert api(port, GIT_CHECK) == (200, git)
+        assert request(port, GIT_CHECK, token=TOKEN, headers={"Host": "example.invalid"})[0] == 403
+        assert api(port, GIT_CHECK, "POST", {})[0] == 404
         assert data == {
             "version": desktop_service.__version__,
             "restricted": False,
@@ -256,6 +263,56 @@ def test_token_auth_status_and_browser_boundaries(studio, workspace, monkeypatch
         assert request(port, START, "POST", {}, headers={"Origin": "http://example.invalid"})[0] == 403
         assert api(port, SETTINGS)[0] == 401
         assert api(port, PROBE, "POST", {})[0] == 401
+
+
+def test_git_probe_never_executes_in_restricted_mode_and_reports_missing_git(workspace, tmp_path, monkeypatch):
+    restricted = DesktopStudioService(workspace, tmp_path / "runs", restricted=True)
+    trusted = DesktopStudioService(workspace, tmp_path / "runs")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("The Git probe must not run a subprocess in restricted mode or when Git is missing")
+
+    monkeypatch.setattr(desktop_service.subprocess, "run", unexpected)
+    monkeypatch.setattr(desktop_service.shutil, "which", lambda _: "/fixture/bin/git")
+    with running(restricted, token=TOKEN) as port:
+        expected = {"installed": True, "version": None, "is_repo": None, "status": "restricted", "message": ""}
+        assert api(port, GIT_CHECK) == (200, expected)
+        assert api(port, "/api/studio/status")[1]["git"] == expected
+    monkeypatch.setattr(desktop_service.shutil, "which", lambda _: None)
+    git = trusted.check_git()
+    assert git["status"] == "missing_git" and git["installed"] is False
+    assert git["version"] is None and git["is_repo"] is None
+
+
+@pytest.mark.parametrize(("probe_error", "status", "is_repo"), [
+    ("fatal: not a git repository", "not_a_repo", False),
+    ("fatal: detected dubious ownership. See safe.directory", "permission_denied", None),
+    (PermissionError(), "permission_denied", None),
+    (subprocess.TimeoutExpired("synthetic-git", 5), "permission_denied", None),
+])
+def test_trusted_git_probe_handles_errors_without_leaking_output(studio, monkeypatch, probe_error, status, is_repo):
+    executable = "/fixture/bin/git"
+    calls = []
+    monkeypatch.setenv("GIT_DIR", "/fixture/unrelated")
+    monkeypatch.setenv("HARNESS_DESKTOP_TOKEN", TOKEN)
+    monkeypatch.setattr(desktop_service.shutil, "which", lambda _: executable)
+
+    def run(args, *, env, stdin, timeout, **kwargs):
+        calls.append(args)
+        assert stdin == subprocess.DEVNULL and timeout == 5 and env["GIT_TERMINAL_PROMPT"] == "0"
+        assert "HARNESS_DESKTOP_TOKEN" not in env and "GIT_DIR" not in env
+        if args == [executable, "--version"]:
+            return subprocess.CompletedProcess(args, 0, "git version 2.50.0\n", "")
+        if isinstance(probe_error, Exception):
+            raise probe_error
+        return subprocess.CompletedProcess(args, 128, "", f"{probe_error} {TOKEN}")
+
+    monkeypatch.setattr(desktop_service.subprocess, "run", run)
+    git = studio.check_git()
+    assert calls == [[executable, "--version"], [executable, "-C", str(studio.repo), "rev-parse", "--is-inside-work-tree"]]
+    assert git["installed"] is True and git["version"] == "git version 2.50.0"
+    assert git["status"] == status and git["is_repo"] is is_repo
+    assert TOKEN not in git["message"] and str(studio.repo) not in git["message"]
 
 
 @pytest.mark.parametrize(("headers", "body", "code"), [
@@ -1043,7 +1100,7 @@ def test_cli_defaults_and_bad_repo(workspace):
     assert (args.host, args.port, args.runs_dir, args.repo, args.token_env, args.print_ready_json) == (
         "127.0.0.1", 0, Path("runs"), Path("."), "HARNESS_DESKTOP_TOKEN", False,
     )
-    assert args.settings_file is None
+    assert args.settings_file is None and args.parent_watch_stdin is False
     assert main(["desktop", "serve", "--repo", str(workspace / "missing")]) == 2
     assert main(["desktop", "serve", "--repo", str(workspace), "--settings-file", ".env"]) == 2
 
@@ -1076,19 +1133,22 @@ def test_secrets_collect_generic_credentials(workspace, monkeypatch):
     assert dotenv_secret not in DesktopStudioService(workspace, load_workspace_dotenv=False)._secrets()
 
 
-@pytest.mark.parametrize(("stop_signal", "restricted"), [(signal.SIGTERM, False), (signal.SIGINT, True)])
-def test_cli_ready_line_auth_and_graceful_signals(workspace, tmp_path, stop_signal, restricted):
+@pytest.mark.parametrize(("stop_signal", "restricted", "watch_stdin"), [
+    (signal.SIGTERM, False, True), (signal.SIGINT, True, False), (None, True, True),
+])
+def test_cli_ready_line_auth_and_graceful_shutdown(workspace, tmp_path, stop_signal, restricted, watch_stdin):
     settings_path = tmp_path / "private" / "config.json"
     DesktopStudioService(workspace, settings_path=settings_path).update_settings({
         "llm": {"model": "cli-saved-model"},
     })
     with subprocess.Popen(
-        [sys.executable, "-m", "harness", "desktop", "serve", "--port", "0",
+        [sys.executable, "-B", "-m", "harness", "desktop", "serve", "--port", "0",
          "--runs-dir", str(tmp_path / "runs"), "--repo", str(workspace),
          "--token-env", "SYNTHETIC_DESKTOP_TOKEN", "--print-ready-json",
-         "--settings-file", str(settings_path), *(["--restricted"] if restricted else [])],
+         "--settings-file", str(settings_path), *(["--restricted"] if restricted else []),
+         *(["--parent-watch-stdin"] if watch_stdin else [])],
         env={"PATH": os.defpath, "SYNTHETIC_DESKTOP_TOKEN": TOKEN},
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     ) as child:
         try:
             with selectors.DefaultSelector() as selector:
@@ -1109,7 +1169,18 @@ def test_cli_ready_line_auth_and_graceful_signals(workspace, tmp_path, stop_sign
             if restricted:
                 assert_restricted_http(port)
             assert api(port, SETTINGS, "POST", {"llm": {"model": "cli-updated-model"}})[0] == 200
-            child.send_signal(stop_signal)
+            assert child.stdin is not None
+            if stop_signal is None:
+                child.stdin.write("alive\n")
+                child.stdin.flush()
+                assert api(port, GIT_CHECK)[0] == 200
+                child.stdin.close()
+            else:
+                child.send_signal(stop_signal)
+            # Leave the pipe open during signal shutdown to exercise the daemon watcher.
+            child.wait(timeout=5)
+            child.stdin.close()
+            child.stdin = None
             stdout, stderr = child.communicate(timeout=5)
             assert child.returncode == 0
             assert stdout == stderr == ""
@@ -1118,6 +1189,54 @@ def test_cli_ready_line_auth_and_graceful_signals(workspace, tmp_path, stop_sign
             if child.poll() is None:
                 child.kill()
                 child.communicate(timeout=5)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Exercises POSIX Solve and terminal process groups")
+def test_parent_eof_reaps_running_solve_and_terminal(workspace, tmp_path, monkeypatch):
+    solve_command = 'printf "%s" "$$" > solve-pid; exec sleep 30'
+    terminal_command = 'printf "%s" "$$" > terminal-pid; exec sleep 30'
+    mock = MockLLMClient([LLMResponse(tool_calls=[
+        ToolCallRequest("execute", "run_command", {"command": solve_command}),
+    ])])
+    service = DesktopStudioService(workspace, tmp_path / "runs", llm_factory=lambda _: mock)
+    server = create_desktop_server(service=service, auth_token=TOKEN)
+    monkeypatch.setattr(desktop_http, "create_desktop_server", lambda *args, **kwargs: server)
+    monkeypatch.setattr(desktop_service, "_terminal_argv", lambda _repo, _cwd, cmd: ["/bin/sh", "-c", cmd])
+    read_fd, write_fd = os.pipe()
+    results = []
+    server_thread = Thread(target=desktop_http.serve_desktop, kwargs={"watch_parent_stdin": True})
+    terminal = Thread(target=lambda: results.append(api(
+        server.server_port, TERMINAL + "/exec", "POST", {"command": terminal_command},
+    )))
+    with os.fdopen(read_fd) as read_pipe, os.fdopen(write_fd, "wb") as write_pipe:
+        monkeypatch.setattr(desktop_http.sys, "stdin", read_pipe)
+        server_thread.start()
+        try:
+            code, job = api(server.server_port, START, "POST", {"task": "Run a synthetic command"})
+            assert code == 202
+            terminal.start()
+            markers = [workspace / "solve-pid", workspace / "terminal-pid"]
+            for _ in range(250):
+                if all(marker.exists() and marker.read_text().strip().isdigit() for marker in markers):
+                    break
+                Event().wait(.01)
+            else:
+                pytest.fail("Solve and terminal fixture processes did not start")
+            pids = [int(marker.read_text()) for marker in markers]
+            write_pipe.close()
+            server_thread.join(timeout=5)
+            terminal.join(timeout=5)
+            assert not server_thread.is_alive() and not terminal.is_alive()
+            assert service.get_job(job["job_id"])["status"] == "cancelled"
+            assert results[0][0] == 200 and results[0][1]["cancelled"] is True
+            for pid in pids:
+                with pytest.raises(ProcessLookupError):
+                    os.kill(pid, 0)
+        finally:
+            write_pipe.close()
+            server_thread.join(timeout=5)
+            if terminal.ident is not None:
+                terminal.join(timeout=5)
 
 
 def test_settings_persist_merge_clear_and_reset(workspace, tmp_path, monkeypatch):

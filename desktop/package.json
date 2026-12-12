@@ -16,6 +16,7 @@
   },
   "build": {
     "appId": "dev.codingharness.desktop",
+    "extraResources": [{ "from": "build/backend", "to": "backend" }],
     "files": [
       "main.js",
       "preload.js",

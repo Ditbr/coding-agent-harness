@@ -398,10 +398,11 @@ def test_cli_pool_gc_json_applies_max_age(monkeypatch, capsys):
     ]
 
 
-@pytest.mark.parametrize(("flags", "load_dotenv", "restricted"), [
-    ([], True, False), (["--no-workspace-dotenv"], False, False), (["--restricted"], True, True),
+@pytest.mark.parametrize(("flags", "load_dotenv", "restricted", "watch_stdin"), [
+    ([], True, False, False), (["--no-workspace-dotenv"], False, False, False),
+    (["--restricted", "--parent-watch-stdin"], True, True, True),
 ])
-def test_cli_desktop_serve_workspace_dotenv(monkeypatch, tmp_path, flags, load_dotenv, restricted):
+def test_cli_desktop_serve_flags(monkeypatch, tmp_path, flags, load_dotenv, restricted, watch_stdin):
     service = Mock()
     serve = Mock()
     monkeypatch.setattr(cli, "DesktopStudioService", service)
@@ -411,6 +412,7 @@ def test_cli_desktop_serve_workspace_dotenv(monkeypatch, tmp_path, flags, load_d
         tmp_path, Path("runs"), settings_path=None, load_workspace_dotenv=load_dotenv, restricted=restricted,
     )
     assert serve.call_args.kwargs["service"] is service.return_value
+    assert serve.call_args.kwargs["watch_parent_stdin"] is watch_stdin
 
 
 def test_cli_dashboard_serve(monkeypatch, tmp_path):

@@ -34,3 +34,4 @@ docs/*acceptance*.md
 # Electron desktop
 desktop/node_modules/
 desktop/dist/
+desktop/build/backend/

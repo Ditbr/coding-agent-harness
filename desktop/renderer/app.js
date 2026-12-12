@@ -52,7 +52,76 @@ function createWorkspaceState() {
     jobs: [], jobsRequest: 0, historyState: "noThreads", submitting: false,
     pendingCancels: new Set(),
     terminal: { status: { cwd: "", running: false }, history: [], index: 0, draft: "" },
+    git: null, gitRequest: 0, gitChecking: false, gitError: false,
   };
+}
+
+const gitBanners = {
+  missing_git: { tone: "warn", title: "gitMissingTitle", text: "gitMissingText", diff: "gitDiffMissing" },
+  not_a_repo: { tone: "info", title: "gitNotRepoTitle", text: "gitNotRepoText", diff: "gitDiffNotRepo" },
+  permission_denied: { tone: "warn", title: "gitPermissionTitle", text: "gitPermissionText", diff: "gitDiffPermission" },
+};
+const gitHints = { darwin: "gitHintMac", win32: "gitHintWin" };
+
+function gitEntry(state = workspace) {
+  const status = state.git?.status;
+  return typeof status === "string" && Object.hasOwn(gitBanners, status) ? gitBanners[status] : null;
+}
+
+function gitBlocked() {
+  return Boolean(gitEntry());
+}
+
+function renderGitState() {
+  const entry = gitEntry();
+  const banner = byId("git-banner");
+  banner.hidden = !entry;
+  if (entry) {
+    banner.dataset.tone = entry.tone;
+    byId("git-banner-title").textContent = t(entry.title);
+    byId("git-banner-text").textContent = t(entry.text);
+  }
+  const hintKey = entry && workspace.git.status === "missing_git"
+    ? (Object.hasOwn(gitHints, session?.platform) ? gitHints[session.platform] : "gitHintLinux") : "";
+  const hint = byId("git-banner-hint");
+  hint.hidden = !hintKey;
+  hint.textContent = hintKey ? t(hintKey) : "";
+  const failure = byId("git-banner-error");
+  failure.hidden = !workspace.gitError;
+  failure.textContent = workspace.gitError ? t("gitCheckFailed") : "";
+  const button = byId("git-banner-recheck");
+  button.disabled = workspace.gitChecking;
+  button.textContent = t(workspace.gitChecking ? "gitRechecking" : "gitRecheck");
+  const notice = byId("diff-git-notice");
+  notice.hidden = !entry;
+  notice.textContent = entry ? t(entry.diff) : "";
+  byId("copy-patch").disabled = !renderedPatch || Boolean(entry);
+  renderTerminalControls();
+}
+
+// Only the newest request may mutate a workspace, so replies that arrive after a
+// workspace switch or a newer check are dropped instead of reviving stale state.
+function applyGit(state, request, git, failed = false) {
+  if (request !== state.gitRequest || state.requests.signal.aborted) return;
+  if (!failed) state.git = git && typeof git === "object" ? git : null;
+  state.gitError = failed;
+  state.gitChecking = false;
+  if (workspace === state) renderGitState();
+}
+
+async function recheckGit() {
+  const state = workspace;
+  const token = session?.token;
+  if (!token || state.gitChecking) return;
+  const request = ++state.gitRequest;
+  state.gitChecking = true;
+  state.gitError = false;
+  renderGitState();
+  try {
+    applyGit(state, request, await jsonApi("git/check", { token, signal: state.requests.signal }));
+  } catch {
+    applyGit(state, request, null, true);
+  }
 }
 let sideTab = null;
 let sideSelection = "diff";
@@ -227,7 +296,7 @@ function setPatch(patch = "", force = false) {
   byId("diff").replaceChildren(nodes);
   byId("diff-add").textContent = "+" + added;
   byId("diff-remove").textContent = "−" + removed;
-  byId("copy-patch").disabled = !patch;
+  byId("copy-patch").disabled = !patch || gitBlocked();
 }
 
 function jobRoute(job) {
@@ -1222,6 +1291,7 @@ async function refreshWorkspace() {
   const signal = workspaceRequests.signal;
   const state = workspace;
   const token = session.token;
+  const gitRequest = ++state.gitRequest;
   const firstVisit = !state.visited;
   state.visited = true;
   if (firstVisit && !state.jobs.length) {
@@ -1231,6 +1301,7 @@ async function refreshWorkspace() {
   const status = jsonApi("status").then(result => {
     if (signal.aborted) return;
     byId("hub-config").value = result.default_mcp_config ?? "";
+    applyGit(state, gitRequest, result.git);
   }).catch(() => {});
   await Promise.all([loadSettings(), refreshJobs(state, token), status]);
   if (signal.aborted) return;
@@ -1355,6 +1426,7 @@ function applySession(next) {
     void browserCommand("get-state");
     void refreshWorkspace();
   } else renderWorkspace();
+  renderGitState();
   refreshAllJobs(changed ? workspace : undefined);
 }
 
@@ -1873,7 +1945,11 @@ function renderTerminalControls() {
   byId("terminal-clear").disabled = unsupported;
   const executionDisabled = unsupported || restrictedWorkspace();
   for (const id of ["terminal-input", "terminal-run"]) byId(id).disabled = executionDisabled;
-  for (const button of document.querySelectorAll("[data-terminal-command]")) button.disabled = executionDisabled || running;
+  const gitDisabled = gitBlocked();
+  for (const button of document.querySelectorAll("[data-terminal-command]")) {
+    button.disabled = executionDisabled || running
+      || (gitDisabled && button.dataset.terminalCommand.startsWith("git"));
+  }
 }
 
 async function refreshTerminalStatus({ quiet = false } = {}) {
@@ -2262,6 +2338,7 @@ function changeLanguage(lang) {
   renderFiles();
   if (!renderedPatch) setPatch("", true);
   renderRestrictedNotices();
+  renderGitState();
   renderBrowserState();
   byId("lang-zh").setAttribute("aria-pressed", String(getLang() === "zh-CN"));
   byId("lang-en").setAttribute("aria-pressed", String(getLang() === "en"));
@@ -2299,6 +2376,7 @@ byId("lang-zh").addEventListener("click", () => changeLanguage("zh-CN"));
 byId("lang-en").addEventListener("click", () => changeLanguage("en"));
 byId("gateway").addEventListener("click", () => selectTab(byId("tab-settings"), true));
 byId("choose-workspace").addEventListener("click", changeWorkspace);
+byId("git-banner-recheck").addEventListener("click", () => { void recheckGit(); });
 byId("new-thread").addEventListener("click", newThread);
 byId("copy-patch").addEventListener("click", async () => {
   try {
