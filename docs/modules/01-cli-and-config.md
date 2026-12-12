@@ -1,5 +1,4 @@
 # 01 · 总入口与配置系统
-
 [返回模块化学习导航](README.md)
 
 ## 1. 模块定位与学习目标
@@ -8,7 +7,18 @@ CLI 是应用的总装配入口。`main()` 把命令行分发给各个处理函�
 
 读完本讲，应能追踪一个参数从 `argparse` 或进程环境到组件构造函数的路径，解释一次 `solve` 在哪里打开和关闭资源，并从 CLI 输出区分参数错误、运行状态与生成的补丁。掌握这条调用链后，再分别进入模型、工具和 Agent 模块看内部实现。
 
-## 2. 包结构与零必选依赖
+## 2. 文件地图
+
+| 文件 | 入口 | 核对重点 |
+| --- | --- | --- |
+| [pyproject.toml](../../pyproject.toml) | `project.scripts`、`optional-dependencies` | 安装命令、运行与构建依赖 |
+| [config.py](../../src/harness/config.py) | `LLMConfig.from_env()`、`HarnessConfig.from_env()` | 哪些默认值可以被环境变量覆盖 |
+| [`__main__.py`](../../src/harness/__main__.py) | `build_parser()`、`main()`、`_run_solve()` | 参数校验、资源作用域与退出码 |
+| [桌面服务](../../src/harness/desktop/service.py) / [CI 自愈](../../src/harness/ci/healer.py) | `_merge_settings()`、`CIHealer.heal()` | 配置来源与加载时机 |
+| [test_cli.py](../../tests/test_cli.py) | `test_cli_solve_wires_all_harness_flags_for_docker_backend` 等 | 从构造参数、输出与返回值验证分发 |
+| [桌面测试](../../tests/test_desktop_server.py) / [模型测试](../../tests/test_llm_client.py) | `test_settings_persist_merge_clear_and_reset`、`test_env_configuration_supports_cny_rates` | 对照保存设置与进程环境中的费率换算 |
+
+### 包结构与零必选依赖
 
 `coding-agent-harness` 要求 Python `>=3.11`，使用 `setuptools.build_meta` 构建，从 `src/` 查找包，并把 `harness.dashboard` 的 `assets/*.html` 纳入包数据。`[project.scripts]` 将 `coding-harness` 映射到 `harness.__main__:main`。直接运行 `python -m harness` 时，模块入口使用 `raise SystemExit(main())` 把返回值传给操作系统。[打包配置](../../pyproject.toml)
 
@@ -90,6 +100,10 @@ CLI 是应用的总装配入口。`main()` 把命令行分发给各个处理函�
 - **先匹配长密钥。** `redact_api_keys(message, keys)` 在密钥池为空时直接返回原文。否则对密钥按长度降序排序，用 `re.escape()` 转义每一项，再用 `|` 拼接并把命中内容替换为 `[redacted]`。正则分支在同一起点按顺序尝试。若短密钥是长密钥的前缀，短项放在前面会先消费前缀，留下长密钥尾部。排序让长项优先匹配，转义让密钥中的标点按字面匹配。这套逻辑用于调用方显式传入的字符串和密钥。
 - **美元优先。** `usd_to_cny_rate()` 读取 `LLM_USD_TO_CNY`，默认 `7.2`。`LLMConfig.from_env()` 先解析汇率，内部 `_rate(usd_var, cny_var, default)` 依次尝试非空的 USD 环境变量、非空的 CNY 环境变量、字段默认值。CNY 数值除以汇率后才存入 `*_usd`。环境数字直接交给 `float()` 或 `int()`，格式错误会在加载时抛出异常。
 
+**覆盖发生在解析之后。** `LLM_API_KEY` 整项参与去重，只有复数变量会拆分。普通字符串变量显式设为空串会遮住默认值，费率则跳过空串，字符串 `"0"` 仍有效。汇率即使只用美元也会先转浮点数，格式错抛 `ValueError`，零汇率在实际执行人民币换算时抛 `ZeroDivisionError`。例如环境中的步数无法转为整数时，显式给出合法 `--max-steps` 也来不及覆盖。`solve` 不捕获这两类加载错误，`_run_ci` 只捕获 `ValueError` 和 `OSError`。
+
+另有 `LLM_RPM_LIMIT` 由 [OpenAICompatibleClient](../../src/harness/llm/client.py) 构造时独立读取，未传 `rpm_limit` 时才生效。它不经过桌面 `_merge_settings()`，也不属于 `LLMConfig` 字段。
+
 ### 为什么默认保留完整前缀
 
 `ContextManager.build_messages()` 在 `keep_recent_observations <= 0` 时返回完整消息副本。持续追加消息能维持既有前缀，避免滑动遮蔽在后续轮次改写早先的工具输出，从而为支持前缀缓存的网关保留更多复用机会。`auto_compact=True` 时也跳过滑动遮蔽。`compaction_trigger_tokens=65_000` 是启用自动压缩后才参与判断的安全阀，估算范围包含历史消息和工具声明，并受保留轮次、旧历史大小和增长节流条件约束。第 04 讲将沿 `build_messages()` 和 `should_compact()` 展开。[上下文管理源码](../../src/harness/context/manager.py)
@@ -102,7 +116,7 @@ CLI 是应用的总装配入口。`main()` 把命令行分发给各个处理函�
 | --- | --- | --- |
 | `repomap` | — | `_run_repomap` 读取 `--repo`（默认 `.`），支持 `--query`（默认空字符串）、可重复的 `--focus`、`--max-tokens`（默认 `1500`）及 `--ast-only`。默认走排名路径，捕获 `RuntimeError` 时回退 AST。 |
 | `solve` | — | `_run_solve` 运行本地或 Docker Agent，必填 `--task`，使用 `--best-of` 控制尝试次数，可用 `--output-patch` 导出补丁。 |
-| `mcp` | `serve`、`list`、`config-example` | `_run_mcp` 通过 `serve --repo` 提供 Stdio 工具，`--allow-write` 可暴露 `edit_file`。`list --mcp-config` 挂载并列出工具，可加 `--strict`、`--json`。`config-example --format` 选 `json`（默认）或 `codex-toml`。 |
+| `mcp` | `serve`、`list`、`config-example` | `_run_mcp` 通过 `serve --repo` 提供 Stdio 工具，`--allow-write` 可暴露 `edit_file`。`list --mcp-config` 挂载并列出工具，可加 `--strict`、`--json`。`config-example` 默认 `--repo .`，也支持 `--allow-write`，`--format` 选 `json`（默认）或 `codex-toml`。 |
 | `pool` | `status`、`gc` | `_run_pool_status` 检查 Docker 连通性和托管容器，`_run_pool_gc` 根据 `--max-age`（默认 `1800` 秒）回收候选，支持 `--dry-run`。两者都支持 `--json`。 |
 | `dashboard` | `serve`、`export` | `_run_dashboard` 默认从 `runs` 取数据。`serve` 默认 `127.0.0.1:8765`，可加 `--open` 和 `--allow-remote`。`export` 必须提供 `--out`，可用 `--runs` 筛选，`--include-trajectories` 默认为 `diffs`，`--max-trajectories` 默认为 `30`，支持 `--json`。 |
 | `desktop` | `serve` | `_run_desktop` 启动回环上的桌面后端，默认 `--port 0`。可加 `--settings-file`、`--no-workspace-dotenv`、`--restricted` 和 `--print-ready-json`。 |
@@ -201,7 +215,35 @@ flowchart TB
 
 [CLI 入口](../../src/harness/__main__.py) · [Webhook 生命周期](../../src/harness/ci/webhook.py) · [桌面服务](../../src/harness/desktop/service.py)
 
-## 6. 关键设计取舍与常见坑
+### 桌面端与 CI 的配置优先级
+
+**桌面服务**默认 `--repo .`、`--runs-dir runs`、`--settings-file` 未指定。构造时以 `ChainMap(os.environ)` 保留进程环境引用，允许时把工作区 dotenv 的解析结果追加为第二张表。同名变量先取进程值，空串也会遮住第二张表。`--restricted` 和 `--no-workspace-dotenv` 都能跳过第二张表。认证值由 CLI 单独读取，`--token-env` 的变量名不能为空或含 `=`、NUL。
+
+| 层次 | `_merge_settings()` 与任务入口的实际行为 |
+| --- | --- |
+| 默认与环境 | 每次从 `HarnessConfig()` 开始。`_env_fields()` 仅转换 `_SETTING_FIELDS` 中存在于数据类的字段。`context` 和 `harness` 共用 `HARNESS_`，超时特例为 `SANDBOX_CMD_TIMEOUT`。桌面额外识别 `HARNESS_AUTO_COMPACT`、`HARNESS_COMPACTION_TRIGGER_TOKENS`、`HARNESS_REPO_MAP_MAX_TOKENS`、`HARNESS_MAX_CONSECUTIVE_DUPLICATES`、`HARNESS_RECOVER_TOOL_LOOPS`、`SANDBOX_PIPEFAIL`、`SANDBOX_MAX_OUTPUT_CHARS`。布尔值转小写后限 `true/false/1/0`。 |
+| 已保存设置 | 先转换环境，再按字段覆盖，畸形环境数字可能先抛错。`api_key` 与 `api_keys` 独立覆盖，最终用 `resolved_api_keys()` 合并。`HARNESS_TRAJECTORIES_DIR` 单独赋值，`docker_context` 优先取保存值，再取 `DOCKER_CONTEXT`，独立于 `SandboxConfig` 返回。 |
+| 三项费率 | 各自依次选保存的人民币价 ÷ 有效汇率、环境美元价、环境人民币价 ÷ 环境汇率、默认美元价。两种汇率均须有限且为正。只保存汇率时，环境人民币价仍按环境汇率换算。币种优先级跨环境层生效，例如工作区美元价可优先于进程人民币价。 |
+| `start_solve()` | 重新合并后可覆盖模型、thinking、预算、压缩与循环恢复开关，强制本地后端。步数为 `1…100` 的整数，费用有限且为正。未注入模型工厂时检查合并后的密钥池。 |
+
+- **`ci heal`** 在创建池前加载并检查模型配置，再把配置注入 `CIHealer`。运行 Agent 时 `replace()` 用请求预算覆盖环境预算，即使未传参数也采用 `30` 步和 `0.50` 美元。费用必须有限且为正，`--explorer-mode none` 转为 `None`。默认 `--out-dir` 为 `None`，`--base-branch` 为 `main`。提供本地仓库时可以省略 `--repo`，此时用 `local/demo`。
+- **`ci serve`** 启动时不做同样的模型密钥预检，未注入配置的 `CIHealer` 在处理请求时调用 `HarnessConfig.from_env()`。默认输出目录为 `runs/week6/webhook`。白名单按逗号拆分、去空白、去重，显式空串会直接导致空集合错误。指定内存预算时，`parse_memory_mb()` 的结果必须大于零。
+
+**CI 共用的下游覆盖。** `WebhookConfig` 按 `owner/name` 逐项检查白名单，拒绝单独的 `.`、`..` 路径段，还检查端口 `0…65535`、队列容量与并发 worker 数为正。Webhook 构造的 `HealRequest` 默认同样是 30 步、0.50 美元、`preflight`。两种入口租用沙箱时都复制 `cfg.sandbox`，强制 `backend="docker"`、`network_disabled=True` 和请求指定的镜像。`--local-repo` 提供源码，执行仍走 Docker。`CIHealer.heal()` 内部捕获的 `Exception` 会进入 `error` 报告。由此，同样是环境数字格式错误，`ci heal` 在入口预加载时可返回 `2`，`ci serve` 则可能启动成功，直到处理请求时才报告错误。
+
+`ci heal` 只要缺日志文件，或同时缺本地仓库与提交 SHA，就需要远端运行信息。此时 `--run-id` 必须能由纯 ASCII 十进制数字转为正整数，默认 `local` 不可用。只需补 SHA 时也会构造 GitHub 客户端，但 CLI 仅在抓日志或发布 PR 时强制检查 GitHub 凭据。无需查询时允许自定义本地编号。[CI 参数测试](../../tests/test_cli.py) · [修复流程](../../src/harness/ci/healer.py)
+
+### 退出码的边界
+
+`dashboard serve` 与 `desktop serve` 接受端口 `0…65535`，`dashboard export` 接受 `--max-trajectories 0`，拒绝负数，轨迹模式可选 `none/diffs/top/all`。这些范围错误走 `parser.error()`。两类服务捕获的 `OSError`、`ValueError` 返回 `2`。`mcp list` 和 `solve` 加载 MCP 配置时另捕获 `TypeError`、`MCPProtocolError`、`MCPTransportError`。挂载阶段 `list` 捕获传输异常后清空工具列表并返回 `2`，非严格模式若只记录 `manager.errors` 则仍可返回 `0`。`mcp serve` 对 `OSError` 和 `ValueError` 也返回 `2`。`solve` 仅在已提供配置时把尝试体内的传输异常转为 `2`。本地检查点创建在 `try` 之前，回滚仅覆盖成功创建检查点后进入的尝试体。
+
+**同为退出码 `2`，在 Python 调用方观察到的控制流不同。** `main(argv=None)` 的顶层命令和各级子命令均为必选，解析失败或 `parser.error()` 直接抛 `SystemExit(2)`。`solve` 缺少密钥时向 `stderr` 打印只提到单密钥变量的提示并返回整数 `2`。帮助路径抛 `SystemExit(0)`。`main()` 末尾的 `return 1` 是未匹配分发的兜底，正常缺命令走解析错误。
+
+## 6. 与项目实验/演进的关联
+
+[CLI 装配测试](../../tests/test_cli.py) 把装配与执行分开验证。`test_cli_solve_wires_all_harness_flags_for_docker_backend` 检查传给构造器的参数，`test_cli_ci_heal_status_exit_code` 检查报告状态到退出码的映射，`test_cli_desktop_serve_workspace_dotenv` 只验证开关传递。要确认服务是否真正跳过工作区配置，还要看[服务测试](../../tests/test_desktop_server.py) 的 `test_workspace_dotenv_can_be_disabled`。
+
+## 7. 关键设计取舍与常见坑
 
 - **只复制每轮需要改写的配置。** 两次 `replace()` 让每轮持有新的 `LLMConfig` 和外层 `HarnessConfig`，避免调温改写基准配置。它们是浅复制，`sandbox` 和 `context` 仍共享引用。各轮隔离依赖于装配代码遵守这一边界，以及每轮单独创建运行时、事件流、工具注册表和模型客户端。
 - **用检查点定义补丁的基线。** 本地多轮对工作树快照求差异，可以把用户已有改动留在基线里。清洗补丁后再回放赢家，避免最后一轮的工作树状态代替真正的选择结果。已有暂存、未暂存及未跟踪内容的保留行为可从本地 Best-of-K 测试的前后断言核对。
@@ -210,7 +252,7 @@ flowchart TB
 - **让 CLI 管装配，让控制器管 ReAct。** `_run_solve()` 管参数、资源作用域、外层多轮策略和交付文件。模型调用、工具循环和步数停止条件由 `AgentController.run()` 执行。阅读时可以从测试中替换构造器的方式看出，调用方可在接口边界注入测试替身。
 - **逐个入口核对配置优先级。** 例如 `SANDBOX_BACKEND=docker` 只改变环境加载结果，`solve` 仍会用 `--backend` 的解析结果覆盖，省略时为 `local`。`SANDBOX_DOCKER_IMAGE` 同样无法满足 Docker `solve` 对 `--image` 的显式要求。
 
-## 7. 源码导读与动手实验
+## 8. 源码导读与动手实验
 
 | 顺序 | 阅读路径 | 带着这个问题读 |
 | --- | --- | --- |
@@ -218,15 +260,41 @@ flowchart TB
 | 2 | [`__main__.py`](../../src/harness/__main__.py) 中的 `build_parser()` → `main()` → `_run_solve()` → `_make_runtime()` → `_select_best_attempt()` | 哪些错误发生在资源创建前，哪一层负责回滚，什么时候回放最终补丁？ |
 | 3 | [`tests/test_cli.py`](../../tests/test_cli.py) 中的 `test_cli_solve_requires_repo_or_image_per_backend` → `test_cli_solve_wires_all_harness_flags_for_docker_backend` → `test_cli_solve_best_of_k_rolls_back_between_attempts_and_picks_consensus` → `test_local_best_of_preserves_user_changes_and_exports_new_source` → `test_cli_solve_mounts_and_closes_external_mcp_tools` | 参数、候选择优、工作树保留和异常清理分别有哪些可观察断言？ |
 
-从仓库根目录使用已安装项目的 `.venv`。以下命令只查看帮助、读取源码或执行隔离的参数测试，无需模型凭据，也不会启动 Docker 服务。测试禁用 pytest 缓存和 Python 字节码写入。
+从仓库根目录使用已安装本项目的 `.venv`。以下命令清空继承环境，禁用字节码，只解析帮助或在内存中验证配置与错误码。
 
 ```bash
-.venv/bin/python -B -m harness solve --help
-.venv/bin/python -B -m harness repomap --repo src/harness/repomap --ast-only --focus mapper.py
-.venv/bin/python -B -m pytest -p no:cacheprovider tests/test_cli.py -q -k 'test_cli_solve_requires_repo_or_image_per_backend or test_cli_desktop_serve_workspace_dotenv'
+env -i .venv/bin/python -IB -m harness solve --help
+env -i .venv/bin/python -IB -c '
+from collections import ChainMap
+from contextlib import redirect_stderr
+from harness.desktop.service import _merge_settings
+from io import StringIO
+from unittest.mock import patch
+from harness.__main__ import main, build_parser
+from harness.config import HarnessConfig
+with patch.dict("os.environ", SANDBOX_BACKEND="docker", LLM_INPUT_COST_PER_1M_CNY="14.4"):
+    cfg = HarnessConfig.from_env()
+    assert cfg.sandbox.backend == "docker" and cfg.llm.input_cost_per_1m_usd == 2
+    assert build_parser().parse_args(["solve", "--task", "demo"]).backend == "local"
+env = ChainMap({"HARNESS_AUTO_COMPACT": "1", "LLM_USD_TO_CNY": "8"},
+               {"HARNESS_AUTO_COMPACT": "0", "LLM_INPUT_COST_PER_1M_CNY": "16"})
+cfg, rate, _ = _merge_settings(env, {"llm": {"usd_to_cny": 10}})
+assert cfg.context.auto_compact and rate == 10 and cfg.llm.input_cost_per_1m_usd == 2
+with redirect_stderr(StringIO()):
+    assert main(["solve", "--repo", ".", "--task", "demo"]) == 2
+    assert main(["ci", "serve"]) == 2
+for backend in ("local", "docker"):
+    with redirect_stderr(StringIO()):
+        try:
+            main(["solve", "--backend", backend, "--task", "demo"])
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError(backend)
+'
 ```
 
-第一条在帮助中查找 `--pipefail`、`--no-pipefail` 和 `--best-of`。第二条观察 `mapper.py` 的符号骨架。第三条验证缺少后端参数会得到退出码 `2`，并验证桌面选项如何传到服务构造函数。完整 `tests/test_cli.py` 还包含在临时测试仓库中执行 Git 暂存和提交的用例，以上筛选命令跳过这些用例。
+第二条用两张内存字典验证桌面端的同名变量和汇率优先级，再区分缺少模型密钥或 Webhook 密钥时的返回值 `2` 与缺少后端参数时的 `SystemExit(2)`。所有分支都在创建运行时或启动服务前停止。
 
 ### 思考题
 
@@ -256,5 +324,7 @@ flowchart TB
    `0` 关闭旧观察遮蔽，持续追加消息可以保留较长的共同前缀。阈值只更新 `compaction_trigger_tokens`。还须通过 `--with-compaction` 打开 `auto_compact`，并满足 `should_compact()` 中的保留轮次、可压缩历史大小及增长节流条件，才会尝试压缩。
 
    </details>
+
+---
 
 下一讲：[02 · 事件流与可观测性](02-events.md)

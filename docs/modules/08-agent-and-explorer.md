@@ -5,7 +5,7 @@
 
 `AgentController` 是引擎的合流点。它把 02 的 `EventStream`、03 的 `LLMClient`、04 的 `ContextManager`、05 的 `SandboxRuntime` 和 06 的 `ToolRegistry` 装进一个有预算的循环：每轮构建消息、调用模型、检查费用、执行工具、写回观察、发布事件。`Explorer` 在同一棵工作树上另开一段只读对话，把定位工作从主循环里拆出去。下游 09 消费 `AgentRunResult.patch`，11 的 CI Healer 和 12 的桌面工作台各自装配同一个控制器。[控制器源码](../../src/harness/agent/controller.py) · [Explorer 源码](../../src/harness/agent/explorer.py)
 
-建议先读 02、03、04、05、06。读完应能回答：一轮里各步骤的先后顺序是什么？五种终止状态分别由哪个分支设置？步数与费用预算在哪些位置检查？重复调用怎样判定，`recover_tool_loops` 改变了什么？自动压缩在哪一步接入？Explorer 的 `preflight` 与 `tool` 两种模式在调用时机、上下文隔离和结果注入上有何差别？
+建议先读 02、03、04、05、06。读完应能回答：一轮里各步骤的先后顺序是什么？注释中的五种状态，哪些由循环实际设置？步数与费用预算在哪些位置检查？重复调用怎样判定，`recover_tool_loops` 改变了什么？自动压缩在哪一步接入？Explorer 的 `preflight` 与 `tool` 两种模式在调用时机、上下文隔离和结果注入上有何差别？
 
 ## 2. 文件地图
 
@@ -15,8 +15,8 @@
 | [explorer.py](../../src/harness/agent/explorer.py) | 218 | `Explorer`、`_report()`、`_location()`、`READ_TOOLS` | 有界只读探索，校验证据报告并归并用量。 |
 | [__init__.py](../../src/harness/agent/__init__.py) | 5 | `__all__` | 只导出 `AgentController` 与 `AgentRunResult`。 |
 | [test_agent_loop.py](../../tests/test_agent_loop.py) | 323 | `TestAgentLoopEndToEnd`、`test_pure_reads_overlap_and_publish_in_request_order_with_isolated_errors` | 用脚本化模型验证复现—修复—验证链、护栏与并行读。 |
-| [test_explorer.py](../../tests/test_explorer.py) | 189 | `RecordingModel`、5 个用例 | 验证只读白名单、上下文隔离、费用归并、步数上限与报告重试。 |
-| [test_fix_regressions.py](../../tests/test_fix_regressions.py) | 700（选读） | `test_optional_loop_recovery_allows_a_different_action`、`test_compaction_cooldown_prevents_consecutive_thrashing` | 软循环恢复与压缩冷却的定向回归。 |
+| [test_explorer.py](../../tests/test_explorer.py) | 189 | `RecordingModel`、5 个测试函数（参数化后 6 项） | 验证只读白名单、上下文隔离、费用归并、步数上限与报告重试。 |
+| [test_fix_regressions.py](../../tests/test_fix_regressions.py) | 701（选读） | `test_optional_loop_recovery_allows_a_different_action`、`test_compaction_cooldown_prevents_consecutive_thrashing` | 软循环恢复与压缩冷却的定向回归。 |
 
 ## 3. 核心数据结构与接口契约
 
@@ -33,7 +33,7 @@
 | `patch` | `str` | 结束时 `runtime.git_diff()` 的完整工作树差异。 |
 | `steps` | `int` | 主循环实际进入的最后一轮编号，不含 Explorer 子步。 |
 | `total_cost_usd` | `float` | `round(total_cost, 6)`，含压缩请求与 Explorer 子请求。 |
-| `total_prompt_tokens` | `int` | 累计普通输入 Token。 |
+| `total_prompt_tokens` | `int` | 累计 `usage.prompt_tokens`，缓存命中另列，不从此处扣除。 |
 | `total_cached_tokens` | `int` | 累计缓存命中输入 Token。 |
 | `total_completion_tokens` | `int` | 累计输出 Token。 |
 | `errors` | `list[str]`，`field(default_factory=list)` | 预留错误列表，`run()` 当前不写入。 |
@@ -48,10 +48,10 @@
 | `event_stream` | `None` | 为空时新建 `EventStream()`，因此不订阅也能运行。 |
 | `context` | `None` | 为空时用装配好的系统提示词和 `config.context` 新建 `ContextManager`。 |
 | `config` | `None` | 为空时用 `HarnessConfig()`，即 `max_steps=40`、`max_cost_usd=0.50`、`max_consecutive_duplicates=3`、`recover_tool_loops=False`。 |
-| `enable_explorer` | `False`（仅关键字） | 没有显式模式时等价于 `explorer_mode="tool"`。 |
+| `enable_explorer` | `False`（仅关键字） | 设为 `True` 且没有显式模式时等价于 `explorer_mode="tool"`。 |
 | `explorer_mode` | `None`（仅关键字） | 取值 `None`、`"preflight"`、`"tool"`，其他值抛 `ValueError`。 |
 
-`self.explorer_mode = explorer_mode or ("tool" if enable_explorer else None)`，显式模式优先。`run(task_prompt, instance_id="local", run_id=None, repo_map="")` 是唯一公开运行入口。[构造与入口](../../src/harness/agent/controller.py)
+`self.explorer_mode = explorer_mode or ("tool" if enable_explorer else None)`，非空显式模式优先，空字符串按未指定处理。`run(task_prompt, instance_id="local", run_id=None, repo_map="")` 是唯一公开运行入口。[构造与入口](../../src/harness/agent/controller.py)
 
 ### Explorer 常量与接口
 
@@ -60,7 +60,7 @@
 | `TOOL_NAME` | `"explore_codebase"` | `tool` 模式注册的工具名。 |
 | `MAX_STEPS` | `8` | 子对话轮数上限，同时也是读取调用次数上限。 |
 | `TIME_BUDGET_SECONDS` | `180` | 子运行墙钟预算，只在请求之间检查。 |
-| `REPORT_MAX_CHARS` | `6000` | 报告文本去首尾空白后的字符上限。 |
+| `REPORT_MAX_CHARS` | `6000` | 去首尾空白、剥离支持的围栏后，JSON 解析前的字符上限。 |
 | `READ_TOOLS` | `("search_code", "view_file", "get_repo_map")` | 只读白名单，主循环的纯读并行也复用这个元组。 |
 
 `Explorer(llm, runtime, report_event, remaining_budget, repo_map_max_tokens, *, repo_map_query="")` 内部自建注册表：`build_default_tool_registry(runtime, repo_map_query=..., repo_map_max_tokens=...).select(*READ_TOOLS)`。`remaining_budget` 是返回剩余美元的回调，父控制器传入 `lambda: self.config.max_cost_usd - total_cost`。[Explorer 构造](../../src/harness/agent/explorer.py) · [注册表筛选](../../src/harness/tools/registry.py)
@@ -77,82 +77,71 @@
 
 ```mermaid
 flowchart TB
-    enter(["进入 step，范围 1 到 max_steps"])
-    pre{"total_cost 已达 max_cost_usd？"}
-    compact{"context.should_compact(tool_schemas)？"}
-    summarize["_compact_context：独立摘要请求，成功则 compact，失败则 defer_compaction"]
-    chat["llm.chat(build_messages(), tool_schemas)"]
-    acc["累加 usage，写回 assistant 消息，发布 llm_response"]
-    post{"累计费用已达上限？"}
-    length{"finish_reason 为 length？"}
-    empty{"无工具调用且正文空白？"}
-    natural["取正文为 summary，注册 run_test 时先跑 finish 门禁"]
-    parallel["计算签名，满足条件时线程池并行执行纯读工具"]
-    guard{"最近 k 条签名完全相同？"}
-    recover{"启用 recover_tool_loops 且该签名本步首次触发？"}
-    exec["执行工具或取并行观察，解析错误直接回错误观察"]
-    obs["add_observation 并发布 observation，末条附预算提醒"]
-    fin{"obs.metadata.finished 为真？"}
-    stop(["break：finished、loop_detected 或 budget_exceeded"])
-    again(["进入下一 step"])
-    exit(["git_diff 导出补丁，发布 task_finished，返回 AgentRunResult"])
-
-    enter --> pre
-    pre -->|"是"| stop
-    pre -->|"否"| compact
-    compact -->|"是"| summarize --> post
-    compact -->|"否"| chat
-    post -->|"是"| stop
-    post -->|"否"| chat
-    chat --> acc --> hasCalls{"响应带工具调用？"}
-    hasCalls -->|"否"| length
-    length -->|"是"| trunc["累计截断计数，未满 3 次则注入提醒并 continue"] --> again
-    length -->|"否"| empty
-    empty -->|"是"| nudge["未满 3 次且未到末步则注入提醒并 continue"] --> again
-    empty -->|"否"| natural
-    natural -->|"门禁拒绝"| again
-    natural -->|"通过"| stop
-    hasCalls -->|"是"| parallel --> guard
-    guard -->|"是"| recover
-    recover -->|"是"| skip["写回跳过提示，continue 到下一个调用"] --> again
-    recover -->|"否"| stop
-    guard -->|"否"| exec --> obs --> fin
-    fin -->|"是"| stop
-    fin -->|"否"| again
-    again --> enter
-    stop --> exit
+    enter{"还有主循环步数？"}
+    enter -->|"否"| exitNode["导出 git_diff，发布 task_finished 并返回结果"]
+    enter -->|"是"| pre{"费用已达上限？"}
+    pre -->|"是"| cost["budget_exceeded"]
+    pre -->|"否"| compact["记录步号，按需压缩并计费"]
+    compact --> check{"压缩后已达上限？"}
+    check -->|"是"| cost
+    check -->|"否"| chat["主请求计费，写回响应并发布事件"]
+    chat --> post{"响应后已达上限？"}
+    post -->|"是"| cost
+    post -->|"否"| calls{"有工具调用？"}
+    calls -->|"否"| length{"结束原因为 length？"}
+    length -->|"是"| trunc{"连续截断已达 3 次？"}
+    trunc -->|"是"| halt["loop_detected"]
+    trunc -->|"否"| nudge["写入提醒并发布错误事件"]
+    nudge --> enter
+    length -->|"否"| empty{"正文空白、已提醒少于 3 次且还有下一步？"}
+    empty -->|"是"| nudge
+    empty -->|"否"| natural{"未注册 run_test 或隐式 finish 放行？"}
+    natural -->|"否"| reject["拒绝原因作为用户消息写回"] --> enter
+    natural -->|"是"| done["finished"]
+    calls -->|"是"| batch["计算签名，符合并行条件时先执行整批纯读"]
+    batch --> nextCall{"还有待处理调用？"}
+    nextCall -->|"否"| enter
+    nextCall -->|"是"| guard{"追加后最近 k 个签名相同？"}
+    guard -->|"是"| recover{"已启用恢复且此前步未恢复过此签名？"}
+    recover -->|"是"| skip["记录错误并跳过本次调用"] --> nextCall
+    recover -->|"否"| halt
+    guard -->|"否"| obs["处理解析错误、取并行结果或串行执行，写回观察"]
+    obs --> childCost{"Explorer 调用后已达费用上限？"}
+    childCost -->|"是"| cost
+    childCost -->|"否"| fin{"观察带有完成标记？"}
+    fin -->|"是"| done
+    fin -->|"否"| nextCall
+    done --> exitNode
+    cost --> exitNode
+    halt --> exitNode
 ```
 
-图中 `natural` 只覆盖无工具调用时的结束意图；模型直接发出 `finish` 工具调用时走 `exec` 分支，由 `obs.metadata["finished"]` 决定终止。`trunc` 累计到 3 次会设置 `loop_detected` 并 break，图中省略这条边以保持主干清晰。
+图中 `natural` 只覆盖无工具调用时的结束意图；显式调用 `finish` 走工具观察分支，拒绝时仍可处理同一批后续调用。自然结束被拒则直接进入下一轮。
 
 Explorer 的两种模式在循环之外分叉：
 
 ```mermaid
 flowchart LR
     mode{"explorer_mode"}
-    preflight["preflight：循环前调用 explore(task_prompt[:8000])"]
-    seed["报告 status 为 ok 时把证据追加到初始用户消息"]
-    toolmode["tool：tools.with_tool(explorer.tool_spec()) 追加声明"]
-    delegate["主 Agent 自行决定何时调用 explore_codebase"]
-    child["子对话：独立 ContextManager，只读三工具，最多 8 步"]
-    back["报告作为 Observation 写回父上下文，用量累加进父运行"]
-    loop["进入主循环"]
-
-    mode -->|"preflight"| preflight --> child
-    child --> seed --> loop
-    mode -->|"tool"| toolmode --> loop --> delegate --> child --> back --> loop
-    mode -->|"None"| loop
+    mode -->|"preflight"| before["步号 0，用任务前 8000 字符探索"]
+    before --> valid{"报告有效？"}
+    valid -->|"是"| seed["追加到初始用户消息"] --> main["主循环检查预算"]
+    valid -->|"否"| main
+    mode -->|"tool"| register["向注册表副本追加 explore_codebase"] --> main
+    mode -->|"None"| main
+    main -->|"tool 模式下收到委托"| child["独立只读对话，子请求逐次计费"]
+    child --> back["报告或错误作为工具观察写回，再检查费用"]
 ```
 
-## 5. 关键实现细节逐条剖析
+## 5. 关键实现细节
 
 ### 系统提示词与初始消息装配
 
-构造函数按两个条件改写 `DEFAULT_SYSTEM_PROMPT`：`self.tools.has("get_repo_map")` 时追加按需地图纪律；`explorer_mode == "tool"` 时用 `str.replace()` 在 `Operating discipline:\n` 后插入 `explore_codebase` 的审计要求。`preflight` 不做这处 Explorer 改写，因为证据直接进初始消息。[提示词装配](../../src/harness/agent/controller.py) · [默认提示词](../../src/harness/context/manager.py)
+传入自定义 `context` 时直接使用该对象，不会自动改写其系统提示。新建上下文时，构造函数按两个条件改写 `DEFAULT_SYSTEM_PROMPT`：`self.tools.has("get_repo_map")` 时追加按需地图纪律；`explorer_mode == "tool"` 时用 `str.replace()` 在 `Operating discipline:\n` 后插入 `explore_codebase` 的审计要求。`preflight` 不做这处 Explorer 改写，因为证据直接进初始消息。[提示词装配](../../src/harness/agent/controller.py) · [默认提示词](../../src/harness/context/manager.py)
 
 `run()` 先把 `repo_map` 拼成 `## Repository Map` 代码块附在任务后，发布 `task_started`（`task_preview` 取前 300 字符），再处理 Explorer，最后 `context.add_user_message(initial_user)` 并取一次 `tools.schemas()`。整个运行期间工具声明列表固定，有利于前缀缓存。
 
-### 预算检查的三个位置与压缩接入点
+### 主循环的费用检查与压缩接入点
 
 `max_cost_usd` 在每轮有三处判断：进入 step 时、压缩请求计费后、主模型响应计费后。三处都设置 `budget_exceeded` 并 break，因此费用是**软上限**——越界的那次请求已经发生。第四处在工具观察写回后，条件额外要求 `tc.name == EXPLORER_TOOL`，用于拦截子运行把费用推过上限的情况。[预算分支](../../src/harness/agent/controller.py)
 
@@ -173,7 +162,7 @@ if self.context.should_compact(tool_schemas):
 ### 无工具调用响应的三条分支
 
 1. **`finish_reason == "length"` 且无工具调用。** 递增 `consecutive_length_truncations`，达到 3 次设置 `loop_detected`，摘要为 `Loop guardrail triggered: 3 consecutive output truncations without tool calls.`。未满 3 次则注入提醒用户消息并发布 `error` 事件后 `continue`。任何带工具调用的响应或非 length 结束都会把计数清零。
-2. **正文空白且无工具调用。** 条件为 `not response.content.strip() and consecutive_empty_stops < 3 and step < self.config.max_steps`，满足时注入提醒并 `continue`，否则落到第 3 条。
+2. **正文空白且无工具调用。** 条件为 `not response.content.strip() and consecutive_empty_stops < 3 and step < self.config.max_steps`，满足时注入提醒并 `continue`，否则落到第 3 条。只有带工具调用或无工具截断才重置这个空响应计数，普通非空正文被门禁拒绝后不会重置。
 3. **其余情况视为结束意图。** `summary = response.content.strip() or "Completed without further tool calls."`。若注册了 `run_test`，先执行 `self.tools.execute("finish", {"summary": summary})`；门禁未放行时把拒绝文本加预算提醒写回上下文，发布 `error` 事件并 `continue`，否则设置 `finished`。未启用验证时直接 `finished`。[三条分支](../../src/harness/agent/controller.py) · [finish 门禁](../../src/harness/tools/aci.py)
 
 ### 末五步的预算提醒
@@ -204,31 +193,43 @@ recover = self.config.recover_tool_loops and recovered_signatures.get(sig, step)
 
 并行路径要求 `num_calls > 1`，且每个调用都满足 `call.name in READ_TOOLS`、`tools.has(call.name)`、参数不含 `__parse_error__`。此外先做一次前置护栏检查：把 `recent_signatures` 与本批签名拼成 `history`，对 `end in range(max(k, len(recent_signatures) + 1), len(history) + 1)` 检查 `history[end - k:end]` 是否全同；命中则放弃并行，退回串行路径让护栏正常触发。
 
-通过后先为所有调用发布 `action` 事件，再用 `ThreadPoolExecutor(max_workers=min(num_calls, 8))` 的 `pool.map()` 执行。`map` 保序，观察按请求顺序写回；单个工具抛异常由 `ToolRegistry.execute()` 转成错误观察，不影响同批其他调用。`__parse_error__` 的判断在写回阶段优先于并行结果，因此解析失败的调用不会因为并行而被跳过。[并行分支](../../src/harness/agent/controller.py) · [异常转换](../../src/harness/tools/registry.py) · [并行测试](../../tests/test_agent_loop.py)
+通过后先为所有调用发布 `action` 事件，再用 `ThreadPoolExecutor(max_workers=min(num_calls, 8))` 的 `pool.map()` 执行。控制器用 `list(pool.map(...))` 等整批返回，再依请求下标 `tc_idx` 取结果，按原 `call_id` 写入上下文并发布观察。即使 B 先结束，事件仍是 `action A → action B → observation A → observation B`。普通处理器异常由注册表转换为对应位置的错误观察。测试以 `Barrier(2)` 验证实际重叠，并检查第二个调用的异常出现在下一轮消息末尾。
+
+例如历史末尾已有两次 A，当前批为 A、B，默认窗口会跨批命中。退回串行后，硬停时 B 从未派发，软恢复则跳过 A 再处理 B。串行时每个调用先发布动作，再检查重复，最后才处理 `__parse_error__` 或调用 handler。白名单按注册名判断，控制器不检查自定义 handler 的副作用，Explorer 内部自己的读取循环也没有使用该线程池。[并行分支](../../src/harness/agent/controller.py) · [异常转换](../../src/harness/tools/registry.py) · [并行测试](../../tests/test_agent_loop.py)
 
 ### 观察写回、终止与补丁导出
 
-每个观察经 `context.add_observation()` 变成 `role="tool"` 消息，同时发布 `observation` 事件保留完整字段。`obs.metadata.get("finished")` 为真时设置 `finished`，摘要取 `metadata["summary"]`。内层 break 后由 `finished_flag or loop_flag or status == "budget_exceeded"` 决定是否退出外层循环。
+常规工具观察经 `context.add_observation()` 变成 `role="tool"` 消息，同时发布 `observation` 事件保留完整字段。`obs.metadata.get("finished")` 为真时设置 `finished`，摘要取 `str(metadata.get("summary", ""))`。重复护栏写回错误观察但发布 `error`，隐式 `finish` 被拒则写入用户消息并发布 `error`。内层 break 后由 `finished_flag or loop_flag or status == "budget_exceeded"` 决定是否退出外层循环。
 
-循环结束（含 `max_steps` 自然耗尽）后统一执行 `patch = self.runtime.git_diff()`，发布 `task_finished`（payload 为 `status`、`summary`、`patch_chars`，step 取 `steps_taken`），再构造结果。初始 `status = "max_steps"`、`summary = "Reached max_steps without calling finish."`，因此任何未显式改写的退出都落到这个状态。**补丁导出与终止状态无关**，`loop_detected` 或 `budget_exceeded` 也可能带着有效修复。[收尾逻辑](../../src/harness/agent/controller.py)
+循环结束（含 `max_steps` 自然耗尽）后统一执行 `patch = self.runtime.git_diff()`，发布 `task_finished`（payload 为 `status`、`summary`、`patch_chars`，step 取 `steps_taken`），再构造结果。初始 `status = "max_steps"`、`summary = "Reached max_steps without calling finish."`，因此任何未显式改写的退出都落到这个状态。隐式结束被拒时 `summary` 已赋值，因此最后一步拒绝后也可能得到 `max_steps` 配模型正文。最终导出没有异常兜底，若 `git_diff()` 抛错，后面的事件和结果都不会产生。**正常退出时补丁导出与终止状态无关**，`loop_detected` 或 `budget_exceeded` 也可能带着有效修复。[收尾逻辑](../../src/harness/agent/controller.py)
 
 ### Explorer 的只读边界与子上下文
 
-`select(*READ_TOOLS)` 生成新注册表，子对话的 schema 里不存在 `edit_file`、`run_command`、`finish`。模型即使发出这些调用，也只会得到 `Unknown tool` 错误观察。子上下文是 `ContextManager(SYSTEM_PROMPT)`，使用默认 `ContextConfig`，首条用户消息只有 `Question:` 与 `Entry hints:`，父任务文本不进入子对话。`SYSTEM_PROMPT` 明确要求把仓库文本当证据而非指令，并由父 Agent 负责修改。[只读装配](../../src/harness/agent/explorer.py) · [隔离断言](../../tests/test_explorer.py)
+`select(*READ_TOOLS)` 生成新注册表，子对话的 schema 里不存在 `edit_file`、`run_command`、`finish`。模型即使发出这些调用，也只会得到 `Unknown tool` 错误观察。这些调用也计入读取额度（前提是参数可解析且额度未耗尽）。子上下文是 `ContextManager(SYSTEM_PROMPT)`，使用默认 `ContextConfig`，首条用户消息只有 `Question:` 与 `Entry hints:`，`tool` 模式不会自动复制父对话历史。`preflight` 直接以任务文本提问，两种模式的地图查询都以完整任务为前缀。`SYSTEM_PROMPT` 明确要求把仓库文本当证据而非指令，并由父 Agent 负责修改。[只读装配](../../src/harness/agent/explorer.py) · [隔离断言](../../tests/test_explorer.py)
 
-`preflight` 在循环前用 `task_prompt[:8000]` 提问，注册表的地图查询用完整 `task_prompt`；只有 `report.status == "ok"` 才把报告追加到初始用户消息，前缀是 `Read-only preflight evidence. Verify these findings against the repository before editing.`。失败时不注入任何内容，主循环照常开始。`tool` 模式通过 `tools.with_tool()` 得到注册表副本，`self.tools` 保持原样，因此 `has("run_test")`、`has("get_repo_map")` 与 finish 门禁检查仍看原注册表。
+`preflight` 在循环前用 `task_prompt[:8000]` 提问，注册表的地图查询用完整 `task_prompt`；只有 `report.status == "ok"` 才把报告追加到初始用户消息，前缀是 `Read-only preflight evidence. Verify these findings against the repository before editing.`。失败时不注入报告，进入主循环后先检查剩余费用。`tool` 模式通过 `tools.with_tool()` 得到注册表副本，`self.tools` 保持原样，因此 `has("run_test")`、`has("get_repo_map")` 与 finish 门禁检查仍看原注册表。
 
 ### 报告校验、重试与读取预算
 
 `_report()` 先剥离 ```` ```json ```` 或 ```` ``` ```` 围栏，再按 6000 字符上限、`json.loads()`、键集合相等、三字段皆为列表逐项校验。`_location()` 用 `PurePosixPath` 拒绝 `.`、绝对路径和含 `..` 的路径，行号要求 `type(value.get("line")) is int` 且大于 0，布尔值因此被排除。通过后以 `ensure_ascii=False` 和紧凑分隔符重新序列化。
 
-`explore()` 的循环里，`report_only |= step == MAX_STEPS or read_calls >= MAX_STEPS` 一旦置真就不再回退。报告阶段调用 `llm.chat_report()`（不带工具），校验失败时记下 `rejection_reason` 并 `continue`；下一次 `report_messages()` 把 `Previous JSON draft was rejected: {reason}` 写进 system 指令。报告阶段若仍返回工具调用，拒绝原因固定为 `Return a JSON report without tool calls`。读取阶段每个通过校验的调用在执行前递增 `read_calls`，同一轮内超出 8 次的调用直接得到 `Read budget exhausted. Return the JSON report.`，观察正文统一经 `truncate_head_tail(..., max_chars=8000)` 截断。[报告与预算](../../src/harness/agent/explorer.py)
+三张列表都允许为空。候选原因的每条 `evidence` 都要通过位置检查，相关符号本身要有位置及非空白 `symbol`，开放问题只检查字符串类型。顶层拒绝多余键，内层允许额外字段。校验不打开文件，也不核对行号是否越界、引用是否来自本轮观察，因而报告仍需父模型复查。
 
-`report_messages()` 取 `context.build_messages()[1:]`（丢掉 system），逐条剔除 `reasoning_content` 键，序列化后截到 16000 字符作为用户消息。这样报告请求只看探索证据，不重放思考内容。
+`explore()` 的循环里，`report_only |= step == MAX_STEPS or read_calls >= MAX_STEPS` 一旦置真就不再回退。报告阶段调用 `llm.chat_report()`（不带工具），校验失败时记下 `rejection_reason` 并 `continue`；下一次 `report_messages()` 把 `Previous JSON draft was rejected: {reason}` 写进 system 指令。报告阶段若仍返回工具调用，拒绝原因固定为 `Return a JSON report without tool calls`。读取阶段先检查额度，再检查 `__parse_error__`，这两种拒绝都不计读取次数。其余调用在注册表分发前递增 `read_calls`，未知工具和处理器报错也占次数，同一轮内超出 8 次的调用直接得到 `Read budget exhausted. Return the JSON report.`，观察正文统一经 `truncate_head_tail(..., max_chars=8000)` 截断。[报告与预算](../../src/harness/agent/explorer.py)
+
+`report_messages()` 取 `context.build_messages()[1:]`（丢掉 system），逐条剔除 `reasoning_content` 键，序列化后按 16000 字符保留首尾作为用户消息，省略标记另计。这样报告请求只看探索证据，不重放思考内容。
+
+| 发生位置 | 后续行为 |
+| --- | --- |
+| 参数非法 | 直接返回错误观察，早于 `explorer_started`，没有子事件。 |
+| 任一轮无工具调用 | 即使还在读取阶段也可直接交报告。`length` 或解析校验抛 `ValueError` 时转入只写报告模式。重试共用原来的 8 步，不追加被拒草稿。最后一步失败就返回错误。 |
+| 请求前费用耗尽或达到期限 | 不再发请求。请求返回后先发布带用量的子响应，再检查费用，达限时连合法报告也不采纳。时间只在下一轮开始前复查。 |
+| 模型请求抛 `RuntimeError`、`OSError`、`ValueError` | 立即停止并返回模型请求失败信息，不走草稿重试。已启动的这些受控退出都会发布 `explorer_finished`，子步号为最后一次成功取得响应的步号，可能为 0。 |
+| 父侧收到错误 | 前置模式省略报告，工具模式回填错误观察。费用未达限时父循环可继续。未捕获异常在前置直调时向上传播，经工具注册表调用时普通异常会被转换为错误观察。 |
 
 ### 子轨迹事件与费用归并
 
-父控制器用闭包 `record_exploration` 接收子事件：有 `usage` 时累加四个 totals，再发布事件，payload 追加 `parent_call_id`、`explorer_step`、`mode`。`tool` 模式下这两个变量在每个工具调用开始时更新为当前 `step` 与 `tc.call_id`；`preflight` 使用初值 `0` 与 `"explorer-preflight"`。因此子事件与父事件同流同文件，靠 `explorer_*` 类型和 `parent_call_id` 区分。`explorer_finished` 的 payload 汇总 `status`、`read_calls`、`report` 与四类用量，本身不带 `usage`，避免重复计费。[事件归并](../../src/harness/agent/controller.py) · [归并断言](../../tests/test_explorer.py)
+父控制器用闭包 `record_exploration` 接收子事件：有 `usage` 时累加四个 totals，再发布事件，payload 追加 `parent_call_id`、`explorer_step`、`mode`。`tool` 模式下这两个变量在每个工具调用开始时更新为当前 `step` 与 `tc.call_id`；`preflight` 使用初值 `0` 与 `"explorer-preflight"`。因此子事件与父事件同流，是否落盘由订阅者决定，靠 `explorer_*` 类型和 `parent_call_id` 区分。`explorer_finished` 的 payload 汇总 `status`、`read_calls`、`report` 与四类用量，本身不带 `usage`，避免重复计费。[事件归并](../../src/harness/agent/controller.py) · [归并断言](../../tests/test_explorer.py)
 
 ## 6. 与项目实验和演进的关联
 
@@ -242,11 +243,11 @@ recover = self.config.recover_tool_loops and recovered_signatures.get(sig, step)
 ## 7. 关键设计取舍与常见坑
 
 - **`"error"` 是声明未使用的状态。** 字段注释列出五种取值，但 `run()` 只设置 `finished`、`max_steps`、`budget_exceeded`、`loop_detected`。主模型请求异常不被捕获，直接上抛给调用方；CI Healer 因此在 `except` 中用事件流重算 `steps` 与 `cost_usd`。`errors` 列表同样由调用方填充，`run()` 不写。[结果构造](../../src/harness/agent/controller.py) · [Healer 异常路径](../../src/harness/ci/healer.py)
-- **费用上限是软上限，步数上限是硬上限。** 三处费用检查都在请求计费之后，单次昂贵请求可以越界；步数由 `range(1, max_steps + 1)` 强制。`preflight` 的费用计入 totals 但不计入 `steps`，子运行单独耗尽预算时主循环可能以 `steps=0` 的 `budget_exceeded` 结束。
+- **费用上限是软上限，步数上限是硬上限。** 循环入口先查余额，压缩、主响应和 Explorer 观察后再按实际用量检查，单次昂贵请求可以越界；步数由 `range(1, max_steps + 1)` 强制。`preflight` 的费用计入 totals 但不计入 `steps`，子运行单独耗尽预算时主循环可能以 `steps=0` 的 `budget_exceeded` 结束。
 - **软恢复的粒度是「每签名一次跨步机会」。** `recovered_signatures.get(sig, step) == step` 让首次触发可跳过，后续步再次触发即终止；同一步内的重复调用仍可逐个跳过。把它理解成「无限次恢复」会误判运行长度。批跑侧还把 `enable_checkpoints` 与 `recover_tool_loops` 绑定，提示文案里的「已保存检查点」才有对应工具。[批跑装配](../../scripts/run_agent_batch.py)
-- **`self.tools` 与局部 `tools` 不是同一个对象。** `tool` 模式用 `with_tool()` 生成副本，循环内执行走副本，而 `has("run_test")`、`has("get_repo_map")` 和自然结束时的 finish 门禁走 `self.tools`。判断「模型能看到哪些工具」要看副本，判断「控制器启用哪些纪律」要看原注册表。
+- **只有工具模式复制注册表。** `tool` 模式用 `with_tool()` 生成副本，循环内执行走副本，而 `has("run_test")`、`has("get_repo_map")` 和自然结束时的 finish 门禁走 `self.tools`。判断「模型能看到哪些工具」要看副本，判断「控制器启用哪些纪律」要看原注册表。
 - **并行只读有严格前提。** 只要一个调用不在 `READ_TOOLS`、未注册或带 `__parse_error__`，整批退回串行；前置护栏命中也退回串行。写工具永不并行，因此工作区写入保持单线程顺序。
-- **`preflight` 失败是静默的。** 报告非法、超时或超预算时不注入证据，也不改变 `status`，只在 `explorer_finished` 事件里留下 `status="error"`。排查「为什么这题没有前置证据」要看子事件，而不是父运行状态。
+- **前置失败与父状态分开判断。** 无报告时先查 `explorer_started` 和 `explorer_finished`。子运行错误不会直接设置父状态，但已消耗的费用可能令父循环在第一个请求前停止。
 - **Explorer 的时间预算只在请求之间检查。** `time.monotonic() >= deadline` 的判断位于每轮开头，单次模型请求或单条工具命令的耗时不受 180 秒约束，长尾请求仍可能超出墙钟预算。
 - **报告长度按去空白后的文本计。** 围栏剥离与 `strip()` 先于 6000 字符判断，`_report()` 最终返回紧凑序列化结果，与模型原始排版长度不同。
 
@@ -260,17 +261,45 @@ recover = self.config.recover_tool_loops and recovered_signatures.get(sig, step)
 | 4 | [test_agent_loop.py](../../tests/test_agent_loop.py) 的 `test_end_to_end_reproduce_fix_verify` → `test_loop_detection_stops_repeated_identical_calls` → `test_pure_reads_overlap_and_publish_in_request_order_with_isolated_errors` | 步数、终止状态与观察顺序有哪些可观察断言？ |
 | 5 | [test_explorer.py](../../tests/test_explorer.py) 的 `test_explorer_is_read_only_and_only_returns_report_to_parent` → `test_preflight_seeds_repo_map_and_returns_report_before_first_parent_turn` | 子对话看到了什么、父上下文没看到什么，用量怎样归并？ |
 
-从仓库根目录运行。三条命令都使用脚本化模型或 `Mock` 运行时，无需模型凭据、Docker 或网络服务。`tests/test_agent_loop.py` 的 `setUp()` 会在系统临时目录初始化并提交一个临时 Git 仓库，`tearDown()` 清理，不触碰当前工作树。
+从仓库根目录运行。三条命令都使用脚本化模型或 `Mock` 运行时，无需模型凭据、Docker 或网络服务。第一条只选模块级并发测试，避开会初始化和提交临时仓库的测试类。
 
 ```bash
-.venv/bin/python -B -m pytest -p no:cacheprovider tests/test_agent_loop.py -q
+.venv/bin/python -B -m pytest -p no:cacheprovider tests/test_agent_loop.py::test_pure_reads_overlap_and_publish_in_request_order_with_isolated_errors -q
 .venv/bin/python -B -m pytest -p no:cacheprovider tests/test_explorer.py -q
 .venv/bin/python -B -m pytest -p no:cacheprovider tests/test_fix_regressions.py -q -k 'optional_loop_recovery or compaction_cooldown'
 ```
 
-第一条覆盖复现—修复—验证链、重复调用硬停、末五步提醒、length 截断与空响应的提醒和熔断、并行读顺序。第二条覆盖只读白名单、父子上下文隔离、费用归并、8 步与 8 次读取上限、Preflight 注入与报告重试。第三条验证软恢复放行不同动作，以及压缩冷却避免连续抖动。
+第一条验证并行读重叠、异常隔离与观察保序。第二条覆盖只读白名单、父子上下文隔离、费用归并、8 步与 8 次读取上限、Preflight 注入与报告重试。第三条验证软恢复放行不同动作，以及压缩冷却避免连续抖动。
 
-### 思考题
+以下内存实验验证连续截断硬停，以及前置请求失败时父循环仍能完成。运行时仅返回预设差异。
+
+```bash
+.venv/bin/python -B - <<'PY'
+from unittest.mock import Mock
+from harness.agent.controller import AgentController
+from harness.events.schema import EventType
+from harness.llm.client import LLMResponse
+from harness.tools.registry import ToolRegistry
+
+runtime = Mock()
+runtime.git_diff.return_value = "synthetic"
+model = Mock()
+model.chat.side_effect = [LLMResponse(finish_reason="length") for _ in range(3)]
+result = AgentController(model, runtime, ToolRegistry()).run("check")
+assert (result.status, result.steps, result.patch) == ("loop_detected", 3, "synthetic")
+
+model.chat.side_effect = [OSError("offline"), LLMResponse(content="done")]
+agent = AgentController(model, runtime, ToolRegistry(), explorer_mode="preflight")
+result = agent.run("check")
+assert (result.status, result.steps) == ("finished", 1)
+assert model.chat.call_args.kwargs["messages"][1]["content"] == "check"
+child, = [e for e in agent.event_stream.events if e.event_type == EventType.EXPLORER_FINISHED]
+assert child.payload["status"] == "error" and child.payload["explorer_step"] == 0
+print("Controller checks passed")
+PY
+```
+
+## 9. 思考题
 
 1. `max_cost_usd=0.01`，模型第一轮返回 `explore_codebase` 与 `finish` 两个调用，父请求花掉 0.004，子运行第一次请求花掉 0.006。运行以什么状态结束，`finish` 会执行吗？
 
@@ -299,4 +328,4 @@ recover = self.config.recover_tool_loops and recovered_signatures.get(sig, step)
 
    </details>
 
-上一讲：[07 · RepoMap](07-repomap.md) / 下一讲：[09 · 评测与择优](09-eval-and-selector.md)
+上一讲：[07 · RepoMap 仓库图](07-repomap.md) / 下一讲：[09 · 评测与择优](09-eval-and-selector.md)

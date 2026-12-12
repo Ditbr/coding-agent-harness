@@ -6,14 +6,14 @@
 
 这一讲覆盖两个只读/交互界面，它们共享同一套 Python 后端能力。看板（`harness.dashboard`）扫描评测运行目录，把 Run 总览、逐题对比和轨迹回放做成零构建的本地 HTTP 服务或自包含静态导出；桌面工作台（`harness.desktop` + `desktop/`）在同一回环端口上叠加 Studio API，由 Electron 主进程为每个工作区拉起一个 `coding-harness desktop serve` 子进程，提供交互式 Solve、文件管理、沙箱终端与设置中心。上游是第 02 讲的 JSONL 轨迹、第 08 讲的控制器、第 09 讲的评测产物和第 10 讲的 MCP 管理器。[看板包出口](../../src/harness/dashboard/__init__.py) · [桌面包出口](../../src/harness/desktop/__init__.py)
 
-读完本讲，应能回答：看板如何在不解码模型补丁的前提下统计补丁长度；桌面 API 怎样区分"必须带 Token"和"配置了 Token 才校验"的路由；一个指向工作区外的符号链接在哪一层被挡住；Electron 渲染进程为什么拿不到 Node 能力也发不出跨源请求。
+读完本讲，应能回答：看板如何在不解码模型补丁的前提下统计补丁长度；桌面 API 怎样区分"必须带 Token"和"配置了 Token 才校验"的路由；一个指向工作区外的符号链接在哪一层被挡住；Electron 渲染进程如何通过受限 IPC 和同源代理访问指定工作区。
 
 ## 2. 文件地图
 
 | 文件 | 行数约数 | 核心类型/函数 | 职责 |
 | --- | ---: | --- | --- |
 | [`src/harness/dashboard/loader.py`](../../src/harness/dashboard/loader.py) | 1031 | `DashboardStore`、`RunOverview`、`TrajectoryView`、`parse_trajectory_file` | 扫描 Run 目录、聚合指标、按需加载补丁与轨迹。 |
-| [`src/harness/dashboard/exporter.py`](../../src/harness/dashboard/exporter.py) | 178 | `export_dashboard`、`ExportSummary` | 静态导出：暂存目录构建、原子发布、内嵌 JSON 转义。 |
+| [`src/harness/dashboard/exporter.py`](../../src/harness/dashboard/exporter.py) | 178 | `export_dashboard`、`ExportSummary` | 静态导出：暂存目录构建、加锁替换、内嵌 JSON 转义。 |
 | [`src/harness/dashboard/server.py`](../../src/harness/dashboard/server.py) | 161 | `create_dashboard_server`、`serve_dashboard` | 只读 GET/HEAD HTTP 服务，回环绑定与 CSP。 |
 | [`src/harness/dashboard/assets/index.html`](../../src/harness/dashboard/assets/index.html) | 1714 | Overview/Compare/Replay 三视图脚本 | 原生 DOM/SVG 前端，双语、多主题、静态数据引导。 |
 | [`src/harness/desktop/server.py`](../../src/harness/desktop/server.py) | 464 | `create_desktop_server`、`serve_desktop` | Studio + Dashboard 同端口路由、Host/Token 校验、SSE。 |
@@ -24,7 +24,7 @@
 | [`desktop/renderer/i18n.js`](../../desktop/renderer/i18n.js) | 401 | `window.HarnessI18n` | 中英双语字典与 `data-i18n*` DOM 应用。 |
 | [`desktop/renderer/index.html`](../../desktop/renderer/index.html) | 319 | 五个 tab 面板 + 侧栏结构 | 工作台骨架，脚本以 `defer` 加载。 |
 
-测试：[`tests/test_dashboard_loader.py`](../../tests/test_dashboard_loader.py)（570 行）、[`tests/test_dashboard_server.py`](../../tests/test_dashboard_server.py)（339 行）、[`tests/test_desktop_server.py`](../../tests/test_desktop_server.py)（1913 行）、[`desktop/test/desktop.test.mjs`](../../desktop/test/desktop.test.mjs)（1822 行，`node --test` 运行：用 `vm.runInNewContext` 注入 Electron 替身，无需 GUI；其中一个用例真实 spawn `.venv` 里的后端做握手与清理验证）。
+测试：[`tests/test_dashboard_loader.py`](../../tests/test_dashboard_loader.py)（570 行）、[`tests/test_dashboard_server.py`](../../tests/test_dashboard_server.py)（339 行）、[`tests/test_desktop_server.py`](../../tests/test_desktop_server.py)（1913 行）、[`desktop/test/desktop.test.mjs`](../../desktop/test/desktop.test.mjs)（1822 行，`node --test` 运行：用 `vm.runInNewContext` 注入 Electron 替身，无需 GUI；其中两项集成测试会启动真实后端，分别覆盖单实例握手与多工作区路由）。
 
 ## 3. 核心数据结构与接口契约
 
@@ -32,14 +32,14 @@
 
 | 类型 | 关键字段 | 说明 |
 | --- | --- | --- |
-| `RunOverview` | `run_id`、`label`、`group`、`kind`、`model`、`config_tags`、`total`、`resolved`、`pass_at_1`、`non_empty`、`empty_patches`、`loop_exits`、`avg_steps`、`prompt_tokens`、`cached_tokens`、`completion_tokens`、`cache_hit_rate`、`cost_usd`、`cost_cny`、`cost_per_resolved_cny`、`error_taxonomy`、`by_repo`、`has_score`/`has_trajectories`/`has_selection` | 一个 Run 的全部汇总指标；`kind` 为 `selection`/`agent`/`score_only`/`control`。 |
+| `RunOverview` | `run_id`、`label`、`group`、`kind`、`model`、`created_at`、`config_tags`、`total`、`resolved`、`pass_at_1`、`non_empty`、`empty_patches`、`loop_exits`、`avg_steps`、`prompt_tokens`、`cached_tokens`、`completion_tokens`、`cache_hit_rate`、`cost_usd`、`cost_cny`、`cost_per_resolved_cny`、`error_taxonomy`、`by_repo`、`has_score`/`has_trajectories`/`has_selection` | 一个 Run 的全部汇总指标；`kind` 为 `selection`/`agent`/`score_only`/`control`。 |
 | `InstanceCompareRow` | `instance_id`、`repo`、`per_run` | 逐题对比行；缺席的 Run 用 `status="MISSING"` 占位。 |
-| `TrajectoryStep` | `step`、`reasoning`、`content`、`actions`、`observations`、`compaction`、`errors`、`usage`、`cumulative_prompt_tokens`、`cumulative_cached_tokens`、`step_cache_hit_rate`、`command_latency_ms` | 主时间线的一步。 |
+| `TrajectoryStep` | `step`、`timestamp`、`reasoning`、`content`、`actions`、`observations`、`compaction`、`errors`、`usage`、`cumulative_prompt_tokens`、`cumulative_cached_tokens`、`step_cache_hit_rate`、`command_latency_ms` | 主时间线的一步。 |
 | `ExplorerRunView` | `step`、`mode`、`steps`、`files_read`、`report`、`usage`、`events_count` | 一次 Explorer 子运行，按 `parent_call_id` 分组。 |
 | `TrajectoryView` | `steps`、`explorer_runs`、`parse_warnings` | 坏行只记告警不中断解析。 |
 | `InstanceDetail` | `run_id`、`instance_id`、`repo`、`summary`、`model_patch`、`selection`、`trajectory` | 单题详情，打开时才读补丁与轨迹。 |
 
-逐题 `summary` 的 `status` 由 `_row()` 推导：评分 `resolved` → `PASS`；评分类错误 → `ERROR`；空补丁类 → `EMPTY`；明确未解决 → `FAIL`；无评分 → `UNSCORED`。F2P/P2P 只输出 `f2p_passed`/`f2p_total`/`p2p_passed`/`p2p_total` 计数。[源码](../../src/harness/dashboard/loader.py)
+逐题 `summary` 的 `status` 由 `_row()` 按优先级推导：评分 `resolved` → `PASS`；评分类错误 → `ERROR`；空补丁类 → `EMPTY`；明确未解决 → `FAIL`；无评分 → `UNSCORED`。F2P/P2P 只输出 `f2p_passed`/`f2p_total`/`p2p_passed`/`p2p_total` 计数。注意 `_ERRORS` 精确包含 `error`、`evaluation_error`、`timeout`、`runtime_error`、`patch_apply_error`。第 09 讲评分脚本产生的 `patch_apply_failed` 和 `missing_prediction` 不在其中，若补丁长度非零或未知且 `resolved=False`，会落入 FAIL。看板状态不能替代评分脚本的基础设施错误统计。[源码](../../src/harness/dashboard/loader.py)
 
 ### 桌面服务契约
 
@@ -49,14 +49,14 @@
 
 | 节 | 代表字段与范围 |
 | --- | --- |
-| `llm` | `temperature` 0–2；`max_tokens` 64–200000（整数）；`timeout_seconds` 5–600；`thinking` 枚举 `""/disabled/enabled`；`api_key`/`api_keys` 走专用校验；`usd_to_cny` 与三个 `*_cost_per_1m_cny` 费率非负。 |
+| `llm` | `base_url`、`model`、`temperature` 0–2；`max_tokens` 64–200000（整数）；`timeout_seconds` 5–600；`thinking` 枚举 `""/disabled/enabled`；`api_key`/`api_keys` 走专用校验；`usd_to_cny` 严格大于 0，三个 `*_cost_per_1m_cny` 费率非负。 |
 | `harness` | `max_steps` 1–100；`max_cost_usd` >0；`max_consecutive_duplicates` ≥1；`recover_tool_loops` 布尔。 |
 | `context` | `keep_recent_observations`/`mask_threshold_chars` ≥0；`compaction_trigger_tokens` ≥1000；`repo_map_max_tokens` 100–20000；`auto_compact` 布尔。 |
-| `sandbox` | `backend` 枚举 `local/docker`；`cpu_cores` >0；`pids_limit`/`cmd_timeout_seconds`/`max_output_chars` ≥1；`docker_context` 允许空串。 |
+| `sandbox` | `backend` 枚举 `local/docker`；`cpu_cores` >0；`pids_limit`/`cmd_timeout_seconds`/`max_output_chars` ≥1；`docker_image`、`memory_limit` 为非空字符串，`pipefail` 为布尔值，`docker_context` 允许空串。 |
 
 环境变量覆盖按节加前缀（`LLM_*`、`HARNESS_*`、`SANDBOX_*`，context 节用 `HARNESS_` 前缀），`cmd_timeout_seconds` 特判为 `SANDBOX_CMD_TIMEOUT`。[源码](../../src/harness/desktop/service.py)
 
-`_Job.snapshot(brief=False)` 是任务列表/详情/SSE 终止事件共用的输出契约，所有文本字段先经 redactor：
+`_Job.snapshot(*, brief=False)` 是任务列表/详情/SSE 终止事件共用的输出契约，所有文本字段先经 redactor：
 
 | 字段 | 说明 |
 | --- | --- |
@@ -82,14 +82,20 @@ flowchart TB
     api["GET /api/runs 与 /api/compare 只返回索引"]
     detail["GET /api/instance：seek(offset) 读单行补丁 + parse_trajectory_file"]
     export["export_dashboard：暂存目录写 overview/compare/明细/manifest + 内嵌 JSON"]
-    publish["_publish：锁目录 + 备份替换，原子发布"]
+    publish["_publish：锁目录 + 备份替换与失败回滚"]
 
     scan --> pair --> index --> meta --> overview
     overview --> api --> detail
     overview --> export --> publish
 ```
 
-`DashboardStore.__init__` 一次性建索引，`list_runs`/`get_run`/`compare_runs` 只返回深拷贝的元数据；`load_instance_detail` 才按偏移读补丁、解析轨迹。`_trajectory_path` 只接受相对 `.jsonl` 路径，且 `_checked_path` 要求 resolve 后仍在该 Run 根目录内。[源码](../../src/harness/dashboard/loader.py)
+`DashboardStore.__init__` 一次性建索引，`list_runs`/`get_run`/`compare_runs` 返回总览深拷贝或逐题行的浅拷贝；`load_instance_detail` 才按偏移读补丁、解析轨迹。`_trajectory_path` 只接受相对 `.jsonl` 路径，且 `_checked_path` 要求 resolve 后仍在该 Run 根目录内。[源码](../../src/harness/dashboard/loader.py)
+
+### 怎么复算一行总览
+
+1. `_build_entry()` 取 results、grades、predictions、selections 的 ID 并集。逐题补丁长度优先取结果字段，缺失才用预测索引。PASS 优先级最高，其次是评分类错误或生成端 `status="error"`，再判空、未解与未评分。跨 Run 再取并集，某 Run 没有这道题才记 MISSING。择优层级按 `selected` 匹配候选编号，不能从 PASS 反推。
+2. 总题数、解决数和通过率优先采用评分摘要。缺总数用并集大小，缺解决数且有逐题评分才数 `resolved is True`，缺通过率且分母有效才相除。分仓计数直接来自逐题行，未必和不完整的摘要一致。平均步数忽略缺值。补丁长度未知时只用 PASS/FAIL 推定非空，不能用总数减 EMPTY 代替。
+3. 缓存率为 results 中缓存 Token 总量除以提示 Token 总量。两题分别命中 90/100 和 0/900，总览为 9%，逐题百分比平均却会得到 45%。有可用的 `sampling.profiles[].cost_usd` 时优先对这些值求和，否则才汇总 results 的 `total_cost_usd`。两者不能叠加。汇率取建索引时的 `usd_to_cny_rate()`，零提示量或零解决数时相应比率为 `None`。
 
 ### 桌面：一次 Solve 请求的完整链路
 
@@ -101,32 +107,41 @@ sequenceDiagram
     participant B as "Python 后端"
     participant W as "Solve worker 线程"
 
+    R->>P: "getSession 请求工作区会话"
+    P->>M: "受限 IPC 调用"
+    M-->>P: "返回会话与工作区列表"
+    P-->>R: "返回当前会话"
     R->>M: "fetch harness-studio://workbench/api/studio/solve/start"
     M->>M: "studioRoute 白名单 + token timingSafeEqual + initiatorOrigin 校验"
     M->>B: "http.request 转发，附 X-Harness-Token"
     B->>B: "Host 回环校验 + hmac.compare_digest + body 帧校验"
     B->>W: "start_solve 建 _Job 并启动线程，返回 202"
-    R->>M: "GET solve/jobs/<id>/events（Last-Event-ID）"
+    R->>M: "GET solve/jobs/id/events，附上续传游标"
     M->>B: "转发 SSE 请求"
-    B-->>R: "id + data 事件流，10s 心跳，结束发 event: done"
-    W->>W: "AgentController.run，事件经 _Redactor 脱敏入缓冲"
-    R->>M: "POST solve/jobs/<id>/cancel"
-    B->>W: "job.stop.set()，_SolveCancelled 解绕"
-    W-->>B: "finally 记录终态与最终 worktree diff"
+    W->>W: "运行控制器，事件脱敏后入缓冲"
+    B-->>M: "事件流与空闲心跳"
+    M-->>R: "转发事件流"
+    R->>M: "可选 POST solve/jobs/id/cancel"
+    M->>B: "转发取消请求"
+    B->>W: "设置停止标记，在检查点响应取消"
+    W-->>B: "清理资源并记录终态"
+    B-->>M: "done 与最终快照"
+    M-->>R: "转发终态并结束连接"
 ```
 
 ### SSE 事件协议
 
-`_sse` 先把 `Last-Event-ID` 校验为 1–18 位数字（缺省 `"0"`），再调 `studio._subscribe_job(job_id, after=cursor, heartbeat=10.0)` 拿迭代器。帧格式：普通事件 `id: <sequence>\ndata: <事件 JSON>\n\n`；空闲 10 秒发注释帧 `: heartbeat\n\n` 保活；任务结束后发 `event: done\ndata: <最终快照>\n\n` 并关闭连接。响应头 `Cache-Control: no-cache, no-store`，HEAD 请求只回头不发电。
+`_sse` 先把 `Last-Event-ID` 校验为 1–18 位数字（缺省 `"0"`），再调 `studio._subscribe_job(job_id, after=cursor, heartbeat=10.0)` 拿迭代器。帧格式：普通事件 `id: <sequence>\ndata: <事件 JSON>\n\n`；空闲 10 秒发注释帧 `: heartbeat\n\n` 保活；任务结束后发 `event: done\ndata: <最终快照>\n\n` 并关闭连接。响应头 `Cache-Control: no-cache, no-store`，HEAD 请求只返回响应头。`_events()` 从 `max(cursor, discarded_events) + 1` 开始编号。若已丢弃 100 条，客户端从 80 续传，首条是 101，内存流不会从轨迹文件补发缺口。
 
-事件入库在 `_record`：payload 先整体脱敏；`TASK_STARTED` 附 300 字符的 `task_preview`；每个事件的 usage 累加进任务的 Token 与费用；`ERROR` 事件或 `status="error"` 的观察把消息收进 `job.errors`；带 `metadata.finished` 的观察更新 `summary`。缓冲超过 2000 条时删最旧并 `discarded_events += 1`，逻辑序号不回退。`TASK_FINISHED` 被刻意跳过常规记录路径，等资源清理完成后才发布，保证客户端收到终止事件时补丁与轨迹已就绪。[服务端](../../src/harness/desktop/server.py) · [服务层](../../src/harness/desktop/service.py)
+事件入库在 `_record`：payload 先整体脱敏；`TASK_STARTED` 附 300 字符的 `task_preview`；每个事件的 usage 累加进任务的 Token 与费用；`ERROR` 事件或 `status="error"` 的观察把消息收进 `job.errors`；带 `metadata.finished` 的观察更新 `summary`。缓冲超过 2000 条时删最旧并 `discarded_events += 1`，逻辑序号不回退。`TASK_FINISHED` 被刻意跳过常规记录路径，等资源清理完成后才发布，终态快照会包含收尾时记录的错误。取消或异常时会尝试重取 diff，读取或写轨迹失败仍可结束任务。[服务端](../../src/harness/desktop/server.py) · [服务层](../../src/harness/desktop/service.py)
 
 ## 5. 关键实现细节逐条剖析
 
 ### 看板加载器
 
-- **四轮目录配对。** `_discover` 先收集含 `results.jsonl`/`decisions.json`/`summary.json` 等产物的目录，再按优先级消费：名为 `selection` 的目录取代中间阶段与根目录旧副本；嵌套 `agent`（及带兄弟 score 的 `gen` 别名）；平铺目录配 `<name>-score` 兄弟（Week 1 归档特判 `agent-final` → `scored-final`）；最后剩纯评分目录。`_SKIPPED` 跳过 `instances`、`logs`、`trajectories`、`verification-cache`、`tmp`、`__pycache__`。
-- **零泄露的补丁度量。** `_prediction_row` 手写 JSON 扫描：遇到 `model_patch` 键时用 `_JSON_STRING` 正则量出字符串跨度、按 `_JSON_ESCAPE` 扣掉转义开销得到 `patch_chars`，**不解码也不保留补丁内容**；只保留 `instance_id`、`model_name_or_path` 与行字节 `offset`。`mode == "gold"` 的 Run 直接跳过预测文件。轨迹事件载荷经 `_safe_event_data` 递归剔除 `_TEST_DETAIL_FIELDS`（`patch`、`test_patch`、`fail_to_pass`、`pass_to_pass` 等 14 个键，大小写不敏感），与第 09 讲的零泄露边界一致。
+- **四轮目录配对。** `_discover` 先收集含 `results.jsonl`/`decisions.json`/`summary.json` 等产物的目录，再按优先级消费：包含 `decisions.json` 的 `selection` 目录优先，跳过同一 Run 的 `*-selection` 中间阶段、`agent` 和根目录旧副本，依次在 `score/`、Run 根、`official/` 找评分摘要；嵌套 `agent`（及带兄弟 score 的 `gen` 别名）；平铺目录先查自身再查 `score/`，最后查未消费的 `<name>-score` 兄弟（Week 1 归档特判 `agent-final` → `scored-final`）；最后剩纯评分目录。`_SKIPPED` 跳过 `instances`、`logs`、`trajectories`、`verification-cache`、`tmp`、`__pycache__`。
+- **错误归因的回退顺序。** `_taxonomy()` 先找摘要的 `error_taxonomy`，再找配对的归因 JSON、按组名和标签匹配的共享归因，最后尝试旧版同级 `-attribution.md` 计数表。逐题归因按 `category` 计数，已聚合的表只取严格整数值。仅有预测文件不会单独注册为 Run。
+- **补丁度量与展示过滤。** `_prediction_row` 手写 JSON 扫描：遇到 `model_patch` 键时用 `_JSON_STRING` 正则量出字符串跨度、按 `_JSON_ESCAPE` 扣掉转义开销得到 `patch_chars`，**不解码也不保留补丁内容**；只保留 `instance_id`、`model_name_or_path` 与行字节 `offset`。`mode == "gold"` 的 Run 直接跳过预测文件。轨迹事件载荷经 `_safe_event_data` 递归剔除 `_TEST_DETAIL_FIELDS`（`patch`、`test_patch`、`fail_to_pass`、`pass_to_pass` 等 14 个键，大小写不敏感），这类过滤只认结构化键，自由文本和模型补丁仍可能含敏感内容。
 - **轨迹回放模型。** `parse_trajectory_file` 按 `EventType` 把主事件折叠进 `TrajectoryStep`，Explorer 事件按 `parent_call_id` 归入独立 `ExplorerRunView`；`_finish_steps` 计算累计 Token 与单步缓存命中率，并把 Explorer 用量叠加回主时间线对应步。`_command_latency` 从 `run_command` 观察的 metadata 或 `exit_code=... duration_ms=...` 内容前缀提取时延。
 - **配置标签推断。** `config_tags` 从 run_id 小写子串识别 `preflight`/`compaction`/`repomap`/`guardrails`/`fullprefix`/`reasoning`/`explorer`/`nothink`；存在 `sampling.json`、run_id 匹配 `best-of-(\d+|k)` 或任一 selection 的 candidates 多于一个时加 `best-of-k`；run_id 含 `early-exit`、sampling 或任一行 `early_exit is True` 时加 `early-exit`。`kind` 由产物决定：有 decisions 为 `selection`，有 results 为 `agent`，否则 `score_only`；`mode` 为 `gold`/`empty` 时归为 `control`。
 - **静态导出。** `export_dashboard` 的 `include_trajectories` 四种模式决定写哪些逐题明细文件（每个 `(run, instance)` 一份 JSON）：
@@ -138,12 +153,17 @@ sequenceDiagram
   | `top` | 按（有差异、失败类状态 `FAIL/ERROR/EMPTY`、有轨迹）排序取前 `max_trajectories=30` 份明细。 |
   | `all` | 全部非缺席的 `(run, instance)` 组合。 |
 
-  未指定 `run_ids` 时默认排除 `control` 类 Run（全为 control 才回退全选）；`_slug` 用可读前缀（小写消毒后截 64 字符）+ SHA-256 前 16 位避免 run_id 冲突。导出目录与 runs 目录**双向**都不能互为子目录，且不能是符号链接。构建在 `out_dir` 旁的暂存目录完成，`_publish` 先建 `.name.dashboard-lock` 锁目录，旧目录移为备份再替换，失败回滚。内嵌 JSON 的转义分两步：`<(?!/)` 替换为 `\u003c`（防脚本/注释开启），再把 `</` 替换为 `<\/`（防闭合），写入 `<!-- DASHBOARD_STATIC_DATA -->` 标记处的 `<script type="application/json">`。[源码](../../src/harness/dashboard/exporter.py)
+  未指定 `run_ids` 时默认排除 `control` 类 Run（全为 control 才回退全选）；`_slug` 用可读前缀（小写消毒后截 64 字符）+ SHA-256 前 16 位避免 run_id 冲突。导出目录与 runs 目录**双向**都不能互为子目录，且输出目录自身不能是符号链接。构建在 `out_dir` 旁的暂存目录完成，`_publish` 先建 `.name.dashboard-lock` 锁目录，旧目录移为备份再替换，失败回滚。内嵌 JSON 的转义分两步：`<(?!/)` 替换为 `\u003c`（防脚本/注释开启），再把 `</` 替换为 `<\/`（防闭合），写入 `<!-- DASHBOARD_STATIC_DATA -->` 标记处的 `<script type="application/json">`。[源码](../../src/harness/dashboard/exporter.py)
+  `index.html` 只内嵌 overview、compare 与 manifest。双击文件能看总览和矩阵，详情经 `manifest.instances[run_id][iid]` 定位到 `data/instances/<slug>/<iid>.json`，前端遇到 `file:` 会提示通过 HTTP 访问导出目录。静态站点无需运行 Python 看板 API。只有 `top` 受数量上限约束，平局按题号、Run ID 排序。若 A 为 PASS、B 为 MISSING，`diffs` 只写 A 的明细。即使 A 没有轨迹，也计入 `instances_exported`，只有轨迹非空对象才增加 `trajectories_exported`。
+
+  发布锁只保护替换阶段。旧目录先移走，新目录再移入，中间可能短暂缺少目标目录。替换失败时尝试恢复备份。不能把两次重命名当作一次整体事务。
 - **看板 HTTP 边界。** 默认 `127.0.0.1:8765`，非回环 host 必须显式 `allow_remote=True`。只实现 GET/HEAD，`__getattr__` 把其余 `do_*` 方法统一导向 `405`。请求目标取自原始 `requestline`（绕开基类对 `//` 的归一化），`_check_path` 拒绝 `..`、反斜杠与控制字符，`_BAD_ESCAPE` 拒绝非法 `%` 转义。HTML 响应带 CSP（`default-src 'self'`，允许内联脚本/样式，`frame-ancestors 'none'`）。[源码](../../src/harness/dashboard/server.py)
 
 ### 桌面后端
 
-- **路由与鉴权分层。** `_dispatch` 先 `_check_host`：Host 头恰好一个且属于 `127.0.0.1`/`localhost`/`[::1]`（可带实际端口），HTTP/1.1 缺 Host 直接 `400`。Studio 路由中 `files/*`、`terminal/*`、`settings`、`settings/test` **始终要求** `X-Harness-Token`（`hmac.compare_digest`）；其余 Studio 路由仅在配置了 Token 时校验；Dashboard 路由不要求 Token。未配置 Token 时 POST 还要求 Origin 为本地回环。请求体上限 `_MAX_BODY=256 KiB`，`files/write` 为 `_MAX_WRITE_BODY=560 KiB`；拒绝 `Transfer-Encoding` 与畸形头，socket 超时 15s。`ValueError`/`PermissionError` 的响应文本经 `_Redactor` 脱敏，未知异常一律 `500` 不带内部细节。[源码](../../src/harness/desktop/server.py)
+- **路由与鉴权分层。** `_dispatch` 先解析 `_target` 再 `_check_host`：Host 若出现须恰好一个且属于 `127.0.0.1`/`localhost`/`[::1]`（可带实际端口），HTTP/1.1 缺 Host 直接 `400`。Studio 路由中 `files/*`、`terminal/*`、`settings`、`settings/test` **始终要求** `X-Harness-Token`（`hmac.compare_digest`）；其余 Studio 路由仅在配置了 Token 时校验；Dashboard 路由不要求 Token。未配置 Token 时，POST 可省略 Origin。若携带则必须唯一，且精确匹配 `http://` 加回环主机和实际端口。配置 Token 后不执行这段 Origin 检查。请求体上限 `_MAX_BODY=256 KiB`，`files/write` 为 `_MAX_WRITE_BODY=560 KiB`；拒绝 `Transfer-Encoding` 与畸形头，socket 超时 15s。`ValueError`/`PermissionError` 的响应文本经 `_Redactor` 脱敏，未知异常一律 `500` 不带内部细节。[源码](../../src/harness/desktop/server.py)
+
+桌面只允许绑定 `127.0.0.1`、`::1` 和 `localhost`，最后一个实际固定到 IPv4 回环。路径解析后，非法 Host 或 Origin 返回 403，缺少或重复认证头、令牌不匹配或强制认证却未配置返回 401。鉴权后才读请求体，要求单一十进制 Content-Length，超限 413、读取超时 408、短读或非对象 JSON 400，零字节作为空对象。任务冲突返回 409。下表未写前缀的 Studio 路由均相对于 `/api/studio/`。
 
 | 方法 | 路由 | 处理 |
 | --- | --- | --- |
@@ -152,26 +172,36 @@ sequenceDiagram
 | GET/HEAD | `/api/studio/status`、`settings`、`solve/jobs`、`solve/jobs/<id>`、`pool/status`、`mcp/config-example` | 状态、设置快照、任务列表/详情、池状态、MCP 示例配置。 |
 | GET/HEAD | `/api/studio/solve/jobs/<id>/events` | SSE：`Last-Event-ID` 限 1–18 位数字，心跳 `_HEARTBEAT=10.0` 秒，结束发 `event: done` 附快照。 |
 | GET/HEAD | `/api/studio/files/list`、`files/read`、`terminal/status` | 工作区只读访问。 |
-| POST | `/api/studio/solve/start` | `202` + 任务快照；显式 `null` 参数拒绝。 |
+| POST | `/api/studio/solve/start` | `202` + 任务快照；`repo`、`max_steps`、`max_cost_usd`、`thinking`、`with_compaction`、`with_loop_recovery` 不得显式传 `null`，`explorer_mode` 可为 `null`、`preflight` 或 `tool`。 |
 | POST | `solve/jobs/<id>/cancel`、`settings`、`settings/test`、`mcp/discover`、`pool/gc` | 取消、设置更新、连接探测、MCP 发现、容器回收。 |
-| POST | `files/write`、`files/mkdir`、`files/rename`、`files/delete`、`terminal/exec`、`terminal/cancel` | 工作区写操作与终端，均要求信任模式。 |
+| POST | `files/write`、`files/mkdir`、`files/rename`、`files/delete`、`terminal/exec`、`terminal/cancel` | 工作区写操作与终端，文件变更与终端执行要求信任，取消无此检查。 |
 
-- **文件边界：逐分量 openat。** `_workspace_parts` 拒绝绝对路径、反斜杠、NUL 与 `..`，保护 `.git` 与 `.env*`。`_workspace_directory` 从工作区根 fd 出发，每个分量用 `O_RDONLY|O_DIRECTORY|O_NOFOLLOW` 相对父 fd 打开——路径中任何符号链接都会失败。`read_file` 再以 `O_NOFOLLOW|O_NONBLOCK` 打开文件并 `fstat` 校验：必须是常规文件且 `st_nlink == 1`（**硬链接同样拒绝**），大小 ≤512 KiB。写入走临时文件 + `fsync` + `os.replace` 并保留原 mode；重命名用 `renameatx_np(RENAME_EXCL)`（macOS）或 `renameat2(RENAME_NOREPLACE)`（Linux）原子防覆盖；删除先整树后序遍历检查保护路径，再第二遍真正删除。
-- **终端沙箱。** `_terminal_argv` 在 macOS 用 `sandbox-exec` 的 `(deny default)` profile：只读系统路径与工作区，只写工作区与 `/dev/null`，spawn 后先用 `pwd -P` 复核物理 cwd 再执行命令；Linux 用 `bwrap --unshare-all --die-with-parent`，系统目录只读绑定。子进程环境只有 `PATH=os.defpath`、`HOME`/`TMPDIR`=工作区、`LANG`，并经 `_clean_subprocess_env` 剔除名字含 `KEY|TOKEN|SECRET|PASSWORD|AUTH` 的变量。超时 1–300 秒（默认 60），输出捕获上限 128 KiB；取消先对进程组 `SIGTERM`，0.25 秒后 `SIGKILL`。同一时刻只允许一个终端命令，否则 `SolveConflictError`（HTTP 409）。
+- **文件边界：逐分量 openat。** 文件 API 调用 `_workspace_parts(..., dotenv=True)`，拒绝绝对路径、反斜杠、NUL 与 `..`，保护 `.git` 与 `.env*`。`_workspace_directory` 从工作区根 fd 出发，每个分量用 `O_RDONLY|O_DIRECTORY|O_NOFOLLOW` 相对父 fd 打开——路径中任何符号链接都会失败。`read_file` 再以 `O_NOFOLLOW|O_NONBLOCK` 打开文件并 `fstat` 校验：必须是常规文件且 `st_nlink == 1`（**硬链接同样拒绝**），大小 ≤512 KiB。写入走临时文件 + `fsync` + `os.replace` 并保留原 mode；重命名用 `renameatx_np(RENAME_EXCL)`（macOS）或 `renameat2(RENAME_NOREPLACE)`（Linux）原子防覆盖；删除先整树后序遍历检查保护路径，再第二遍真正删除。
+- **终端沙箱。** `_terminal_argv` 在 macOS 用 `sandbox-exec` 的 `(deny default)` profile：只读系统路径与工作区，只写工作区与 `/dev/null`，spawn 后先用 `pwd -P` 复核物理 cwd 再执行命令；Linux 用 `bwrap --unshare-all --die-with-parent`，系统目录只读绑定。子进程环境只有 `PATH=os.defpath`、`HOME`/`TMPDIR`=工作区、`LANG`，并经 `_clean_subprocess_env` 剔除名字含 `KEY|TOKEN|SECRET|PASSWORD|AUTH` 的变量。超时 1–300 秒（默认 60），输出捕获上限 128 KiB；取消先对进程组 `SIGTERM`，0.25 秒后 `SIGKILL`。缺少平台沙箱时普通命令拒绝执行。独立的字面量 `cd` 由服务逐分量检查并更新 cwd，不启动 shell。同一时刻只允许一个终端命令，否则 `SolveConflictError`（HTTP 409）。
 - **凭据脱敏。** `_secrets()` 汇集会话 Token、LLM 密钥池、base_url 中的 userinfo/查询参数，以及环境中名字匹配密钥模式且长度 ≥8 的值。`_Redactor` 为每个密钥生成原文、URL 编码（`quote`/`quote_plus`）与两种 JSON 转义变体，按长度降序拼正则；`terminal_output` 在截断边界处额外扫描跨越边界的密钥变体，避免截断把密钥劈成两半漏出。设置更新时活跃任务与终端的 redactor 会热刷新。
-- **Solve 并发与取消。** `start_solve` 在 `_changed` 条件锁内检查 `_closing` 与 `max_concurrent_jobs`（默认 4），每个工作区一把 `WeakValueDictionary` 管理的 Git 锁。`_SolveWorkspaceRuntime` 继承本地运行时：保护 `.git`/`.env*`/设置文件，`run_command` 用清洗后的环境跑 `bash -o pipefail`，超时退出码 124。取消用 `_SolveCancelled(BaseException)` 穿透 Agent/Explorer 中捕获 `Exception` 的工具处理器；`_CancellableLLM`/`_CancellableTools` 在每次调用前检查停止事件。事件缓冲保留最近 2000 条，`discarded_events` 让 SSE 序号连续；终态事件在资源清理后发布，取消或出错时以最终 worktree diff 收尾。轨迹写入 `trajectories_dir/desktop/<job_id>.jsonl`。
-- **设置持久化。** `_settings_file` 要求路径非符号链接、不含保护分量，且在任一父 Git 仓库中 `ls-files` 确认未被跟踪；`_read_settings` 要求常规文件、`st_nlink==1`、mode 恰为 `0600`；`_write_settings` mkstemp + `fchmod 0600` + `fsync` + `os.replace`。合并顺序为内置默认 ← 环境（`ChainMap(os.environ, 工作区 dotenv)`）← 已保存覆盖；CNY 费率按 `usd_to_cny` 换算回 USD 字段。`_validate_public_settings` 禁止非密钥字段夹带密钥，密钥只回显末 4 位提示。受限模式（`restricted=True`）跳过工作区 dotenv，`_require_trusted_workspace` 拦截全部写操作、终端、Solve 与 MCP 发现，只保留只读访问。
+- **Solve 并发与取消。** `start_solve` 在 `_changed` 条件锁内检查 `_closing` 与 `max_concurrent_jobs`（默认 4），每个工作区一把 `WeakValueDictionary` 管理的 Git 锁。`_SolveWorkspaceRuntime` 继承本地运行时：保护 `.git`/`.env*`/设置文件，`start_solve` 强制 `backend="local"`。`run_command` 清洗环境并移除 `BASH_ENV` 后运行 Bash，按配置启用 `pipefail`，不走终端的 `_terminal_argv` 沙箱。文件 API 的保护规则不能外推到任意 shell 命令，超时退出码 124。取消用 `_SolveCancelled(BaseException)` 穿透 Agent/Explorer 中捕获 `Exception` 的工具处理器；`_CancellableLLM`/`_CancellableTools` 在每次调用前检查停止事件。事件缓冲保留最近 2000 条，`discarded_events` 让 SSE 序号连续；终态事件在资源清理后发布，取消或出错时以最终 worktree diff 收尾。轨迹写入 `trajectories_dir/desktop/<job_id>.jsonl`。
+- **设置持久化。** `_settings_file` 要求路径非符号链接、不含保护分量，且在任一父 Git 仓库中 `ls-files` 确认未被跟踪；`_read_settings` 要求常规文件、`st_nlink==1`、mode 恰为 `0600`；`_write_settings` mkstemp + `fchmod 0600` + `fsync` + `os.replace`。合并顺序为内置默认 ← 环境（`ChainMap(os.environ, 工作区 dotenv)`）← 已保存覆盖；CNY 费率按 `usd_to_cny` 换算回 USD 字段。`_validate_public_settings` 禁止非密钥字段夹带密钥，首个密钥长度大于 8 且提示不会再触发脱敏时才显示末 4 位，否则已配置时显示 `configured`。`clear_api_key` 和 `clear_api_keys` 删除对应覆盖，`reset` 清空覆盖，环境默认值仍可能生效。设置文件必须在 runs 目录之外。
 
 - **连接探测与容器池。** `settings/test` 用 `BoundedSemaphore(4)` 限制并发探测，把 base_url 的路径拼上 `/models` 发 GET：`_probe_models` 用 `ProxyHandler({})` 禁代理、`_NoRedirect` 禁跳转，响应体限 `_PROBE_LIMIT=64 KiB`，整体受 `_PROBE_TIMEOUT=15` 秒 deadline 约束，并检查目标模型是否出现在列表中；错误经 redactor 脱敏。`pool_status` 用 `TunnelHealthMonitor(failure_threshold=1).probe_once()` 探测 Docker 可达性并列出容器；`pool_gc(dry_run=True, max_age=1800)` 经 `ZombieReaper` 回收超龄容器，报告同样脱敏。两者都复用第 05 讲的池组件，桌面只做薄封装。
 - **看板 HTTP 路由与错误映射。** 独立看板服务的路由：`/` 与 `/index.html` 返回 HTML；`/api/runs` 返回总览列表；`/api/compare?runs=a,b` 返回逐题矩阵；`/api/instance?run=&instance=` 返回单题详情；`/api/runs/<id>/instances/<iid>` 是 REST 风格别名。异常统一映射：`ValueError` → `400`、`KeyError` → `404`、`OSError` → `500`，JSON 响应带 `nosniff`。桌面后端在同一 `DashboardStore` 上追加 `/api/runs/<id>/instances` 列表与 `/api/runs/<id>/trajectories/<iid>` 轨迹端点。[看板服务](../../src/harness/dashboard/server.py) · [桌面服务](../../src/harness/desktop/server.py)
 
+### 受限模式与 CLI 边界
+
+`restricted=True` 跳过工作区 dotenv。`_require_trusted_workspace()` 在服务层拒绝写文件、创建目录、重命名、删除、执行终端命令、启动 Solve 和 MCP 发现，HTTP 返回 403。读取与列目录仍需满足令牌和路径限制。终端状态、取消、MCP 示例、连接探测及池管理没有统一信任检查。尤其 `pool/gc` 默认只预览，显式关闭 dry-run 可以触发清理。设置更新仅在需要持久化变更且文件位于工作区内时要求信任，内存或外部设置仍可更新。受限模式不能替代认证。
+
+[CLI 入口](../../src/harness/__main__.py) 的 `dashboard serve` 可用 `--allow-remote` 开放无认证看板，`desktop serve` 没有该开关，默认端口 0，从 `--token-env` 指定的变量取令牌，默认变量名为 `HARNESS_DESKTOP_TOKEN`。`dashboard export` 要求 `--out`，`--runs` 接受已注册 ID 或解析后对应注册项的目录，按首次出现去重。三者正常结束返回 0，参数错误或入口捕获的配置、I/O 错误返回 2。
+
 ### Electron 三层隔离
 
-- **主进程。** 注册特权协议 `harness-studio`（standard/secure/fetch/stream），`studioRoute` 正则白名单之外的 API 路径一律 404。每个工作区（上限 `MAX_WORKSPACES=6`）spawn 一个后端：`desktop serve --host 127.0.0.1 --port 0 --settings-file <userData>/harness-config.json --token-env HARNESS_DESKTOP_TOKEN --print-ready-json`，非信任模式追加 `--restricted` 与 `--no-workspace-dotenv`。会话 Token 为 `crypto.randomBytes(32)` 的 hex；`handshake` 只接受 10 秒内、≤4096 字节的首行 JSON，校验 host/port/pid/url 一致。`proxyStudio` 用 `timingSafeEqual` 按 Token 定位工作区，要求 `initiatorOrigin === studioOrigin`，只转发 GET/POST，响应 Content-Type 限 json/toml/event-stream 并加 sandbox CSP。设置 POST 成功后向所有存活工作区广播同一份已校验更新，任一失败回 `502`。
+**先区分工作区标识与会话凭据。** `setWorkspace()` 规范化目录，以路径 SHA-256 的前 16 位十六进制作为 ID。已打开则切换，打开中检查存活与关闭中的总数，同 ID 重开需等待旧实例清理。未信任时 `findExecutable()` 排除工作区虚拟环境及解析后指向该环境的别名。可信目录且未禁用 dotenv 才允许加载其配置。
+
+`currentSession()` 把各工作区的 ID、API 地址、令牌和信任状态交给受信任主帧。`applySession()` 按 ID 保存视图并清理关闭项，后台刷新任务列表时显式传对应令牌。主进程按 **64 位小写十六进制令牌** 选择后端，即使切换了当前标签，旧请求也不会自动改投新工作区。关闭再打开同一目录会生成新令牌，旧令牌返回 401。来源不符返回 403，退出中返回 503。设置同步由 `withBackendSettings()` 串行协调，先写目标，再用各自令牌转发给其他实例，已关闭的同伴不计失败。
+
+- **主进程。** 注册特权协议 `harness-studio`（standard/secure/fetch/stream），`studioRoute` 正则白名单之外的 API 路径一律 404。每个工作区（上限 `MAX_WORKSPACES=6`）spawn 一个后端：`desktop serve --host 127.0.0.1 --port 0 --settings-file <userData>/harness-config.json --token-env HARNESS_DESKTOP_TOKEN --print-ready-json`，非信任模式追加 `--restricted` 与 `--no-workspace-dotenv`。会话 Token 为 `crypto.randomBytes(32)` 的 hex；`handshake` 只接受 10 秒内、换行位置不超过 4096 个 JS 字符串码元的首行 JSON，校验 host/port/pid/url 一致。`proxyStudio` 用 `timingSafeEqual` 按 Token 定位工作区，要求 `initiatorOrigin === studioOrigin`，只转发 GET/POST，响应 Content-Type 限 json/toml/event-stream 并加 sandbox CSP。设置 POST 成功后向所有存活工作区广播同一份已校验更新，任一失败回 `502`。
 - **preload。** 仅当 `process.isMainFrame` 且 URL 恰为 `harness-studio://workbench/index.html` 时暴露 `harnessDesktop`：`getSession`、`pickDirectory`、`pickFile`、`copyText`、`setWorkspace`、`selectWorkspace`、`closeWorkspace`、`browser` 与 `onBrowserState`。主进程 `ipcMain.handle` 再校验 `event.sender`、`senderFrame` 与帧 URL，双重把关。
 - **工作区 `.env` 是数据，不是配置。** 主进程用 Node 内置 `util.parseEnv` 把工作区 `.env` 解析成键值对注入后端子进程环境，但跳过保护键：`PATH`/`PATHEXT`/`SYSTEMROOT`/`COMSPEC`、`NODE_*`/`ELECTRON_*`/`LD_*`/`DYLD_*`/`PYTHON*` 前缀，以及 `HARNESS_BIN`/`HARNESS_REPO`/`HARNESS_DESKTOP_TOKEN`——仓库内容不能劫持可执行文件查找、动态链接器或会话凭据。shell 环境优先于 `.env`（与 dotenv 默认行为一致）；读取失败（非 ENOENT）直接报错而不是静默降级。
 - **看板前端零依赖。** `assets/index.html` 是单文件原生 DOM/SVG 应用：Overview/Compare/Replay 三视图、多主题（含 dark 别名）、中英切换；无 `innerHTML`、无外网 CDN。静态导出时把数据 JSON 写进 `<!-- DASHBOARD_STATIC_DATA -->` 标记处，`file://` 直开即可用。嵌入工作台时通过 `message` 事件接收 `harness:set-lang`/`harness:set-theme`，并校验 `event.source === window.parent` 与 origin（`harness-studio://workbench` 或同源）。[前端](../../src/harness/dashboard/assets/index.html)
-- **渲染器。** 窗口 `webPreferences` 为 `contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true`；导航守卫只放行指向已知后端 origin 的 `/dashboard` 子帧。`app.js` 的 `api()` 同源 fetch 并附 `X-Harness-Token`，SSE 断线用 `Last-Event-ID` 续传；Dashboard iframe 通过 `postMessage`（`harness:set-lang`/`harness:set-theme`）同步语言与主题，看板侧校验 `event.source === window.parent` 且 origin 为工作台或自身。内置浏览器预览是每工作区独立 partition 的沙箱 `WebContentsView`，权限请求全拒、下载拦截、仅 http/https。退出时 `before-quit` 等待设置写入、预览销毁与后端子进程回收：POSIX 按进程组及自建组的后代 `SIGTERM`，2 秒后 `SIGKILL`；Windows 用 `taskkill /T` 升级 `/F`。[主进程](../../desktop/main.js) · [preload](../../desktop/preload.js) · [渲染器](../../desktop/renderer/app.js)
+- **渲染器。** 窗口 `webPreferences` 为 `contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true`；导航守卫只放行指向已知后端 origin 的 `/dashboard` 子帧。页面 CSP 限制 `connect-src` 为自身，`frame-src` 只允许 IPv4 回环 HTTP。`app.js` 的 `api()` 同源 fetch 并附 `X-Harness-Token`，SSE 断线用 `Last-Event-ID` 续传；Dashboard iframe 通过 `postMessage`（`harness:set-lang`/`harness:set-theme`）同步语言与主题，看板侧校验 `event.source === window.parent` 且 origin 为工作台或自身。内置浏览器预览是每工作区独立 partition 的沙箱 `WebContentsView`，权限请求全拒、下载拦截、仅 http/https。退出时 `before-quit` 等待设置写入、预览销毁与后端子进程回收：POSIX 按进程组及自建组的后代 `SIGTERM`，2 秒后 `SIGKILL`；Windows 用 `taskkill /T` 升级 `/F`。[主进程](../../desktop/main.js) · [preload](../../desktop/preload.js) · [渲染器](../../desktop/renderer/app.js)
 
 ## 6. 与项目实验/演进的关联
 
@@ -182,17 +212,17 @@ sequenceDiagram
 
 ## 7. 关键设计取舍与常见坑
 
-- **索引与详情分离。** 扫描阶段只保留元数据与字节偏移，补丁和轨迹按需读取，首屏成本与 Run 数量解耦；代价是 `predictions.jsonl` 被外部改写后偏移可能失效，`load_instance_detail` 因此重读该行并复核 `instance_id`，不匹配就返回空补丁。
+- **索引与详情分离。** 扫描阶段只保留元数据与字节偏移，补丁和轨迹按需读取，减少首屏解析量，扫描仍随文件数量和体积增长；代价是 `predictions.jsonl` 被外部改写后偏移可能失效，`load_instance_detail` 因此重读该行并复核 `instance_id`，不匹配就返回空补丁。
 - **`st_nlink == 1` 挡的是硬链接。** `O_NOFOLLOW` 只防符号链接；工作区内一个指向外部敏感文件的硬链接没有链接语义，必须靠链接计数拒绝。设置文件读取同样校验。
 - **看板与桌面共用 HTML，但 CSP 不同。** 独立看板 `frame-ancestors 'none'`；桌面后端把它替换为 `frame-ancestors harness-studio://workbench`，只允许工作台嵌入。直接复用字符串而不经模板引擎，是为了保持零构建。
 - **Token 校验分两档。** 文件/终端/设置始终要求 Token（即使服务未配置也拒绝），防止未鉴权部署暴露写能力；其余 Studio 路由允许无 Token 的纯本地使用。Electron 侧总是生成 Token，两层校验叠加。
 - **取消用 `BaseException`。** Agent 与 Explorer 的工具处理器会捕获 `Exception` 继续循环，普通异常无法可靠中止；`_SolveCancelled` 继承 `BaseException` 才能穿透。相应地，worker 的 `finally` 必须无条件发布终态事件并回收资源。
 - **SSE 序号与缓冲 eviction 解耦。** 事件缓冲只留 2000 条，但 `discarded_events` 让逻辑序号单调递增，`Last-Event-ID` 续传不会因裁剪而错位；任务历史只保留最近 50 个完成任务，活跃任务永不驱逐。
 - **run_id 含斜杠的路由切分。** Run ID 常形如 `week5/agent-xxx`，REST 路径 `/api/runs/<id>/instances/<iid>` 不能简单 `split("/")`。桌面后端分别找 `/instances/` 与 `/trajectories/` 的 `rfind` 位置，取更大者切分，避免 run_id 内部恰好含这些子串时切错。
-- **握手校验 pid 的平台差异。** Electron `handshake` 要求 ready JSON 的 host/port/url 与 spawn 参数一致；pid 在 POSIX 必须等于子进程 pid，Windows 上允许不同（包装进程可能再派生实际后端）。只信首行、限 4096 字节、10 秒超时，防止恶意或挂死的"后端"接管工作区。
+- **握手校验 pid 的平台差异。** Electron `handshake` 要求 ready JSON 的 host/port/url 与 spawn 参数一致；pid 在 POSIX 必须等于子进程 pid，Windows 上允许不同（包装进程可能再派生实际后端）。只信首行、首行长度按 JS 字符串计且不超过 4096、10 秒超时，防止恶意或挂死的"后端"接管工作区。
 - **设置广播的失败语义。** 主进程把一份已校验设置 POST 给所有存活工作区，任一失败即回 `502` 并提示部分更新——各工作区后端是独立进程，没有共享事务，宁可暴露不一致也不静默吞掉失败。
 - **dotenv 有两套解析器，职责刻意不同。** Electron 主进程把 `.env` 当数据解析后注入后端子进程环境（保护键跳过）；Python 服务层的 `_dotenv` 把解析结果挂进 `ChainMap`，只用于设置字段合并，且受限模式完全跳过。两边都不执行 shell 语法——`.env` 里的 `$(...)` 或反引号只是字面量。两层各自把关，受限模式的"不加载工作区 dotenv"承诺才不会被其中一层破坏。
-- **Electron 测试不需要 GUI。** `desktop.test.mjs` 用 `vm.runInNewContext` 给 `main.js` 注入 `app`/`protocol`/`BrowserWindow` 等替身，纯 `node --test` 即可跑；唯一涉及真实进程的用例 spawn `.venv/bin/coding-harness desktop serve` 在回环端口验证握手、Token 强制与 SIGTERM 清理，并先剔除环境中的 `LLM_*`/`HARNESS_*`/`SANDBOX_*` 变量。需要 GUI 的是 `npm --prefix desktop start` 的手工验收，不是测试。
+- **Electron 测试不需要 GUI。** `desktop.test.mjs` 用 `vm.runInNewContext` 给 `main.js` 注入 `app`/`protocol`/`BrowserWindow` 等替身，纯 `node --test` 即可跑；两项真实后端集成用例 spawn `.venv/bin/coding-harness desktop serve` 在回环端口验证握手、Token 强制与 SIGTERM 清理，并先剔除环境中的 `LLM_*`/`HARNESS_*`/`SANDBOX_*` 变量。需要 GUI 的是 `npm --prefix desktop start` 的手工验收，不是测试。
 
 ## 8. 源码导读与动手实验
 
@@ -205,19 +235,18 @@ sequenceDiagram
 | 5 | [`desktop/main.js`](../../desktop/main.js)：`launchBackend` → `handshake` → `proxyStudio` → `registerIpc` | 后端握手校验了什么？渲染进程的请求经过几道来源检查？ |
 | 6 | [`desktop/test/desktop.test.mjs`](../../desktop/test/desktop.test.mjs) 与 [`tests/test_desktop_server.py`](../../tests/test_desktop_server.py) | Node 侧如何模拟 Electron API？Python 侧的终端沙箱用例为何能自动跳过？ |
 
-以下命令使用仓库根目录的 `.venv`，全部离线：看板测试在临时目录构造合成产物，桌面测试用假 LLM 与回环临时端口，终端沙箱用例在缺少 `sandbox-exec`/`bwrap` 时自动跳过。无需模型凭据，不启动 Docker。
+从仓库根目录运行，使用项目 `.venv` 和支持 `--test-skip-pattern` 的 Node.js。看板测试只构造临时合成产物。Desktop 选取无需 Git 工作区夹具的 CLI 参数测试，再用临时空目录验证受限模式。Node 只跑内存替身和前端测试，排除两个真实后端集成用例。
 
 ```bash
-.venv/bin/python -B -m pytest -p no:cacheprovider tests/test_dashboard_loader.py tests/test_dashboard_server.py -q
-.venv/bin/python -B -m pytest -p no:cacheprovider tests/test_desktop_server.py -q
-node --test desktop/test/desktop.test.mjs
+env -i PATH="$PATH" .venv/bin/python -B -m pytest -p no:cacheprovider -o tmp_path_retention_policy=none -q tests/test_dashboard_loader.py tests/test_dashboard_server.py
+env -i PATH="$PATH" .venv/bin/python -B -m pytest -p no:cacheprovider -o tmp_path_retention_policy=none -q tests/test_desktop_server.py::test_desktop_cli_validation
+env -i PATH="$PATH" .venv/bin/python -B -c 'from tempfile import TemporaryDirectory; from harness.desktop.service import DesktopStudioService; from unittest import TestCase; d = TemporaryDirectory(); s = DesktopStudioService(d.name, d.name, restricted=True); TestCase().assertRaises(PermissionError, s.start_solve, "demo"); s.shutdown(); d.cleanup()'
+env -i PATH="$PATH" node --test --test-skip-pattern='real Harness|real workspace pool' desktop/test/desktop.test.mjs
 ```
 
-前两条命令合计 229 个 Python 用例，已实际运行通过（`229 passed`）；第三条是 27 个 Node 用例，同样已运行通过（`pass 27`，约 1.4 秒），覆盖代理白名单、信任对话框、设置广播、预览隔离与真实后端握手清理。
+前两条分别通过 38 和 6 项，第三条确认受限模式在调用模型前拒绝 Solve。Node 通过 25 项，覆盖代理白名单、工作区信任、界面联动、IPC 与预览隔离，无需启动 Electron GUI。
 
-Node 测试只依赖 Node.js 运行时与 `.venv`：`main.js` 除 `electron` 外只引用 Node 内置模块，而 `electron` 在测试里被 vm 替身接管，无需安装 Electron 依赖。
-
-### 思考题
+## 9. 思考题
 
 1. 某 Run 的 `predictions.jsonl` 里有一行 `model_patch` 长达数 MB。`DashboardStore` 建索引时会把它读进内存吗？`patch_chars` 是怎样算出来的？
 
@@ -233,7 +262,7 @@ Node 测试只依赖 Node.js 运行时与 `.venv`：`main.js` 除 `electron` 外
    <details>
    <summary>参考思路</summary>
 
-   `status` 正常返回（非强制鉴权路由且未配置 Token）。`files/read` 返回 `401`——workbench 路由 `required=True`，无 Token 即拒绝。`solve/start` 走 `_authenticate(required=False)` 放行鉴权，但 POST 无 Token 时还要通过本地 Origin 检查；若请求来自 Electron 代理则携带 Token，不在此场景内。
+   `status` 正常返回（非强制鉴权路由且未配置 Token）。`files/read` 返回 `401`——workbench 路由 `required=True`，无 Token 即拒绝。`solve/start` 走 `_authenticate(required=False)` 放行鉴权，但 POST 无 Token 时还要通过本地 Origin 检查；省略 Origin 也能通过。后续还会校验信任状态、任务参数、并发上限及模型配置。
 
    </details>
 
@@ -248,4 +277,4 @@ Node 测试只依赖 Node.js 运行时与 `.venv`：`main.js` 除 `electron` 外
 
 ---
 
-上一讲：[11 · CI 自愈](11-ci-healer.md) ｜ 返回[模块化学习导航](README.md)
+上一讲：[11 · CI 自愈](11-ci-healer.md) / 返回：[模块化学习导航](README.md)

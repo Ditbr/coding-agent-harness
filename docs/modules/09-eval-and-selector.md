@@ -8,7 +8,7 @@
 
 读完本讲，应能回答：
 
-- 推理链路拿到的 `AgentTask` 与评分链路使用的 `EvalInstance` 差在哪里，零泄露如何被测试强制？
+- 推理链路拿到的 `AgentTask` 与评分侧可用的 `EvalInstance` 差在哪里，零泄露如何被测试强制？
 - 一次批跑产出哪些文件，`--resume` 凭什么判断输入没有变？
 - Gold/Empty 对照各自证明什么，外部噪声题怎样被识别并从统计中剔除？
 - 双门禁（既有测试回归 + 独立复现）如何映射到 Tier 1–4，`rank_candidates()` 的排序键是什么？
@@ -41,7 +41,7 @@
 
 ### 任务投影与结果契约
 
-`AgentTask` 是推理侧唯一可见的任务类型，`@dataclass(slots=True)`。`EvalInstance` 继承它并追加评分侧字段——这些字段只存在于评分链路，本文仅在概念层面提及，不展示任何样本内容。[models.py](../../src/harness/eval/models.py)
+`AgentTask` 是推理入口交给下游的任务类型，`@dataclass(slots=True)`。`EvalInstance` 继承它并追加评分侧字段——这些字段只存在于评分链路，本文仅在概念层面提及，不展示任何样本内容。[models.py](../../src/harness/eval/models.py)
 
 | 类型 | 字段与默认值 | 使用方 |
 | --- | --- | --- |
@@ -53,6 +53,8 @@
 
 `FailureCategory` 是 `str, Enum`：`NONE`、`E1_LOC_MISS`（定位偏差）、`E2_EDIT_FAIL`（编辑失败）、`E3_CTX_BLOAT`（上下文溢出）、`E4_NO_VERIFY`（未验证提交）、`E5_REGRESSION`（目标通过但回归）、`E6_LOOP_STUCK`（循环或步数耗尽）。
 
+两个加载器都要求 `instance_id` 与 `problem_statement`，缺失的仓库或提交按空串处理，镜像优先取非空 `image` 再看 `docker_image`。`read_jsonl()` 跳过空白行，要求每行是对象。仅当启用 `allow_trailing_partial` 时，才容忍末尾未换行且无法解码的半行。`summarize_results()` 只对未解决且分类非 NONE 的结果累计失败分类，缓存率按 Token 总量相除，分母为零记 0.0。第 12 讲的看板对此显示缺失值。
+
 ### 验证判定与缓存
 
 `CandidateVerdict`（普通 `@dataclass`）承载一份候选的全部门禁证据。[selector.py](../../src/harness/eval/selector.py)
@@ -63,7 +65,7 @@
 | `modules` | `[]` | 匹配到的既有测试模块。 |
 | `baseline_failures` / `candidate_failures` | `[]` | 基线与候选的失败测试 ID 集合（排序后列表）。 |
 | `regressions` | `[]` | `after - before` 的新增失败。 |
-| `detail` | `""` | 错误摘要，截断到 400 字符。 |
+| `detail` | `""` | 运行时异常摘要保留前 400 字符，`invalid_patch` 直接保留异常文本。 |
 | `reproductions` | `{}` | 每个命名复现的 `passed/failed/unverified`。 |
 | `source_paths` | `[]` | 补丁触及的源码路径。 |
 | `regression_status` | `"unverified"` | `unverified` / `clean` / `regression`。 |
@@ -79,13 +81,13 @@
 flowchart TB
     frozen["冻结题集 JSONL（SHA-256 固定修订）"]
     project["load_agent_tasks_jsonl：AgentTask 零泄露投影"]
-    scoreload["load_instances_jsonl：EvalInstance 评分投影"]
-    batch["run_agent_batch.py：K 路并发采样"]
+    scoreload["read_jsonl：官方评分所需完整行"]
+    batch["run_agent_batch.py：单路多题并发"]
     artifacts["predictions.jsonl + results.jsonl + instances/ + trajectories/"]
     controls["run_swebench_eval.py --mode gold/empty"]
     audit["audit_swebench_controls.py：噪声与基础设施审计"]
     official["run_swebench_eval.py --mode predictions：官方评分"]
-    clean["source_candidate：清洗非源码 hunk"]
+    clean["source_candidate：清洗非源码变更"]
     verify["verify_candidate：回归门禁 + 复现门禁"]
     cache["VerificationCache：基线与补丁摘要缓存"]
     repair["repair_regression_candidate：有界修复（可选）"]
@@ -99,13 +101,15 @@ flowchart TB
     cache <--> verify
     verify --> rank
     verify -->|"复现通过但有回归且无 Tier 1/2"| repair --> rank
-    rank -->|"五项排序键全平"| reviewer --> rank
+    rank -->|"五项排序键全平"| reviewer --> decision
     rank --> decision
+    scoreload --> official
+    artifacts -->|"单路预测也可直接评分"| official
     decision --> official
     audit -.->|"external_noise_ids 去噪"| official
 ```
 
-推理与评分从同一份数据出发但走两条投影：批跑只经 `load_agent_tasks_jsonl()`，官方评分才经 `load_instances_jsonl()`。择优在两者之间独立完成，官方判定只用于事后统计。
+`read_jsonl()` 会把整行反序列化。推理入口 `load_agent_tasks_jsonl()` 只把五个公开字段投影到任务对象，隔离发生在字段使用和向下游传递时。`load_instances_jsonl()` 是可选的评分数据转换器。官方脚本直接把完整行传给 `make_test_spec(row)`，不经过 `EvalInstance`。图中审计虚线表示改变统计口径，所有题仍参与评分。
 
 ### 批跑输出契约
 
@@ -120,19 +124,31 @@ flowchart TB
 | `inputs.json` | `{"fingerprint": ...}` 输入指纹 | `input_fingerprint()` 对任务、脱敏配置与开关标签求 SHA-256。 |
 | `trajectories/*.jsonl` | 事件流轨迹 | 订阅者逐条追加。 |
 
-异常被隔离在单题内：`run_instance()` 捕获异常后先用 `redact_api_keys()` 脱敏，补发 `ERROR` 与 `TASK_FINISHED(status="error")` 事件，从已有事件的 `usage` 汇总费用，`patch` 置空。`--resume` 要求指纹一致，`status == "error"` 的检查点会重跑；指纹输入含 `"scoped-test-prompt-v1"` 标签，配置剔除 `api_key`、`api_keys` 与 `trajectories_dir`。调度用 `interleave_by_repo()` 按仓库轮转，避免重仓库扎堆。退出码：停派未完成为 `130`，存在 error 记录为 `1`，否则 `0`。
+池关闭或取消触发的 `_DispatchStopped` 继续向外传播。其他单题执行异常被隔离。`run_instance()` 捕获异常后先用 `redact_api_keys()` 脱敏，补发 `ERROR` 与 `TASK_FINISHED(status="error")` 事件，从已有事件的 `usage` 汇总费用，`patch` 置空。存在 `inputs.json` 时 `--resume` 要求指纹一致，`status == "error"` 的检查点会重跑；指纹输入含 `"scoped-test-prompt-v1"` 标签，配置剔除 `api_key`、`api_keys` 与 `trajectories_dir`。调度用 `interleave_by_repo()` 按仓库轮转，避免重仓库扎堆。退出码：停派未完成为 `130`，存在 error 记录为 `1`，否则 `0`。
+
+批跑默认 4 个 worker、每仓最多 2 个沙箱（非正值解除每仓限制）。`--with-repomap` 与 `--with-repomap-tool` 互斥，`--with-verification` 会强制 pipefail，验证或循环恢复都会开启工具检查点。缺少清单时允许恢复旧式成对导出，按题号和模型配对，缺预测的题重跑。若已有产物且开启验证、压缩、按需 RepoMap 或 Explorer，则拒绝无清单续跑。原子替换只保证单个文件完整，聚合文件之间没有事务，恢复时优先看单题检查点。
 
 ### Gold/Empty 对照与去噪
 
-`run_swebench_eval.py --mode` 三选一：`empty` 提交空补丁、`gold` 提交数据集参考补丁、`predictions` 提交模型预测。前两者是评分环境自身的 sanity check：`empty` 要求全部 `unresolved` 且观察到目标失败（`sanity_passed`），`gold` 要求全部 `resolved`。评分调用官方 `swebench.harness.run_evaluation.run_instance`，瞬时传输错误（`TRANSPORT_ERRORS` 标记、连接类异常、502/503/504）按 `2 ** attempt` 退避重试，默认 `--retries 2`、`--timeout 900`、`--workers 6`。容器清理阶段断连时还会回读已落盘的官方报告。[run_swebench_eval.py](../../scripts/run_swebench_eval.py)
+`run_swebench_eval.py --mode` 三选一：`empty` 提交空补丁、`gold` 提交数据集参考补丁、`predictions` 提交模型预测。前两者是评分环境自身的 sanity check：`empty` 要求全部 `unresolved` 且观察到目标失败（`sanity_passed`），`gold` 要求全部 `resolved`。评分调用官方 `swebench.harness.run_evaluation.run_instance`，瞬时传输错误（`TRANSPORT_ERRORS` 标记、连接类异常、502/503/504）按 `2 ** attempt` 退避重试，默认 `--retries 2`、`--timeout 900`、`--workers 6`。`--docker-timeout` 默认 60 秒，`--network` 默认 `default`，`--pip-no-build-isolation` 默认开启。容器清理断连时先尝试回读官方报告。若日志已指明测试超时或补丁应用失败，则分别记 `timeout`、`patch_apply_failed` 并停止本轮重试。[run_swebench_eval.py](../../scripts/run_swebench_eval.py)
 
-`audit_swebench_controls.py` 交叉比对 default/offline 两组网络条件下的 gold/empty 四份报告：`gold_ok` 要求 gold 已解出，`empty_ok` 要求空补丁未解出、观察到目标失败且既有测试无失败。只在失败方向上出现的 `network_failure_evidence`（`NETWORK_FAILURES` 正则命中 httpbin、DNS、超时等标记）才计入 `observed_external_noise`。输出的 `external_noise_ids` 被 `--noise-audit` 消费：`infrastructure_failures()` 把 `evaluation_error/timeout/missing_prediction` 分成 `clean_infra_failures` 与 `noise_infra_failures`，汇总另列 `without_external_noise` 口径。`sample_swebench.py` 则从源头固定题集：钉住数据修订与 Parquet SHA-256，`SEED = 20261126` 分层抽 30 题，smoke 子集排除依赖公共 httpbin 服务的 `psf/requests`；Week 4 用 `WEEK4_SEED = 20261201` 保留 26 道干净题并补入 24 题，要求恰好 4 个已记录噪声排除项，已冻结文件字节不一致即报错。[audit_swebench_controls.py](../../scripts/audit_swebench_controls.py) · [sample_swebench.py](../../scripts/sample_swebench.py)
+`audit_swebench_controls.py` 交叉比对 default/offline 两组网络条件下的 gold/empty 四份报告（default 覆盖全集，offline 仅覆盖 `psf/requests`，并校验模式、网络和 ID 集合）：`gold_ok` 要求 gold 已解出，`empty_ok` 要求空补丁未解出、观察到目标失败且既有测试无失败。只在失败方向上出现的 `network_failure_evidence`（`NETWORK_FAILURES` 正则命中 httpbin、DNS、超时等标记）才计入 `observed_external_noise`。输出的 `external_noise_ids` 被 `--noise-audit` 消费：`infrastructure_failures()` 把 `evaluation_error/timeout/missing_prediction` 分成 `clean_infra_failures` 与 `noise_infra_failures`，汇总另列 `without_external_noise` 口径。`sample_swebench.py` 则从源头固定题集：钉住数据修订与 Parquet SHA-256，`SEED = 20261126` 分层抽 30 题，smoke 子集排除依赖公共 httpbin 服务的 `psf/requests`；Week 4 用 `WEEK4_SEED = 20261201` 保留 26 道干净题并补入 24 题，要求恰好 4 个已记录噪声排除项，已冻结题集的 UTF-8 文本不一致即报错。[audit_swebench_controls.py](../../scripts/audit_swebench_controls.py) · [sample_swebench.py](../../scripts/sample_swebench.py)
+
+### 从脚本输入判断实验边界
+
+| 环节 | 要检查的约束 |
+| --- | --- |
+| 制备与准入 | [qualify_swebench_50.py](../../scripts/qualify_swebench_50.py) 先经 [pull_images.py](../../scripts/pull_images.py) 准备镜像，再用断网的 Gold/Empty 报告检查入选资格与补题。[prepare_week4_reproducers.py](../../scripts/prepare_week4_reproducers.py) 优先尝试已有检查，必要时根据公开问题最多生成三次，只保留干净基线明确失败的复现。对照结论不能作为生成提示。 |
+| 生成与择优 | `run_best_of_k.py` 调度多路批跑。选择脚本接收 1–3 个预测池，要求任务非空、ID 唯一、有镜像和 40 位小写十六进制提交号。每池须唯一且覆盖当前子集，允许额外题目。复现允许整题缺失，已提供的条目仍须合法。 |
+| 官方评分 | `predictions` 模式拒绝重复或未知 ID。缺行记 `missing_prediction`，空白补丁记 `empty_patch`，二者均提前返回。控制组的 empty 则传 `skip_patch=True` 真正执行测试。续跑严格匹配模式、网络、数据行和预测的指纹，只重试已有记录中的 `evaluation_error` 与 `timeout`。 |
+| 判读退出码 | 评分中断未完成返回 130，对照 sanity 失败或存在干净集基础设施错误返回 1，正常完成返回 0，参数错误通常为 2。普通未解题不会让 predictions 模式失败。去噪只另算分母，无法覆盖原始 sanity 失败。 |
+| 事后分析 | `compare_harness_runs.analyze()` 对齐结果、评分和轨迹，并借助参考改动路径计算首次定位等指标，只能用于事后分析。[run_week4_day6.py](../../scripts/run_week4_day6.py) 另负责分阶段编排和分组报告。 |
 
 ## 5. 关键实现细节逐条剖析
 
 ### 零泄露投影与强制审计
 
-`load_agent_tasks_jsonl()` 只读取五个公开字段构造 `AgentTask`；`load_instances_jsonl()` 才解析评分侧字段（含从测试补丁头部提取 `test_modules`）。投影边界不是类型系统保证的——`EvalInstance` 是 `AgentTask` 的子类，误传不会报错——因此 [`tests/test_week4_reproducers.py`](../../tests/test_week4_reproducers.py) 用 `GuardedRow` 字典把守：`__getitem__` 和 `get()` 一旦触碰 `patch`、`test_patch`、`FAIL_TO_PASS`、`PASS_TO_PASS` 四个键立即断言失败，并断言模型请求内容不含官方答案、复现制备只在干净基线上运行（`apply_patch` 被替换为直接抛断言）。
+`load_agent_tasks_jsonl()` 只选取五个公开字段构造 `AgentTask`；`load_instances_jsonl()` 才解析评分侧字段（含从测试补丁头部提取 `test_modules`）。投影边界不是类型系统保证的——`EvalInstance` 是 `AgentTask` 的子类，误传不会报错——因此 [`tests/test_week4_reproducers.py`](../../tests/test_week4_reproducers.py) 用 `GuardedRow` 字典把守：`__getitem__` 和 `get()` 一旦触碰 `patch`、`test_patch`、`FAIL_TO_PASS`、`PASS_TO_PASS` 四个键立即断言失败，并断言模型请求内容不含官方答案、复现制备只在干净基线上运行（`apply_patch` 被替换为直接抛断言）。
 
 ### `source_candidate` 补丁清洗
 
@@ -140,15 +156,17 @@ flowchart TB
 
 ### 既有测试模块匹配与失败解析
 
-`related_modules()` 按四级策略匹配：源文件词干（含 `父目录_词干`、`__init__.py` 取包名）→ 深度 ≥4 时的下划线拼接包路径（Sphinx `sphinx/ext/napoleon/docstring.py` → `tests/test_ext_napoleon_docstring.py`）→ 同级 `tests/` 目录邻接 → 特性包命名。命中多个时按 `commonpath` 深度取最近者；**任一源文件未匹配则整体返回 `[]`**，候选落入 `no_existing_test_modules` 而不是只验证部分模块。
+`related_modules()` 按四级策略匹配：源文件词干（含 `父目录_词干`、`__init__.py` 取包名）→ 深度 ≥4 时的下划线拼接包路径（Sphinx `sphinx/ext/napoleon/docstring.py` → `tests/test_ext_napoleon_docstring.py`）→ 同级 `tests/` 目录邻接 → 特性包命名。邻接分支收下全部邻接模块，其余分支按 `commonpath` 深度保留所有并列最近者；**任一源文件未匹配则整体返回 `[]`**，候选落入 `no_existing_test_modules` 而不是只验证部分模块。
 
-`_test_command()` 按仓库选择 runner：django 用 `python tests/runtests.py --parallel 1`，sympy 用 `bin/test`，其余用 `python -m pytest -q --tb=no -r fE --color=no --disable-warnings`。`_failures()` 只在输出完整（未超时未截断）且失败 ID 数与汇总行计数一致时返回集合，否则返回 `None` 表示不可验证——宁可弃权也不猜测。回归判定是 `after - before` 的**新增**失败，基线既有失败不阻断候选。
+`_test_command()` 按仓库选择 runner：仅 `django/django` 且模块全在 `tests/` 下时用 `python tests/runtests.py --parallel 1`，`sympy/sympy` 用 `python -W ignore::DeprecationWarning bin/test`，其余用 `python -m pytest -q --tb=no -r fE --color=no --disable-warnings`。`_failures()` 先排除超时与截断。退出 0 且匹配通过标记直接返回空集。退出 1 才按 runner 核对失败条数与汇总，pytest/Django 要求非空 ID，SymPy 还要求汇总有通过标记。核对成功返回去重集合，否则返回 `None` 表示不可验证——宁可弃权也不猜测。回归判定是 `after - before` 的**新增**失败，基线既有失败不阻断候选。
 
 ### 独立复现门禁
 
 `load_reproducers()` 要求每题的每个命名复现是非空 Python 源码、无 NUL、UTF-8 编码不超过 `16_000` 字节。`REPRODUCER_RUNNER` 在容器内 `exec` 源码并调用 `check()`，返回值必须是严格 `bool`（`type(result) is not bool` 抛 `TypeError`），按结果打印 `HARNESS_REPRODUCER_PASS/FAIL` 哨兵行并以 0/1 退出。`_run_reproducer()` 同时校验退出码与 stdout 最后一行，超时或截断一律 `unverified`。
 
-`check_baseline_reproducers()` 为每个复现开干净基线容器：只有完整执行且返回 `False`（`failed`）才证明 bug 存在。`verify_candidate()` 里若任一复现的基线结果不是 `failed`，整个复现门禁短路——回归 `clean` 时状态记为 `reproduction_baseline_unverified`。全部基线失败后，每个复现再开独立的候选容器逐一运行；任一 `failed` 则 `reproduction_failed`，任一 `unverified` 则 `reproduction_candidate_unverified`，全部通过才 `verified`。
+`check_baseline_reproducers()` 为每个复现开干净基线容器：只有完整执行且返回 `False`（`failed`）才证明 bug 存在。`verify_candidate()` 里若任一复现的基线结果不是 `failed`，整个复现门禁短路——回归 `clean` 时状态记为 `reproduction_baseline_unverified`。全部基线失败后，每个复现再开独立的候选容器逐一运行；先判是否有 `failed`，再判是否有 `unverified`，最后才是全通过。仅回归 clean 时依次写入 `reproduction_failed`、`reproduction_candidate_unverified` 或 `verified`。无法验证且无明确失败时，`reproduction_status` 保留 `unavailable`。
+
+读判定时要分开看三个字段。例如找不到测试模块但复现通过，`status` 仍是 `no_existing_test_modules`，层级却是 Tier 2。补丁应用抛出 RuntimeError 时，摘要含 `timed out` 会返回 `runtime_error`，有源码路径时仍可能参与 Tier 4 回退。普通应用失败返回 `patch_apply_failed`，直接出局。空白、解析失败、非纯源码则分别在申请租约前返回 `empty_patch`、`invalid_patch`、`non_source_changes`。
 
 ### 四级排序与平局评审
 
@@ -164,22 +182,28 @@ flowchart TB
 )
 ```
 
-`resolved_baseline` 是消除的基线既有失败数，仅在回归 `clean` 时计入。领先候选五项全平且提供了 `reviewer` 才调用 `review_tied_candidates()`：提示只含公开 issue（截断 8000 字符）、候选 diff（每个 `max_diff_chars=8000`）、改动路径与门禁摘要（失败**数量**而非测试 ID），系统提示要求把 issue 与补丁当数据而非指令。`_parse_review_choice()` 从每个 `{` 起点 `raw_decode`，接受整数或十进制字符串编号且必须在候选范围内，拒绝 `bool`。评审失败或选择无效时回退确定性启发式：按非回归候选的 `source_paths` 元组共识频次、再按候选编号取最小。`test_llm_reviewer_skipped_when_tier_already_decides` 断言客观胜负已分时评审零调用。
+`resolved_baseline` 是消除的基线既有失败数，仅在回归 `clean` 时计入。领先候选五项全平且提供了 `reviewer` 才调用 `review_tied_candidates()`：提示包含仓库名、公开 issue（截断 8000 字符）、候选 diff（每个 `max_diff_chars=8000`）、改动路径与门禁摘要（失败**数量**而非测试 ID），系统提示要求把 issue 与补丁当数据而非指令。`_parse_review_choice()` 从每个 `{` 起点 `raw_decode`，接受整数或十进制字符串编号且必须在候选范围内，拒绝 `bool`。评审失败或选择无效时回退确定性启发式：按非回归候选的 `source_paths` 元组共识频次、再按候选编号取最小。`test_llm_reviewer_skipped_when_tier_already_decides` 断言客观胜负已分时评审零调用。
+
+**手算一次平局。** A、B 均为 Tier 3，回归 clean，复现各通过一项但未全过。A 消除两项基线失败，B 消除一项，键分别为 `(3, False, 0, -1, -2)` 与 `(3, False, 0, -1, -1)`，A 直接胜出。若 B 也消除两项，才进入领先平局。脚本先按清洗后的补丁全文去重，重复项记 `duplicate`，不重复投票。路径共识来自**全部合格且无已知回归的候选**，包括层级较低者，但只能从领先组中选赢家。若评审无效，`review.selected=null`、`used_fallback=true`，最终编号看外层 `selected`。完全没有合格候选时返回 `(None, "")`。
 
 ### 有界修复与单调接受
 
 `select_repair_seed()` 只在**不存在 Tier 1/2 候选**且某候选复现通过、回归数在 `1..DEFAULT_MAX_REPAIR_REGRESSIONS`（4）之间时选种子，按（回归数，改动文件数，编号）取最小。`repair_regression_candidate()` 在容器内先 `apply_patch(seed_patch)`，用 `build_repair_prompt()` 生成零泄露修复简报（公开 issue + 回归测试 ID + 复现源码 + 修复纪律），以 `max_steps=24`、`max_cost_usd=0.30`、`recover_tool_loops=True` 运行修复控制器。产物经 `source_candidate()` 清洗后重新走完整 `verify_candidate()`，**只接受 `tier == 1`**：靠回退修复来消除回归的补丁会因复现失败被拒。`test_repair_accepts_tier1_and_rejects_revert_that_breaks_reproducer` 正反两例都覆盖。
 
+修复通过 `--repair-regressions` 单独开启。清洗后为空或与种子相同直接记 `unchanged_or_empty`，此分支可能保留原补丁文本，不能凭文本非空判断成功。只有 `accepted` 且有复验判定才追加编号 `len(pools) + 1` 的候选，原池不变。单调性只约束独立门禁，不能推出官方得分单调。缓存文件在修复前保存，修复复用基线并重新执行候选验证。
+
 ### 验证缓存
 
-`VerificationCache.verify()` 以 `sha256(patch.encode("utf-8", errors="surrogatepass"))` 为键；`runtime_error` 判定**不写缓存**，下次重验。`select_verified_patches.py` 的缓存文件按 `[cache_scope, instance_id, repo, base_commit, docker_image, checks]` 指纹隔离，`cache_scope` 含版本号 `2`、超时、沙箱配置与 `DOCKER_CONTEXT/DOCKER_HOST`——改超时会使缓存失效（`test_selector_reuses_sandbox_evidence_across_three_stages` 末段断言）。该脚本还把验证沙箱固定为 `pipefail=True`、`network_disabled=True`、`max_output_chars >= 200_000`，评审客户端固定 `temperature=0.0`，择优输出的 `model_name_or_path` 为 `"verified-selector"`。
+`VerificationCache.verify()` 以 `sha256(patch.encode("utf-8", errors="surrogatepass"))` 为键；`runtime_error` 判定**不写缓存**，下次重验。`select_verified_patches.py` 的缓存文件按 `[cache_scope, instance_id, repo, base_commit, docker_image, checks]` 指纹隔离，`cache_scope` 含版本号 `2`、超时、沙箱配置与 `DOCKER_CONTEXT/DOCKER_HOST`——改超时会使缓存失效（`test_selector_reuses_sandbox_evidence_across_three_stages` 末段断言）。该脚本还把验证沙箱固定为 `pipefail=True`、`network_disabled=True`、`max_output_chars >= 200_000`，评审和修复共享客户端，固定 `temperature=0.0`，`--reviewer-thinking` 默认为 `enabled`，启用时 `max_tokens` 至少 16384，否则至少 4096，择优输出的 `model_name_or_path` 为 `"verified-selector"`。
 
 ### V0.5 三路 fixed/early 与 Oracle 口径
 
 `run_best_of_k.py` 的 `PROFILES` 固定三路：`("fullprefix-1", "0.0", ())`、`("fullprefix-2", "0.4", ())`、`("preflight", "0.4", ("--explorer-mode", "preflight"))`，每路以子进程调 `run_agent_batch.py --max-steps 40 --thinking enabled --pipefail --with-loop-recovery`，环境注入 `HARNESS_KEEP_RECENT_OBSERVATIONS=0` 与对应 `LLM_TEMPERATURE`。两轨差异：
 
 - **fixed**：三路全部采样后一次性择优，`sampling.json` 记 `fixed_k_samples = len(tasks) * 3`。
-- **early**（`--early-exit`）：每路结束即对仍待处理的题验证，选中 **Tier 1** 才锁定并跳过后续采样（`tier_one or final_stage`），共享 `--verification-cache`；决定里记 `sampling_stage` 与 `early_exit`。`--archived-pools` 按 profile 顺序回放三个已完成运行目录，`--preflight-first` 把顺序换为 `(2, 1, 0)`，让更强的首路先接受早停检验。
+- **early**（`--early-exit`）：每路结束即对仍待处理的题验证，选中 **Tier 1** 才锁定并跳过后续采样（`tier_one or final_stage`），共享 `--verification-cache`；决定里记 `sampling_stage` 与 `early_exit`。`--archived-pools` 按 profile 顺序回放三个已完成运行目录，仅归档模式可用的 `--preflight-first` 把顺序换为 `(2, 1, 0)`，让更强的首路先接受早停检验。
+
+归档池的预测和结果必须各自精确覆盖全集，不能含 error 结果。在线阶段一般透传子进程非零退出码，例外是 early 模式下批跑返回 1 且预测 ID 集合恰好覆盖待处理题。最后一轮无论层级都记下决定，`early_exit` 只标记末轮之前锁定的 Tier 1。归档回放按各阶段仍待处理的题累计采样次数和费用，不会返还历史运行已支付的成本。
 
 **Oracle 并集是事后上界**：它假设已知哪份候选通过官方评分再取并集，只说明候选池里存在正确解；实际交付取决于独立门禁能否选中它。早停的双门禁也不是官方真值——Week 4 回放中 25 个早停锁定有 2 例假阳性（精确率 92.0%）。
 
@@ -201,11 +225,11 @@ flowchart TB
 ## 7. 关键设计取舍与常见坑
 
 - **投影靠加载器与测试，不靠类型系统。** `EvalInstance` 继承 `AgentTask`，把评分对象误传给推理函数不会触发类型错误。防线是入口纪律（批跑只调 `load_agent_tasks_jsonl()`）加 `GuardedRow` 式的读取审计测试。新增推理侧入口时要沿用同一投影函数，而不是自行 `read_jsonl()` 后取字段。
-- **不可验证宁可弃权，不猜测。** `_failures()` 在超时、截断或 ID 数与汇总计数不一致时返回 `None`；复现哨兵行不匹配退出码时记 `unverified`；`related_modules()` 任一源文件未匹配就整体放弃。这些 `None/unverified` 会压低 Tier 而不是伪造 `clean`，代价是弃权、收益是门禁可信。
+- **不可验证时门禁弃权，排序仍能回退。** `_failures()` 在超时、截断或 ID 数与汇总计数不一致时返回 `None`；复现哨兵行不匹配退出码时记 `unverified`；`related_modules()` 任一源文件未匹配就整体放弃。这些 `None/unverified` 会压低 Tier 而不是伪造 `clean`，代价是弃权、收益是门禁可信。
 - **回归只看新增失败。** 基线既有失败被减掉，避免历史仓库的预存失败阻断所有候选；副作用是候选保留相同失败也能过门禁（FIX-047 的 Sphinx 场景），需要复现门禁与 Reviewer 补位。
 - **清洗与验证的严格度不同。** `source_candidate()` 解析失败时原样保留（尽力而为），`verify_candidate()` 却要求 `changes.source == patch` 才继续。先清洗再验证是调用方责任：`select_verified_patches.py` 与 CLI `solve` 都先清洗；直接拿原始补丁调验证会因混入测试改动被判 `non_source_changes`。
-- **缓存不吸收瞬时错误。** `runtime_error` 不入缓存、`None` 失败集合照常缓存（代表"解析失败"这一确定事实）；超时与 Docker 端点进入缓存指纹。把 `runtime_error` 也缓存会让断隧道期间的判定永久污染后续阶段。
-- **修复的单调接受不变量。** 只接受 `tier == 1` 意味着修复不能比种子更差：靠回退消除回归会被复现门禁拒绝，`RepairOutcome.patch` 置空。若放宽到 Tier 3，修复就退化成"撤销修复"。
+- **缓存不吸收瞬时错误。** `runtime_error` 不入缓存、`None` 失败集合照常缓存（表示本次无法确认，也可能来自超时或截断）；超时与 Docker 端点进入缓存指纹。把 `runtime_error` 也缓存会让断隧道期间的判定永久污染后续阶段。
+- **修复的单调接受不变量。** 只接受 `tier == 1` 意味着修复不能比种子更差：破坏复现的非空回退会被复现门禁拒绝，`RepairOutcome.patch` 置空。若放宽到 Tier 3，修复就退化成"撤销修复"。
 - **早停省的是采样，不是正确性保证。** early 轨只锁定 Tier 1，Tier 2 候选仍继续采样；双门禁通过不等于官方通过（92.0% 精确率）。对比两轨时必须用同一组归档池（`--archived-pools`），否则采样方差会混入策略差异。
 
 ## 8. 源码导读与动手实验
@@ -221,13 +245,13 @@ flowchart TB
 从仓库根目录使用已安装项目的 `.venv`。以下命令只用测试替身与临时目录，无需模型凭据，不启动 Docker 或网络服务；测试禁用 pytest 缓存与字节码写入。两条命令均已实际运行通过。
 
 ```bash
-.venv/bin/python -B -m pytest -p no:cacheprovider tests/test_selector.py tests/test_repair.py -q
-.venv/bin/python -B -m pytest -p no:cacheprovider tests/test_best_of_k.py tests/test_week4_reproducers.py -q
+env -i PATH="$PATH" .venv/bin/python -B -m pytest -p no:cacheprovider -o tmp_path_retention_policy=none -q tests/test_selector.py tests/test_repair.py
+env -i PATH="$PATH" .venv/bin/python -B -m pytest -p no:cacheprovider -o tmp_path_retention_policy=none -q tests/test_best_of_k.py tests/test_week4_reproducers.py
 ```
 
 第一条 29 项通过：模块匹配、失败解析、四级排序、评审回退与修复接受不变量全部用 Mock 运行时验证。第二条 9 项通过：`test_best_of_k.py` 以 `runpy` 加载编排脚本并替换 `subprocess.run`，`test_week4_reproducers.py` 用受保护字典验证零泄露导出。
 
-### 思考题
+## 9. 思考题
 
 1. 某候选复现全部通过，但既有测试基线解析失败（`regression_status="unverified"`）。它落在哪个 Tier？若另一候选复现通过且带 1 项已知回归，两者谁排前？
 
@@ -252,7 +276,7 @@ flowchart TB
    <details>
    <summary>参考思路</summary>
 
-   不会。重验时复现门禁返回 `failed`，`repaired_verdict.tier == 3`，不满足 `accepted = repaired_verdict.tier == 1`，`patch` 置空、状态 `rejected_reproduction_failed`。若放宽为回归 clean，回退补丁会以 Tier 3 身份被接受甚至参与排序，早停轨可能锁定一份"修好回归但没修 issue"的补丁——单调接受不变量正是为堵住这条退化路径。
+   不会。重验时复现门禁返回 `failed`，`repaired_verdict.tier == 3`，不满足 `accepted = repaired_verdict.tier == 1`，`patch` 置空、状态 `rejected_reproduction_failed`。若放宽为回归 clean，回退补丁会以 Tier 3 身份被接受甚至参与排序，可能影响最终回退选择。早停仍要求选中 Tier 1，Tier 3 无法提前锁定。
 
    </details>
 

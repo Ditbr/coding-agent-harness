@@ -4,35 +4,40 @@
 
 ## 分层依赖图
 
-箭头从能力提供方指向使用方。图中保留主要的源码依赖与运行产物关系。01 的箭头表示 `config.py` 向底层提供配置契约。同一讲的 `__main__.py` 位于组装入口，会调用图中的多个模块。MCP 桥接工具层，CI 和桌面工作台则会组装自己的 Agent。三者可以按需独立学习。
+实线从主要接口提供方指向使用方，虚线表示运行产物流向。分组表示职责，箭头不表示启动顺序。01 的箭头表示 `config.py` 向底层提供配置契约。同一讲的 `__main__.py` 位于组装入口，会调用图中的多个模块。MCP 桥接工具层，CI 和桌面工作台则会组装自己的 Agent。看板可独立读取归档，桌面 Solve 才需要组装控制器。
 
 ```mermaid
 flowchart TB
     subgraph foundation["基础设施"]
-        m01["01 CLI 与配置"]
-        m02["02 事件流与 JSONL 轨迹"]
-        m03["03 LLM 网关与计费"]
-        m05["05 执行运行时与沙箱池"]
+        m01["01 · 总入口与配置系统"]
+        m02["02 · 事件流与可观测性"]
+        m03["03 · LLM 网关"]
+        m05["05 · 执行运行时与沙箱池"]
     end
     subgraph engine["核心 Agent 引擎"]
-        m04["04 上下文管理"]
-        m07["07 RepoMap"]
-        m06["06 ACI 工具与验证门禁"]
-        m08["08 ReAct 控制器与只读 Explorer"]
+        m04["04 · 上下文工程"]
+        m07["07 · RepoMap 仓库图"]
+        m06["06 · ACI 工具与验证门禁"]
+        m08["08 · ReAct 控制器与只读 Explorer"]
     end
     subgraph applications["评测、协议、自愈与 UI"]
-        m09["09 评测与补丁择优"]
-        m10["10 MCP 双向协议"]
-        m11["11 CI 自愈"]
-        m12["12 看板与 Electron 工作台"]
+        m09["09 · 评测与择优"]
+        m10["10 · MCP 双向协议"]
+        m11["11 · CI 自愈"]
+        m12["12 · 看板与桌面工作台"]
     end
 
     m01 --> m03
     m01 --> m04
     m01 --> m05
+    m01 --> m08
     m02 --> m03
+    m02 -->|"Observation"| m04
+    m02 -->|"Observation"| m06
+    m05 -->|"输出截断"| m04
+    m05 -->|"SandboxRuntime"| m08
     m02 -->|"事件类型与轨迹"| m08
-    m03 -->|"历史压缩所用的模型接口"| m04
+    m03 -->|"LLMResponse"| m04
     m03 -->|"模型调用"| m08
     m05 --> m07
     m05 -->|"命令与文件操作"| m06
@@ -40,33 +45,45 @@ flowchart TB
     m04 --> m08
     m06 --> m08
     m06 -->|"工具注册与桥接"| m10
-    m08 -->|"运行结果与候选补丁"| m09
+    m05 -->|"本地工作区与截断"| m10
+    m07 -->|"导出仓库图"| m10
+    m05 -->|"候选沙箱"| m09
+    m06 -->|"补丁解析与修复工具"| m09
+    m08 -->|"批跑与修复控制器"| m09
+    m06 -->|"修复工具"| m11
     m08 -->|"修复控制器"| m11
     m05 -->|"执行租约"| m11
     m08 -->|"桌面求解"| m12
     m10 -->|"桌面工具接入"| m12
-    m02 -->|"轨迹产物"| m12
-    m09 -->|"评测运行产物"| m12
+    m02 -->|"事件类型"| m12
+    m05 -->|"本地运行时与池监控"| m12
+    m09 -.->|"预测、评分、决策与轨迹"| m12
 ```
 
 ## 12 讲课程表
 
-代码规模按当前工作树的物理行数取近似值，包含空行和注释。01 统计表中列出的三个文件，02 至 11 统计对应 Python 模块，09 另计 `scripts/` 中的 Python 和 Shell 脚本。12 计入两个 Python 后端、看板 HTML/CSS/JS 和 Electron 主进程、预加载脚本及渲染器源码。测试、构建产物和依赖目录未计入。建议前置模块按学习顺序给出，可按图补读。
+代码规模按当前工作树的物理行数统计，包含空行和注释。01 统计表中列出的三个文件，02 至 11 统计对应包的全部 `*.py` 文件（含 `__init__.py`），09 另计 `scripts/` 中的 `*.py` 与 `*.sh` 文件（含辅助脚本，排除 PowerShell）。12 计入两个 Python 后端、看板 HTML/CSS/JS 和 Electron 主进程、预加载脚本及渲染器源码。测试、构建产物和依赖目录未计入。前置模块一栏列出建议先掌握的接口，不穷举传递依赖。04 只借用 05 的截断函数，06 可先略过仓库图部分，读完 07 再回看。
 
-| 编号 | 文档名 | 核心源码路径 | 代码规模参考 | 一句话核心职责 | 建议前置模块 | 当前状态 |
-| --- | --- | --- | --- | --- | --- | --- |
-| 01 | [01-cli-and-config.md](01-cli-and-config.md) | `pyproject.toml`、`src/harness/config.py`、`src/harness/__main__.py` | 约 815 行 | 定义包入口与配置契约，把命令参数转换为运行时组件。 | 无 | 已编写 |
-| 02 | [02-events.md](02-events.md) | `src/harness/events/` | 约 230 行 | 将结构化事件分发给订阅者并持久化为 JSONL 轨迹。 | 01 | 已编写 |
-| 03 | [03-llm-client.md](03-llm-client.md) | `src/harness/llm/` | 约 410 行 | 封装兼容网关、工具调用协议、密钥池与缓存 Token 计费。 | 01、02 | 已编写 |
-| 04 | [04-context.md](04-context.md) | `src/harness/context/` | 约 250 行 | 构造模型消息，维护全前缀缓存友好的历史，并在满足阈值与节流条件时压缩。 | 02、03 | 已编写 |
-| 05 | [05-runtime-and-pool.md](05-runtime-and-pool.md) | `src/harness/runtime/` | 约 1,960 行 | 统一工作区执行接口，管理本地和 Docker 执行、隧道健康与异步沙箱租约。 | 01 | 已编写 |
-| 06 | [06-tools-and-verification.md](06-tools-and-verification.md) | `src/harness/tools/` | 约 810 行 | 将工作区操作封装为结构化 ACI，并接入验证门禁。 | 02、05、07 | 已编写 |
-| 07 | [07-repomap.md](07-repomap.md) | `src/harness/repomap/` | 约 220 行 | 用 Python AST 或 Tree-sitter 加个性化 PageRank 生成预算内的仓库符号图。 | 05 | 已编写 |
-| 08 | [08-agent-and-explorer.md](08-agent-and-explorer.md) | `src/harness/agent/` | 约 630 行 | 驱动 ReAct 循环，处理预算和重复工具调用，并接入只读 Preflight Explorer。 | 02、03、04、05、06 | 已编写 |
-| 09 | [09-eval-and-selector.md](09-eval-and-selector.md) | `src/harness/eval/`、`scripts/` | 约 940 行模块及 4,320 行脚本 | 执行零泄露任务投影、候选补丁清洗、多路择优与批跑。 | 05、08 | 已编写 |
-| 10 | [10-mcp.md](10-mcp.md) | `src/harness/mcp/` | 约 1,280 行 | 实现 Stdio Client/Server，将本地工具导出并把外部工具桥接进注册表。 | 02、05、06 | 已编写 |
-| 11 | [11-ci-healer.md](11-ci-healer.md) | `src/harness/ci/` | 约 1,870 行 | 从 GitHub Actions 失败输入推进修复、验证和 Draft PR 发布，并在入口执行 Webhook 验签与护栏。 | 05、06、08 | 已编写 |
-| 12 | [12-dashboard-and-desktop.md](12-dashboard-and-desktop.md) | `src/harness/dashboard/`、`src/harness/desktop/`、`desktop/` | 约 5,350 行 Python 后端及看板、4,590 行 Electron 源码 | 读取评测轨迹生成看板与离线导出，并通过 Electron 提供交互式工作台。 | 02、08、09、10 | 已编写 |
+| 编号 | 讲义 | 核心源码路径 | 代码规模参考 | 一句话核心职责 | 建议前置模块 |
+| --- | --- | --- | --- | --- | --- |
+| 01 | [01 · 总入口与配置系统](01-cli-and-config.md) | `pyproject.toml`、`src/harness/config.py`、`src/harness/__main__.py` | 815 行 | 定义包入口与配置契约，把命令参数转换为运行时组件。 | 无 |
+| 02 | [02 · 事件流与可观测性](02-events.md) | `src/harness/events/` | 233 行 | 将结构化事件分发给订阅者并持久化为 JSONL 轨迹。 | 无 |
+| 03 | [03 · LLM 网关](03-llm-client.md) | `src/harness/llm/` | 407 行 | 封装兼容网关、工具调用协议、密钥池与缓存 Token 计费。 | 01、02 |
+| 04 | [04 · 上下文工程](04-context.md) | `src/harness/context/` | 250 行 | 构造模型消息，维护全前缀缓存友好的历史，并在满足阈值与节流条件时压缩。 | 01、02、03、05 |
+| 05 | [05 · 执行运行时与沙箱池](05-runtime-and-pool.md) | `src/harness/runtime/` | 1,964 行 | 统一工作区执行接口，管理本地和 Docker 执行、隧道健康与异步沙箱租约。 | 01 |
+| 06 | [06 · ACI 工具与验证门禁](06-tools-and-verification.md) | `src/harness/tools/` | 807 行 | 将工作区操作封装为结构化 ACI，并接入验证门禁。 | 02、05、07 |
+| 07 | [07 · RepoMap 仓库图](07-repomap.md) | `src/harness/repomap/` | 224 行 | 用 Python AST 或 Tree-sitter 加个性化 PageRank 生成预算内的仓库符号图。 | 05 |
+| 08 | [08 · ReAct 控制器与只读 Explorer](08-agent-and-explorer.md) | `src/harness/agent/` | 634 行 | 驱动 ReAct 循环，处理预算和重复工具调用，并接入只读 Explorer（preflight 或 tool）。 | 01、02、03、04、05、06 |
+| 09 | [09 · 评测与择优](09-eval-and-selector.md) | `src/harness/eval/`、`scripts/` | 940 行模块 + 4,322 行脚本 | 执行零泄露任务投影、候选补丁清洗、多路择优与批跑。 | 03、05、06、08 |
+| 10 | [10 · MCP 双向协议](10-mcp.md) | `src/harness/mcp/` | 1,275 行 | 实现 stdio Server 和支持 stdio、HTTP 的 Client，将本地工具导出并把外部工具桥接进注册表。 | 02、05、06、07 |
+| 11 | [11 · CI 自愈](11-ci-healer.md) | `src/harness/ci/` | 1,868 行 | Webhook 先验签去重，修复后依次检查补丁护栏、独立复验并按需创建 Draft PR。 | 02、03、05、06、08 |
+| 12 | [12 · 看板与桌面工作台](12-dashboard-and-desktop.md) | `src/harness/dashboard/`、`src/harness/desktop/`、`desktop/` | 3,632 行 Python + 1,714 行看板 HTML + 4,592 行 Electron | 读取评测轨迹生成看板与离线导出，并通过 Electron 提供交互式工作台。 | 02、05、06、08、09、10 |
+
+## 按学习目标选读
+
+- **只看核心 Agent 引擎**。沿 01 → 02 → 03 → 05 → 04 → 07 → 06 → 08 阅读。跟踪一次工具调用如何变成观察、进入历史、触发验证并结束循环。
+- **只看评测与优化**。先读 08 的运行结果与 06 的补丁解析，再读 09，最后读 12 的看板部分。用一组候选区分生成成本、独立门禁、官方通过率和事后 Oracle。分析缓存成本时补读 03、04。
+- **只看 CI、MCP 与桌面工程化**。从 05、06 的工作区和工具接口起步。外部工具接入走 07 → 10，失败自愈走 08 → 11，交互工作台走 02 → 08 → 10 → 12。只关心桌面路由时可直接从 12 的鉴权表和多工作区调用链开始。
 
 ## 与仓库其他文档配合阅读
 
@@ -77,12 +94,15 @@ flowchart TB
 | [工程化深度学习手册](../coding-agent-study-guide.md) | SWE-bench、ACI、上下文工程和 RepoMap 的行业背景是什么？ |
 | [架构与基准评测报告](../architecture-and-benchmark-report.md) | 系统设计和实验结果如何相互印证，消融、成本与性能数据怎样解释？ |
 | [面试实证库](../interview-prep-evidence.md) | 怎样把设计取舍讲成带源码定位、对照实验与数据依据的回答？ |
+| [MCP 配置指南](../mcp-guide.md) | 怎样区分本地工具导出与外部服务挂载？ |
+| [CI 演练准备](../week6-demo-setup.md) 与 [工作流示例](../ci-autofix-workflow-example.yml) | Webhook 和 Runner 各自负责哪些入口条件？ |
+| [桌面指南](../desktop-guide.md) | 怎样理解工作区信任、启动与配置？ |
 
 按这套课程读具体接口与调用顺序，遇到陌生概念时翻学习手册，遇到参数取舍时查学习笔记和基准报告，需要复述工程决策时用面试实证库核对论点。
 
 ## 建议学习方法
 
-1. **先看图。** 从 01 开始，先走通 `01 → 02 → 03 → 04` 的观测与模型链，再走 `05 → 07 → 06` 的执行与工具链，最后在 08 合流。按目标选读 09 至 12。
+1. **先看图。** 从 01 开始，先走通 `01 → 02 → 03 → 05 → 04` 的观测与模型链，再从 05 走到 `07 → 06` 的执行与工具链，最后在 08 合流。按目标选读 09 至 12。
 2. **读核心类型与流程。** 为每一讲记下输入、输出、资源的创建者与释放者。追一个具体值，例如 `--max-steps` 从解析到配置再到控制器的路径。
 3. **跑单测或只读命令验证。** 先预测输出、退出码和资源行为，再对照结果及断言。沿用每讲给出的本地验证入口。
 4. **做思考题。** 先用源码说清触发条件和边界，再展开参考思路。遇到反例时回到负责该行为的模块。

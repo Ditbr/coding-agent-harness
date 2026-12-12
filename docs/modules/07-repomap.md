@@ -3,14 +3,14 @@
 
 ## 1. 模块定位与学习目标
 
-`RepoMapper` 把一个 Python 仓库压缩成预算内的符号骨架，回答"哪些文件定义了哪些类和函数、它们彼此引用谁"。它不读函数体，不做语义分析，只给模型一张可负担的结构索引。上游是第 05 讲的 `SandboxRuntime`：`list_files()`、`read_file()` 和 `python_sources()` 提供全部输入。下游有四类消费者：CLI `repomap` 命令、`solve --with-repomap` 的静态注入、`solve --with-repomap-tool` 注册的 ACI 工具 `get_repo_map`，以及复用同一工具的只读 Explorer 和 MCP Server。[RepoMap 源码](../../src/harness/repomap/mapper.py) · [运行时接口](../../src/harness/runtime/base.py) · [工具装配](../../src/harness/tools/aci.py)
+`RepoMapper` 把一个 Python 仓库压缩成预算内的符号骨架，展示类与函数签名。排名路径读取并遍历函数体，用标识符估计文件之间的引用强度。边和权重只参与排序，输出中没有调用关系清单。上游是第 05 讲的 `SandboxRuntime`：`list_files()`、`read_file()` 和 `python_sources()` 提供全部输入。下游有五类消费者：CLI `repomap` 命令、`solve --with-repomap` 的静态注入、`solve --with-repomap-tool` 注册的 ACI 工具 `get_repo_map`，以及只读 Explorer 和独立装配工具的 MCP Server。[RepoMap 源码](../../src/harness/repomap/mapper.py) · [运行时接口](../../src/harness/runtime/base.py) · [工具装配](../../src/harness/tools/aci.py)
 
 建议前置为第 05 讲（运行时文件接口）；第 06 讲会用到本讲的 `get_repo_map` 契约。读完本讲，应能回答：
 
 - `build_map` 与 `build_ranked_map` 在符号内容、排序依据和截断粒度上各有什么不同？
-- `query` 和 `focus_files` 怎样进入个性化 PageRank，焦点文件为什么永远排在前面？
+- `query` 和 `focus_files` 怎样进入个性化 PageRank，为何优先尝试焦点文件仍可能看不到它？
 - 指纹缓存何时命中？为什么文件的 mtime 和大小被还原后仍能发现内容变化？
-- 静态 RepoMap 为什么在 Week 2 把 17/30 拖到 12/30，按需工具又怎样消除负收益？
+- 静态 RepoMap 为什么在 Week 2 把 17/30 拖到 12/30，按需工具的结果能否与它直接比较？
 
 ## 2. 文件地图
 
@@ -46,12 +46,12 @@
 | --- | --- | --- |
 | `__init__` | `runtime: SandboxRuntime` | 保存运行时，`_ranked_index` 初始为 `None`。 |
 | `build_map` | `focus_files=None, max_tokens=1500` | 标准库 AST 骨架，焦点文件优先、浅路径优先，整块截断。 |
-| `build_ranked_map` | `query="", focus_files=None, max_tokens=1500` | Tree-sitter + 个性化 PageRank；依赖缺失抛 `RuntimeError`。 |
+| `build_ranked_map` | `query="", focus_files=None, max_tokens=1500` | Tree-sitter + 个性化 PageRank；显式导入失败抛 `RuntimeError`。 |
 | `_get_ranked_index` | `parser: Parser, graph: nx.DiGraph` | 指纹缓存与图重建，返回 `_RankedIndex`。 |
 | `_index_python` | `root: Node`（静态方法） | 单文件 Tree-sitter 遍历，返回 `(symbols, references)`。 |
 | `_extract_python_skeleton` | `rel_path: str` | 单文件 AST 骨架，读取或解析失败返回 `""`。 |
 
-输入契约来自运行时：基类 `python_sources()` 遍历 `list_files(".")` 筛选 `.py`，跳过 `OSError` 和 `UnicodeError`；`DockerSandboxRuntime` 覆盖此方法，用一次容器内脚本按 `git ls-files` 批读已跟踪的 Python 源码，避免逐文件往返。因此 Docker 路径只索引已跟踪文件，本地路径索引遍历可见的全部 `.py`。[基类实现](../../src/harness/runtime/base.py) · [Docker 批读](../../src/harness/runtime/docker.py)
+输入契约来自运行时：基类 `python_sources()` 遍历 `list_files(".")` 筛选 `.py`，跳过 `OSError` 和 `UnicodeError`；`DockerSandboxRuntime` 覆盖此方法，用一次容器内脚本按 `git ls-files` 批读已跟踪的 Python 源码，避免逐文件往返。Docker 排名路径用 120 秒、`full_output=True` 执行脚本，读取索引所列路径的当前工作树内容，要求解析后仍在根目录内、为普通文件且大小不超过 1 MiB。未跟踪的新文件不可见，已跟踪文件的未暂存编辑可见。脚本非零退出会抛 `RuntimeError`。本地排名没有这层 Git 与大小过滤。两端的 `build_map()` 都走 `list_files()` 和逐文件读取，回退时可见文件集也可能改变。[基类实现](../../src/harness/runtime/base.py) · [Docker 批读](../../src/harness/runtime/docker.py)
 
 ## 4. 核心流程精讲
 
@@ -65,7 +65,7 @@ flowchart TB
     scan["遍历 runtime.python_sources()，逐文件计算 SHA-256 指纹"]
     hit{"与缓存逐位置比对：路径与指纹全同且无剩余旧文件？"}
     reuse["直接复用缓存的 _RankedIndex"]
-    parse["_index_python 解析新增或变更文件，未变文件复用旧索引"]
+    parse["_index_python 解析位置、路径或指纹不匹配的文件，其余复用"]
     graph["重建 definitions 与 owners，按名称引用写入加权边"]
     empty{"definitions 为空？"}
     nosym["返回 (No Python symbols indexed in repository.)"]
@@ -86,7 +86,7 @@ flowchart TB
 
 AST 路径没有图也没有排名：`build_map()` 对排序后的文件逐个调用 `_extract_python_skeleton()`，把 `f"{rel_path}:\n{skeleton}\n"` 作为整块装入预算，第一块装不下就 `break`。两条路径的预算都是 `max_tokens * 4` 字符的粗估，不是真实分词。
 
-对同一个 `src/harness/repomap` 目录、同样 `--max-tokens 200`，两条路径的实际输出如下。AST 版没有行号，参数由 `ast.unparse()` 重建（默认值等号两侧无空格）；排名版保留源码原始参数文本，签名带一基行号和类前缀，且单文件份额截断了后面的长签名。
+对同一个 `src/harness/repomap` 目录、同样 `--max-tokens 200`，两条路径的实际输出如下。AST 版没有行号，参数由 `ast.unparse()` 重建（默认值等号两侧无空格）；排名版将源码参数文本中的连续空白折成单空格，签名带一基行号和类前缀，且单文件份额截断了后面的长签名。
 
 ```text
 # --ast-only
@@ -110,13 +110,13 @@ mapper.py:
 42: def RepoMapper.build_map(self, focus_files: list[str] | None = None, max_tokens: int = 1500)
 ```
 
-## 5. 关键实现细节逐条剖析
+## 5. 关键实现细节
 
 ### `build_map`：stdlib AST 骨架
 
 1. 文件排序键是 `(0 if f in focus else 1, f.count("/"), f)`：焦点文件最前，其余按路径深度（`/` 计数）再按字典序。浅层模块通常更接近包入口。
 2. `_extract_python_skeleton()` 用 `ast.parse()` 解析 `runtime.read_file()` 的文本，捕获 `(OSError, UnicodeDecodeError, SyntaxError)` 返回空串。只遍历 `tree.body` 顶层：`ClassDef` 输出 `│ class {name}:` 及其直接方法，顶层 `FunctionDef` / `AsyncFunctionDef` 输出 `│ def name(args)` 或 `│ async def name(args)`，参数用 `ast.unparse()` 还原。嵌套函数、赋值和常量不可见，也没有行号。
-3. 截断是整块粒度：`used_chars + len(block) > max_chars` 时 `break` 而非跳过。一个超限的大文件会挡住后面所有文件。没有任何符号时返回 `"(No Python symbols indexed in repository.)"`。[AST 路径源码](../../src/harness/repomap/mapper.py)
+3. 截断是整块粒度：`used_chars + len(block) > max_chars` 时 `break` 而非跳过。一个超限的大文件会挡住后面所有文件。未装入任何块（包括首块超限）时返回 `"(No Python symbols indexed in repository.)"`。计数未包含块间 `join` 额外插入的换行，末尾再 `strip()`，故多块输出可能略超粗估。[AST 路径源码](../../src/harness/repomap/mapper.py)
 
 ### `build_ranked_map`：个性化与预算
 
@@ -129,19 +129,22 @@ mapper.py:
    ranked = sorted(definitions, key=lambda path: (path not in focus, -scores[path], path))
    ```
 
-   基础分 `1` 保证无命中文件仍参与排名；焦点加 `30` 只是提高先验，真正让焦点文件无条件置顶的是排序键首项 `path not in focus`。PageRank 分数只决定焦点组与非焦点组各自的内部顺序。
+   正则至少匹配两个字符，重复查询词只算一次，符号按未限定短名参与求交。基础分 `1` 保证无命中文件仍参与排名；焦点加 `30` 只是提高先验，真正让焦点文件无条件置顶的是排序键首项 `path not in focus`。PageRank 分数只决定焦点组与非焦点组各自的内部顺序。
 3. **两级预算。** `remaining = max_tokens * 4`；`remaining < index.minimum_block` 时整体停止。单文件上限 `section_cap = min(remaining, max(240, max_tokens * 4 // 4))`，即 `min(remaining, max(240, max_tokens))`：小预算下每文件至少尝试 240 字符的份额，大预算下单文件不超过 `max_tokens` 字符。`budget = section_cap - len(header) - 1`，非正则跳过该文件。
 4. **签名级贪心。** 文件内符号按 `symbol[0].lower() not in words` 稳定排序，查询命中的符号在前。每条签名满足 `len(signature) + 1 <= budget` 才装入，装不下是跳过而不是停止，后面更短的签名仍有机会。`remaining -= section_cap - budget` 扣的是实际消耗。全部装不下时返回 `"(No Python symbols fit the repository map budget.)"`。[排名路径源码](../../src/harness/repomap/mapper.py)
+
+无输入文件时 `definitions` 为空，直接返回未索引提示。只有常量的文件仍有字典键和图节点，可能贡献出边，但空签名列表不会输出文件头。若所有文件均如此，最终走预算不足提示。两种固定提示都不再按预算截短。显式导入的异常转换只覆盖开头三个 import，PageRank 内部加载 SciPy 等阶段的异常可能原样传播。
 
 ### `_get_ranked_index`：引用图与指纹缓存
 
 - **逐位置比对。** 缓存的 `files` 做成迭代器，与本次 `python_sources()` 产出按位置对齐：`old.path == path` 且指纹相同才复用旧 `_PythonFileIndex`。指纹是内容哈希，与 mtime、大小无关。全部未变且旧列表无剩余元素时直接返回缓存；否则重建图。尾部删除文件不会触发重新解析，只重建图；在列表前部插入文件会让后续位置全部错位、全部重解析。
-- **名称级引用图。** `owners` 把符号名映射到定义它的文件集合。对每个文件的每个引用名：`target_count = len(targets) - (source in targets)`，仅当 `0 < target_count <= 8` 时建边，权重 `min(count, 4) / target_count` 累加到各目标，排除自引用。同名定义超过 8 个文件的名字（典型如常见方法名）不建边，避免 hub 噪声；引用次数封顶 4，防止单文件刷权重。
+- **名称级引用图。** `owners` 把符号名映射到定义它的文件集合。对每个文件的每个引用名：`target_count = len(targets) - (source in targets)`，仅当 `0 < target_count <= 8` 时建边，权重 `min(count, 4) / target_count` 累加到各目标，排除自引用。`owners` 用区分大小写的短名和文件集合，同一文件重复定义只算一个目标。假设 9 个文件都定义 `helper`，其中一个文件又引用它 6 次，则排除自身后有 8 个目标，每条边贡献 `4 / 8 = 0.5`。第 10 个只引用它的文件面对 9 个外部定义，贡献为零。若另一名字也指向同一目标，贡献相加写进一条有向边。
+- **复用范围。** 改 query、焦点或预算不使索引失效，每次仍读取源码、计算指纹并重新排名（有文件时）。即使仅交换两个路径，也会重解析这两个位置。旧列表有尾项时，即使 `changed=False` 也重建整图，避免保留消失的节点或过期的分母。缓存测试中冷查、换词、同大小同时间戳编辑、尾增、尾删的累计解析次数分别为 `2 → 2 → 3 → 4 → 4`。
 - **`minimum_block`** 取全仓 `len(path) + len(signature) + 3` 的最小值（`+3` 对应头行冒号与两个换行），作为"还值得尝试下一个文件"的下界。[缓存与建图源码](../../src/harness/repomap/mapper.py)
 
 ### `_index_python`：Tree-sitter 遍历
 
-1. 显式栈 DFS，栈元素是 `(node, scopes)`。遇到 `class_definition` / `function_definition` 时取 `child_by_field_name("name")`；只有 `len(scopes) < 2` 才记录符号，即模块级函数、类及其直接方法，函数内嵌套定义不输出。签名格式为 `f"{node.start_point.row + 1}: {kind} {'.'.join((*scopes, name))}{args}"`，行号一基，参数文本做空白归一。无论是否记录，作用域都会下压，保证方法名带类前缀。
+1. 显式栈 DFS，栈元素是 `(node, scopes)`。遇到 `class_definition` / `function_definition` 时取 `child_by_field_name("name")`；只有 `len(scopes) < 2` 才记录符号，限制的是外层类与函数的总层数。顶层 `outer` 内直接定义的 `inner` 会显示为 `outer.inner`，嵌套类也同理。方法内的局部函数已有类和方法两层，不再展示或进入 `owners`，但仍遍历其函数体并累计引用。签名格式为 `f"{node.start_point.row + 1}: {kind} {'.'.join((*scopes, name))}{args}"`，行号一基，参数文本做空白归一。异步函数也标作 `def`，类不带基类列表，返回注解不展示。无论是否记录，作用域都会下压，保证方法名带类前缀。
 2. `identifier` 节点计入 `references` 后不再下钻；定义处的 `name_node` 被排除在子节点遍历外，不算引用。这是纯名称计数：参数、局部变量、属性名都会计入，没有 import 解析。
 3. 宽节点优化：`named_child_count > 16` 时用 `node.named_children` 迭代器逆序入栈，否则用索引式 `named_child(i)` 逆序遍历。索引查找在很宽的节点上会扫描大量兄弟节点，迭代器路径避免这一开销。[遍历源码](../../src/harness/repomap/mapper.py)
 
@@ -184,10 +187,10 @@ macOS、Python 3.12.16，种子 42 生成 10,000 个合成 Python 文件，基�
 ## 7. 关键设计取舍与常见坑
 
 - **预算是字符粗估，两条路径截断粒度不同。** `max_tokens * 4` 不接分词器。AST 路径整块 `break`，一个大文件可饿死后续文件；排名路径按文件份额加签名贪心，装不下的签名被跳过而非终止。比较两种输出时不要假设覆盖同样的文件集合。
-- **引用图是名称级启发式。** 没有 import 解析和类型分析，`self`、`result` 这类常见标识符也会计入引用，靠 `target_count` 摊薄和 `<= 8` 门槛抑制噪声。同名定义超过 8 个文件的符号完全不建边——排查高频方法名时，地图不会给出调用者线索，仍需 `search_code`。
+- **引用图是名称级启发式。** 没有 import 解析和类型分析，`self`、`result` 这类常见标识符也会计入引用，靠 `target_count` 摊薄和 `<= 8` 门槛抑制噪声。只有外部定义文件数在 1–8 之间才有贡献。排查具体调用者仍需 `search_code`。
 - **缓存按位置对齐，且属于实例。** 列表前部插入文件会让其后所有文件重解析；缓存只活在单个 `RepoMapper` 实例里。CLI 每次命令新建实例，ACI 闭包在一次运行内共享同一个 mapper，`get_repo_map` 的多次调用才能吃到热路径收益。
 - **回退策略不对称。** CLI 与 MCP 服务端捕获异常回退 AST；ACI 的 `get_repo_map` 不回退，未安装 `repomap` 扩展时模型收到的是错误观察。给 Agent 配 `--with-repomap-tool` 前应确认扩展已安装。
-- **query 匹配是整词、小写、不拆驼峰。** `[A-Za-z_]\w+` 提取的查询词与完整标识符求交集，`RepoMap` 不会被拆成 `repo` 和 `map`。查询 `build_ranked_map` 能命中，查询 "ranked map" 不能。焦点文件则不受分数影响，永远置顶。
+- **query 匹配是整词、小写、不拆驼峰。** `[A-Za-z_]\w+` 提取的查询词与完整标识符求交集，`RepoMap` 不会被拆成 `repo` 和 `map`。查询 `build_ranked_map` 能命中，查询 "ranked map" 不能。焦点组优先尝试，组内仍按分数和路径排序，预算不足时也可能没有输出。
 - **地图只给结构，不给实现。** 两条路径都不输出函数体；AST 版连行号都没有，排名版行号来自 Tree-sitter 的 `start_point.row + 1`。模型拿到骨架后仍须 `view_file` 读取实现，这也是工具描述把地图定位成"编辑前枚举兄弟类与调用者"的原因。
 - **输入边界与零泄露。** mapper 只经运行时读工作区源码，query 来自公开任务文本或模型参数，不接触评测字段。第 09 讲的 `AgentTask` 投影保证传入 `repo_map_query` 的任务文本本身不含评分材料。[ACI 工具](../../src/harness/tools/aci.py) · [FIX-017](../../fix.md#fix-017)
 
@@ -197,18 +200,35 @@ macOS、Python 3.12.16，种子 42 生成 10,000 个合成 Python 文件，基�
 | --- | --- | --- |
 | 1 | [mapper.py](../../src/harness/repomap/mapper.py) 的 `build_map()` → `_extract_python_skeleton()` | 排序键和整块截断怎样决定哪些文件进入输出？ |
 | 2 | `build_ranked_map()` → `_get_ranked_index()` → `_index_python()` | 先验、排序键、两级预算各在哪一步生效？缓存命中需要满足什么？ |
-| 3 | [aci.py](../../src/harness/tools/aci.py) 的 `get_repo_map` 闭包 → [controller.py](../../src/harness/agent/controller.py) 的系统提示词追加 → [__main__.py](../../src/harness/__main__.py) 的 `_run_repomap()` 与 `solve` 装配 | 同一 mapper 的四个入口在 query、预算和回退上有什么差异？ |
+| 3 | [aci.py](../../src/harness/tools/aci.py) 的 `get_repo_map` 闭包 → [controller.py](../../src/harness/agent/controller.py) 的系统提示词追加 → [__main__.py](../../src/harness/__main__.py) 的 `_run_repomap()` 与 `solve` 装配 | 各个入口在 query、预算和回退上有什么差异？ |
 | 4 | [test_performance_optimizations.py](../../tests/test_performance_optimizations.py) 的缓存测试 → [test_fix_regressions.py](../../tests/test_fix_regressions.py) 的 `test_ranked_map_follows_symbol_references` | 重解析计数、预算上限和观察内容分别有哪些可观察断言？ |
 
-从仓库根目录执行。第一条走排名路径，需要已安装 `repomap` 扩展；后两条在 pytest 临时目录中构造合成仓库，无需模型凭据、Git 提交、Docker 或网络服务。
+从仓库根目录执行。前两条分别走 AST 和排名路径，后者需要已安装 `repomap` 扩展。内存实验核对嵌套定义和外部目标数，两条 pytest 命令在临时目录中构造合成仓库，无需模型凭据、Git 提交、Docker 或网络服务。
 
 ```bash
+.venv/bin/python -B -m harness repomap --repo src/harness/repomap --ast-only --max-tokens 200
 .venv/bin/python -B -m harness repomap --repo src/harness/repomap --query "pagerank budget" --focus mapper.py --max-tokens 200
+.venv/bin/python -B - <<'PY'
+from unittest.mock import Mock
+from harness.repomap.mapper import RepoMapper
+
+sources = {f"{i}.py": "def helper(): pass\n" for i in range(9)}
+sources["0.py"] += "def outer():\n    def inner():\n        def deep():\n" + "            helper()\n" * 6
+sources["other.py"] = "helper()\n"
+mapper = RepoMapper(Mock(python_sources=sources.items))
+result = mapper.build_ranked_map()
+assert "outer.inner()" in result and "deep" not in result
+graph = mapper._ranked_index.graph
+assert len(graph["0.py"]) == 8 and "0.py" not in graph["0.py"]
+assert graph["0.py"]["1.py"]["weight"] == 0.5
+assert not graph["other.py"]
+print("RepoMap checks passed")
+PY
 .venv/bin/python -B -m pytest -p no:cacheprovider tests/test_performance_optimizations.py -q -k ranked_map
 .venv/bin/python -B -m pytest -p no:cacheprovider tests/test_fix_regressions.py -q -k test_ranked_map_follows_symbol_references
 ```
 
-第一条观察 `mapper.py` 置顶、签名带行号；`--max-tokens 200` 时单文件份额为 `min(800, max(240, 200)) = 240` 字符，长签名被跳过。第二条验证指纹缓存：未变文件不重解析、还原 mtime 后仍发现编辑、尾部删除只重建图，1 项通过。第三条验证引用跟随排名（`logic.py` 排在 `unrelated.py` 前）、`max_tokens=32` 时输出不超过 128 字符，以及 `get_repo_map` 观察以 `logic.py:` 开头，1 项通过。
+第二条观察 `mapper.py` 置顶、签名带行号；`--max-tokens 200` 时单文件份额为 `min(800, max(240, 200)) = 240` 字符，长签名被跳过。首条 pytest 命令验证指纹缓存：未变文件不重解析、还原 mtime 后仍发现编辑、尾部删除只重建图，1 项通过。末条验证引用跟随排名（`logic.py` 排在 `unrelated.py` 前）、`max_tokens=32` 时输出不超过 128 字符，以及 `get_repo_map` 观察以 `logic.py:` 开头，1 项通过。
 
 ## 9. 思考题
 

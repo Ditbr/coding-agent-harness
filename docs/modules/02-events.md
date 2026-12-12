@@ -1,10 +1,9 @@
 # 02 · 事件流与可观测性
-
 [返回模块化学习导航](README.md)
 
 ## 1. 模块定位与学习目标
 
-事件流是一次 Agent 运行的唯一事实来源。`AgentController` 把每次模型响应、工具动作、工具观察、压缩与错误都封装成 `Event` 发布到 `EventStream`；订阅者各自决定如何消费：`JsonlTrajectoryLogger` 逐行落盘成 JSONL 轨迹，桌面服务把事件脱敏后推进 job 状态，CI 自愈在落盘前先替换密钥。看板不参与运行，它事后解析同一份 JSONL 重建逐步时间线。[事件 Schema](../../src/harness/events/schema.py) · [事件流与日志器](../../src/harness/events/stream.py)
+`EventStream` 记录控制器主动发布的事件。`AgentController` 把主循环模型响应、工具动作、工具观察、压缩结果与部分错误都封装成 `Event` 发布到 `EventStream`；订阅者各自决定如何消费：`JsonlTrajectoryLogger` 逐行落盘成 JSONL 轨迹，桌面服务把事件脱敏后推进 job 状态，CI 自愈在落盘前先替换密钥。看板不参与运行，它事后解析同一份 JSONL 重建逐步时间线。[事件 Schema](../../src/harness/events/schema.py) · [事件流与日志器](../../src/harness/events/stream.py)
 
 上游是 01 讲的配置系统（`trajectories_dir` 决定轨迹落点），同层的 `TokenUsage` 与 `ToolCallRequest` 被 03 讲的 LLM 客户端直接复用；下游是 08 讲控制器（事件生产者）和 12 讲看板（事件消费者）。读完本讲，应能回答：13 种事件类型各在什么时机发布、`publish()` 的分发语义是什么、JSONL 为什么写完一行立刻可读、文件被轮转或删除后日志器如何自愈、看板怎样把一条扁平事件流还原成主时间线与 Explorer 子时间线。
 
@@ -14,11 +13,11 @@
 | --- | --- | --- | --- |
 | [`src/harness/events/schema.py`](../../src/harness/events/schema.py) | 103 | `EventType`、`TokenUsage`、`ToolCallRequest`、`Action`、`Observation`、`Event`、`utc_now_iso()` | 定义事件与载荷的类型契约及 JSON 序列化。 |
 | [`src/harness/events/stream.py`](../../src/harness/events/stream.py) | 108 | `EventSubscriber`、`EventStream`、`JsonlTrajectoryLogger` | 追加式发布订阅，以及带文件身份检测的 JSONL 持久化。 |
-| [`src/harness/events/__init__.py`](../../src/harness/events/__init__.py) | 22 | `__all__` 重导出 | 对外暴露 8 个符号，调用方统一从 `harness.events` 导入。 |
+| [`src/harness/events/__init__.py`](../../src/harness/events/__init__.py) | 22 | `__all__` 重导出 | 对外暴露 8 个符号，调用方可从 `harness.events` 导入。 |
 | [`tests/test_context_and_events.py`](../../tests/test_context_and_events.py) | 175 | `test_event_stream_and_jsonl_persistence` 等 | 验证发布→落盘→读回闭环与 usage 字段保真。 |
 | [`tests/test_performance_optimizations.py`](../../tests/test_performance_optimizations.py) | 237 | `test_trajectory_reuses_append_handle_and_is_immediately_visible`、`test_trajectory_follows_path_replacement_and_recreation` | 验证句柄复用、行级可见性与文件替换自愈。 |
 
-整个包约 230 行，零第三方依赖，只用标准库 `json`、`threading`、`pathlib` 与 `dataclasses`。
+整个包约 230 行，零第三方依赖，序列化、文件身份检测与同步均由标准库完成。
 
 ## 3. 核心数据结构与接口契约
 
@@ -29,12 +28,12 @@
 | 分组 | 成员（值） | 发布时机 |
 | --- | --- | --- |
 | 主循环 | `TASK_STARTED`（`task_started`） | `run()` 入口，`step=0`，载荷含 `task_preview`（任务文本前 300 字符）。 |
-| 主循环 | `LLM_RESPONSE`（`llm_response`） | 每次模型响应后，载荷含 `content`、`tool_calls`、`finish_reason`，`usage` 挂在事件上。 |
-| 主循环 | `ACTION`（`action`） | 每个工具调用执行前，载荷是 `Action.to_dict()`。 |
-| 主循环 | `OBSERVATION`（`observation`） | 每个工具结果产生后，载荷是 `Observation.to_dict()`。 |
+| 主循环 | `LLM_RESPONSE`（`llm_response`） | 主循环 `chat()` 成功且上下文回放完成后，载荷含 `content`、`tool_calls`、`finish_reason`，`usage` 挂在事件上。 |
+| 主循环 | `ACTION`（`action`） | 主循环处理调用前，可能尚未通过护栏，载荷是 `Action.to_dict()`。 |
+| 主循环 | `OBSERVATION`（`observation`） | 普通结果或参数拒绝后，载荷是 `Observation.to_dict()`。 |
 | 主循环 | `COMPACTION`（`compaction`） | 语义压缩成功，载荷含 `summary`、`estimated_tokens_before`、`estimated_tokens_after`。 |
-| 主循环 | `CHECKPOINT`（`checkpoint`） | 检查点事件，由工具层发布，看板将其并入 actions 展示。 |
-| 主循环 | `TASK_FINISHED`（`task_finished`） | 运行收尾，载荷含 `status`、`summary`、`patch_chars`。 |
+| 主循环 | `CHECKPOINT`（`checkpoint`） | 枚举预留，看板可读并归入 actions。当前 `src/harness` 没有该类型的发布点，CLI 的 `rt.checkpoint()` 也不会生成此事件。 |
+| 主循环 | `TASK_FINISHED`（`task_finished`） | 正常走到 `git_diff()` 之后，载荷含 `status`、`summary`、`patch_chars`。 |
 | 主循环 | `ERROR`（`error`） | 循环护栏、空响应/截断纠偏、finish 门禁拒绝、压缩推迟（`phase="compaction"`）等。 |
 | Explorer | `EXPLORER_STARTED` / `EXPLORER_LLM_RESPONSE` / `EXPLORER_ACTION` / `EXPLORER_OBSERVATION` / `EXPLORER_FINISHED` | 只读子流程的对应阶段，载荷额外带 `parent_call_id`、`explorer_step`、`mode`。 |
 
@@ -69,43 +68,30 @@
 | `logger(event)` | 加 `RLock`，检测文件身份，必要时重开，然后写入一行 JSON。 |
 | `logger.close()` | 释放句柄并清空身份记录；下一个事件会重新打开**当前路径**。 |
 | `with logger:` / `__del__` | 上下文退出或析构时兜底 `close()`。 |
-| `JsonlTrajectoryLogger.load(path)`（静态） | 逐行 `strip()`，跳过空行，`json.loads` 成 `list[dict]`。 |
+| `JsonlTrajectoryLogger.load(path)`（静态） | 逐行 `strip()`，跳过空行并收集 `json.loads` 结果。类型注解为 `list[dict[str, Any]]`，运行时不校验对象形状，坏行会中断。 |
 
 ## 4. 核心流程精讲
 
 ```mermaid
 flowchart TB
-    controller["AgentController.run 逐步发布 Event"]
-    stream["EventStream.publish：先追加内存列表，再按序同步回调"]
-    logger["JsonlTrajectoryLogger.__call__"]
-    lock["获取 RLock"]
-    identity{"已持有句柄？stat 当前路径的 (st_dev, st_ino) 与记录一致？"}
-    reopen["close 旧句柄，按当前路径重新 open('a', buffering=1)"]
-    regular{"fstat 是普通文件？"}
-    once["非常规文件：with 一次性写入后返回，不缓存句柄"]
-    write["写入 json.dumps(event.to_dict(), ensure_ascii=False) + 换行"]
-    file[("trajectories/{instance_id}.jsonl")]
-    desktop["桌面订阅者：脱敏、累计 usage、推进 job 状态"]
-    healer["CI 订阅者：先 _redact(payload, secrets) 再落盘"]
-    loader["看板 parse_trajectory_file：按 step 聚合主时间线"]
-    explorer["parent_call_id 路由出 Explorer 子时间线"]
-
-    controller --> stream
-    stream --> logger
-    stream --> desktop
-    stream --> healer
-    logger --> lock --> identity
-    identity -->|"不一致或文件消失"| reopen --> regular
-    identity -->|"一致"| write
-    identity -->|"无句柄"| regular
-    regular -->|"是"| write
-    regular -->|"否"| once
-    write --> file
+    controller["AgentController.run"] --> stream["publish 先追加事件，再按序同步调用订阅者"]
+    stream -->|"CLI 或批跑"| logger["JsonlTrajectoryLogger 先序列化一行"]
+    stream -->|"桌面普通事件"| desktop["脱敏并更新 job"] --> logger
+    stream -->|"CI 配置了输出目录"| healer["替换敏感载荷"] --> logger
+    logger --> lock["获取 RLock"] --> cached{"有缓存句柄？"}
+    cached -->|"有"| identity{"当前路径与句柄身份一致？"}
+    identity -->|"否或路径消失"| release["close 旧句柄"] --> opened["追加打开，再 fstat"]
+    cached -->|"无"| opened
+    opened --> regular{"普通文件？"}
+    regular -->|"是"| save["缓存句柄与身份"] --> write["写入一行"]
+    identity -->|"是"| write
+    regular -->|"否"| once["写一行后关闭"]
+    write --> file["JSONL 轨迹"]
     once --> file
-    file -.->|"运行结束后离线读取"| loader --> explorer
+    file -.-> loader["看板按 step 与 parent_call_id 还原时间线"]
 ```
 
-分发是**同步、无隔离**的：`publish()` 里没有 try/except，订阅者抛异常会沿调用栈传回控制器。这是有意的设计——落盘失败应当让运行显式失败，而不是静默丢轨迹；需要容错的消费方（桌面、CI）在自己的回调里包裹异常处理。[事件流源码](../../src/harness/events/stream.py) · [桌面服务](../../src/harness/desktop/service.py)
+`publish()` 直接遍历订阅列表。若第二个回调抛错，内存仍有这条事件，第一个回调的副作用保留，第三个回调不会执行。重复发布会再次追加。`events` 只冻结列表成员，`Event.to_dict()` 也直接引用 `payload`，原地修改会影响后续回调与内存快照，已序列化的行不会随之改变。`RLock` 只保护单个日志器的句柄操作，事件流本身没有并发排序保证。[事件流源码](../../src/harness/events/stream.py)
 
 ## 5. 关键实现细节逐条剖析
 
@@ -139,35 +125,49 @@ if self._file is None:
 持有句柄期间，每个事件都先 `self.output_path.stat()`，比较 `(st_dev, st_ino)` 与打开时 `fstat` 记录的身份。三种情形：
 
 - **路径被 rename 轮转**：旧句柄仍指向旧 inode，stat 得到新 inode（或 `FileNotFoundError`），身份不一致 → `close()` 旧句柄，重开当前路径。旧文件保留已写内容，新事件进入新文件。
-- **路径被删除后重建**：`FileNotFoundError` 使 `identity = None`，同样触发重开。
-- **路径被删除且未重建**：重开时追加模式会重新创建文件。
+- **路径已重建**时，`stat()` 通常成功，比较新旧文件身份决定是否重开。原地截断若身份不变，则沿用追加句柄。
+- **路径仍缺失**时，`FileNotFoundError` 使 `identity = None`，关闭后以追加模式重建文件。父目录只在构造时创建，目录也丢失时重开可能失败。
 
-`test_trajectory_follows_path_replacement_and_recreation` 依次验证 rename、覆盖写、unlink 三种操作后事件都落在正确的文件里。身份检测的代价是每事件一次 `stat()`，换来的是无需外部协调的轮转安全。[日志器源码](../../src/harness/events/stream.py) · [性能测试](../../tests/test_performance_optimizations.py)
+`test_trajectory_follows_path_replacement_and_recreation` 覆盖改名后在原路径创建新文件，再删除该文件的情形。检查与写入之间仍有时间差，恰在此期间发生轮转时，本行可能仍写入旧文件。[性能测试](../../tests/test_performance_optimizations.py)
 
 ### 5.3 非常规文件的防御分支
 
-`fstat` 后用 `stat.S_ISREG` 判断：若路径指向 FIFO、设备文件等非常规对象，就用 `with file:` 一次性写入并返回，**不缓存句柄**——避免长期持有特殊文件句柄带来的阻塞或语义问题。打开后任何 `BaseException` 都会先 `file.close()` 再上抛，不泄漏句柄。
+`json.dumps(..., ensure_ascii=False)` 在锁外执行，载荷无法编码时还没有尝试打开轨迹。打开后若 `fstat` 失败或非常规文件的一次性写入失败，`except BaseException` 会关闭新句柄并上抛。非常规文件成功写完也立即关闭，打开 FIFO 本身仍可能阻塞。普通文件的 `self._file.write(line)` 在这段保护之外，写失败会向上传播，缓存句柄不会自动清空。`close()` 在锁内先清空引用与身份再关闭，可重复调用，订阅关系仍在。
 
 ### 5.4 控制器如何生产事件
 
-`AgentController.run()` 的事件序列是固定的骨架：`TASK_STARTED`（step 0）→ 每步 `LLM_RESPONSE`（带 usage）→ 每个调用 `ACTION` → 每个结果 `OBSERVATION` → 终态 `TASK_FINISHED`。分支路径全部走 `ERROR`：连续重复工具调用触发循环护栏、`finish_reason="length"` 或空响应的纠偏、finish 验证门禁拒绝、压缩推迟。压缩成功则发 `COMPACTION`，`usage` 记录摘要请求本身的开销。[控制器源码](../../src/harness/agent/controller.py)
+主循环的 `LLM_RESPONSE` 只含文本、解析后的调用列表与结束原因，另带 `usage`。控制器不会把 `raw_message` 中的 `reasoning_content` 一并发布。追踪一条调用时要同时看 `call_id`、事件类型和观察状态。
+
+| 分支 | 可见事件 |
+| --- | --- |
+| 普通串行 / 并行只读 | 串行通常按 `ACTION → OBSERVATION` 交替。多调用均为已注册的 `READ_TOOLS`、无解析错误且整批不触发重复护栏时才并行，最多 8 个工作线程。先发布多条 `ACTION`，再按调用顺序记录结果。 |
+| 调用参数含 `__parse_error__` | 跳过真实工具执行，生成 `OBSERVATION(status="error")`。显式 `finish` 被拒也可表现为错误观察。 |
+| 重复调用护栏 | 合成错误观察写回上下文，流里发 `ERROR`，该调用没有普通 `OBSERVATION`。无调用时的隐式 `finish` 检查被拒也发 `ERROR`。 |
+| 压缩 / 预算 | 摘要调用只发 `COMPACTION` 或带 `phase="compaction"` 的 `ERROR`，有响应才有对应 usage。累计费用达上限可直接转 `budget_exceeded`，无需 `ERROR`。 |
+| 异常退出 | `TASK_FINISHED` 位于循环后的正常路径。模型、订阅者或最终差异读取抛出未处理异常时，轨迹可能缺尾。 |
 
 Explorer 子流程不直接持有 `EventStream`，而是通过控制器注入的 `record_exploration` 回调发布：回调把子流程 usage 累加进主运行总量，并在载荷上补 `parent_call_id`、`explorer_step`、`mode` 三个路由字段。Preflight 模式的 `parent_call_id` 是常量 `"explorer-preflight"`，tool 模式则是触发它的那次 `explore_codebase` 调用 ID。[控制器源码](../../src/harness/agent/controller.py) · [Explorer](../../src/harness/agent/explorer.py)
 
-### 5.5 三类装配入口的订阅方式
+### 5.5 四类装配入口的订阅方式
 
 | 入口 | 订阅与落盘 |
 | --- | --- |
 | `coding-harness solve` | `stream.subscribe(JsonlTrajectoryLogger(trajectories_dir / f"{attempt_id}.jsonl"))`，Best-of-K 每轮独立文件。[入口源码](../../src/harness/__main__.py) |
-| 批跑脚本 | `run_instance()` 内同样订阅日志器，输出到 `output / trajectory`；外层用 `llm.bind_key()` 保持任务级密钥亲和。[批跑入口](../../scripts/run_agent_batch.py) |
-| 桌面服务 | 订阅自定义 `record()`：先经 `job.redactor` 脱敏载荷，累计 usage 到 job，错误进 `job.errors`，`job.events` 上限 `_JOB_EVENT_LIMIT = 2000`（超出丢弃最旧并计 `discarded_events`）；`TASK_FINISHED` 被刻意推迟到资源清理后发布；清洗后的事件再交给 `JsonlTrajectoryLogger` 落盘到 `trajectories_dir / "desktop" / f"{job.id}.jsonl"`。[桌面服务](../../src/harness/desktop/service.py) |
-| CI 自愈 | 订阅 `log_event()`：`logger(replace(event, payload=_redact(event.payload, secrets)))`，落盘前先替换密钥等敏感值，轨迹路径写进 `report.artifacts["trajectory"]`。[Healer](../../src/harness/ci/healer.py) |
+| 批跑脚本 | `run_instance()` 内同样订阅日志器，输出到 `output/trajectories/{instance_id}.jsonl`，同名文件已存在时追加 8 位 UUID 后缀；外层用 `llm.bind_key()` 保持任务级密钥亲和。[批跑入口](../../scripts/run_agent_batch.py) |
+| 桌面服务 | 订阅自定义 `record()`：先经 `job.redactor` 脱敏载荷，累计 usage 到 job，`ERROR` 与状态为 `error` 的主线观察进入 `job.errors`，`job.events` 上限 `_JOB_EVENT_LIMIT = 2000`（超出丢弃最旧并计 `discarded_events`）；桌面终态在资源清理后另行记录；清洗后的事件再交给 `JsonlTrajectoryLogger` 落盘到 `trajectories_dir / "desktop" / f"{job.id}.jsonl"`。[桌面服务](../../src/harness/desktop/service.py) |
+| CI 自愈 | 仅 `request.out_dir is not None` 时订阅 `log_event()`：`logger(replace(event, payload=_redact(event.payload, secrets)))`，落盘前先替换密钥等敏感值，轨迹路径写进 `report.artifacts["trajectory"]`。[Healer](../../src/harness/ci/healer.py) |
+
+**写入异常落在哪一层？** CLI 和批跑直接订阅原始日志器，日志器本身不脱敏。桌面 `record()` 先更新 job 再写普通事件，写入异常可到工作线程外层，`error()` 补写错误时才抑制 `OSError`。原始终态已进入流，桌面跳过它，在清理后直接调用 `_record()` 生成最终记录，写入或关闭时的 `OSError` 追加到 `job.errors`。CI 的 `log_event()` 直接写 `out_dir/trajectories/{instance_id}.jsonl`，没有局部容错。控制器抛出 `Exception` 时 `_run_agent()` 从流中取最大步号并累加已有费用，再上抛给 `heal()` 生成错误报告。
 
 ### 5.6 看板如何消费轨迹
 
-`parse_trajectory_file()` 逐行解析，把事件分成 `_MAIN_EVENTS` 与 `_EXPLORER_EVENTS` 两组：主事件按 `step` 聚合成 `TrajectoryStep`（reasoning/content、actions、observations、compaction、errors、usage 累加）；Explorer 事件按 `parent_call_id` 路由进独立的 `_ExplorerEvents`，用载荷里的 `explorer_step` 作为子步骤号，`EXPLORER_FINISHED` 携带报告与总用量。最后把每个 Explorer 的用量并入其父步骤，计算逐步与累计缓存命中率。非法 `event_type` 或非负整数 `step` 之外的行记入 `parse_warnings` 而不中断解析。[看板加载器](../../src/harness/dashboard/loader.py)
+[`parse_trajectory_file()`](../../src/harness/dashboard/loader.py) 与 `JsonlTrajectoryLogger.load()` 的容错策略不同。看板按二进制行解码，跳过空行，对坏 UTF-8、坏 JSON、非对象、未知类型和非法 `step` 记录 `parse_warnings` 后继续。步号要求 `type(value) is int` 且非负，布尔值也被拒绝。
 
-展示层还有一道零泄露过滤：`_safe_event_data()` 递归删除 `_TEST_DETAIL_FIELDS` 集合命中的键（评分真值与测试明细类字段），保证看板只呈现场景证据，不呈现评分输入。这是 Harness 把评分字段隔离在展示链路之外的一环，与评测侧的 `AgentTask` 投影互为补充。[看板加载器](../../src/harness/dashboard/loader.py)
+- `_MAIN_EVENTS` 只含模型响应、动作、观察、压缩、错误、检查点。任务起止不产生步骤。主线按 `step` 聚合，不按 `run_id` 拆分。CLI 重用同一 `attempt_id` 会追加到旧文件，可能把两次运行的同号步骤合并。
+- Explorer 按 `parent_call_id` 路由，收到开始事件或找不到活跃项时新建，子步号缺失或类型不符时退回外层步号。结束时按字段优先使用载荷 `total_*`，其次是结束事件 usage，再其次是子步累加。
+- `_finish_steps()` 按步号排序。子流程用量参与累计输入与缓存数，不改父步 `usage` 或 `step_cache_hit_rate`。例如主步命中 20/100，子流程命中 80/100，若此前无用量，累计为 100/200，主步仍为 20%。只有子流程的步号也能贡献累计值，但不会凭空创建主步。[看板测试](../../tests/test_dashboard_loader.py)
+
+`_safe_event_data()` 递归过滤动作、观察、压缩和错误载荷中的指定键。模型正文和报告文本另行读取，不能据此认为任意文本都已脱敏。
 
 ## 6. 与项目实验/演进的关联
 
@@ -177,12 +177,9 @@ Explorer 子流程不直接持有 `EventStream`，而是通过控制器注入的
 
 ## 7. 关键设计取舍与常见坑
 
-- **同步分发、无异常隔离。** `publish()` 不捕获订阅者异常，落盘失败会终止运行。好处是故障显式、时序确定；代价是任何订阅者都可能拖垮主循环，所以桌面与 CI 把容错逻辑放在自己的回调里（`suppress(OSError)`、错误进 job），而不是改事件流本身。
-- **内存列表只增不减。** `EventStream._events` 保存全部事件供运行内复盘（如测试里按 `event_type` 过滤），没有裁剪接口；桌面只在 job 展示层限 2000 条。长运行的内存上限由步数预算间接约束，而不是事件流自身。
-- **每事件一次 stat 换轮转安全。** 身份检测让日志器在文件被 rename/unlink 后自动跟随当前路径，代价是每事件一次系统调用。基准证明这比「每行重开文件」的旧实现快数倍；不要为了省 stat 而退回逐行 open/close。
-- **行缓冲不等于 fsync。** `buffering=1` 保证写入行立刻对同机读者可见，但进程崩溃前未落盘的行、或掉电时 OS 页缓存里的行仍可能丢失。轨迹是观测产物而非事务日志，这个取舍是合理的；若要做审计级持久化需另加 fsync。
-- **`ERROR` 事件 ≠ 失败终态。** 纠偏、护栏提示、压缩推迟都发 `ERROR`。统计失败率要看 `TASK_FINISHED.payload["status"]`，直接数 `ERROR` 行会把可恢复分支误计为失败。
-- **时间戳是秒级 UTC，不承担排序职责。** 同一秒内多个事件 timestamp 相同，顺序由追加顺序与 `step` 决定；看板按 `step` 聚合而不是按时间排序。另外 `Event.to_dict()` 不序列化 `Observation.output_chars` 之外的派生值，消费方拿到的 `payload` 就是发布时的字典引用——订阅者若原地修改 payload 会影响内存中的事件（桌面与 CI 都用 `replace()` 生成新事件来避免这一点）。
+- **区分三种计数。** `len(stream)` 是已追加事件数，桌面 `job.events` 最多保留 2000 条，轨迹行数取决于实际写入成功的次数。三者可能不同。
+- **按调用 ID 配对。** 同一秒、同一步都可能有多个动作，时间戳只有 UTC 秒级精度。并行批次中相邻两行也可能都是动作。
+- **缺少终态要单独统计。** `ERROR` 可以恢复，`OBSERVATION` 也可能带错误。判定任务结果应优先读取终态 `status`，缺尾的轨迹仅凭最后一条事件无法确认结果。
 
 ## 8. 源码导读与动手实验
 
@@ -194,26 +191,47 @@ Explorer 子流程不直接持有 `EventStream`，而是通过控制器注入的
 | 4 | [`loader.py`](../../src/harness/dashboard/loader.py)：`parse_trajectory_file()` → `_apply_event()` → `_finish_steps()` | 扁平事件流怎样还原成逐步视图？Explorer 用量如何并入父步骤？ |
 | 5 | [`test_performance_optimizations.py`](../../tests/test_performance_optimizations.py) 的两个 trajectory 测试 | 「只 open 一次」「首行立刻可读」「轮转自愈」分别对应哪些断言？ |
 
-从仓库根目录使用已安装项目的 `.venv`。以下命令只写临时目录或执行隔离单测，无需模型凭据，不启动 Docker 与网络服务。
+从仓库根目录使用已安装项目的 `.venv`。以下实验用内存流模拟普通文件，替换目录创建与文件系统调用，全程不落盘。
 
 ```bash
-.venv/bin/python -B -m pytest -p no:cacheprovider tests/test_context_and_events.py -q -k event_stream
-.venv/bin/python -B -m pytest -p no:cacheprovider tests/test_performance_optimizations.py -q -k trajectory
-.venv/bin/python -B -c '
-import tempfile
+env -i .venv/bin/python -IB -c '
+import io, stat
 from pathlib import Path
-from harness.events import Event, EventType, EventStream, JsonlTrajectoryLogger
-with tempfile.TemporaryDirectory() as tmp:
-    path = Path(tmp) / "demo.jsonl"
-    stream = EventStream()
-    with JsonlTrajectoryLogger(path) as logger:
-        stream.subscribe(logger)
-        stream.publish(Event("run-demo", "local", 1, EventType.ACTION, payload={"tool": "view_file"}))
-    print(JsonlTrajectoryLogger.load(path))
+from types import SimpleNamespace
+from unittest.mock import patch
+from harness.events import Event, EventType, EventStream, JsonlTrajectoryLogger, TokenUsage
+class Buffer(io.StringIO):
+    def fileno(self):
+        return 0
+info = SimpleNamespace(st_dev=1, st_ino=2, st_mode=stat.S_IFREG)
+stream, seen = EventStream(), []
+def fail(event):
+    raise OSError("demo")
+with patch.object(Path, "mkdir"), patch.object(Path, "open", return_value=Buffer()) as opened, \
+     patch.object(Path, "stat", return_value=info), patch("os.fstat", return_value=info), \
+     JsonlTrajectoryLogger(Path("demo.jsonl")) as logger:
+    stream.subscribe(logger)
+    stream.subscribe(fail)
+    stream.subscribe(seen.append)
+    for step in range(2):
+        try:
+            stream.publish(Event("demo", "local", step, EventType.LLM_RESPONSE, usage=TokenUsage(cached_tokens=3)))
+        except OSError as exc:
+            assert str(exc) == "demo"
+    assert len(stream) == 2 and not seen and opened.call_count == 1
+    with patch.object(Path, "open", return_value=io.StringIO(opened.return_value.getvalue())):
+        assert logger.load(logger.output_path) == [e.to_dict() for e in stream.events]
+assert opened.return_value.closed
+with patch.object(Path, "mkdir"), patch.object(Path, "open", side_effect=lambda *a, **kw: Buffer()) as opened, \
+     patch.object(Path, "stat", side_effect=[SimpleNamespace(st_dev=1, st_ino=3), FileNotFoundError()]), \
+     patch("os.fstat", return_value=info), JsonlTrajectoryLogger(Path("rotated.jsonl")) as logger:
+    for step in range(3):
+        logger(Event("demo", "local", step, EventType.ACTION))
+    assert opened.call_count == 3
 '
 ```
 
-第一条验证发布→落盘→读回闭环及 `usage.cached_tokens` 保真；第二条验证句柄复用、行级可见性与文件替换/删除自愈（`-k trajectory` 跳过同文件中依赖 Tree-sitter 或子进程基准的其他用例）；第三条在临时目录亲手走一遍订阅与读回，观察输出字典的 7 个键与 `usage: None`。三条命令均已实际运行通过。
+实验验证先追加后分发、异常中断后续回调、句柄复用与 JSONL 读回，并模拟文件身份变化和路径消失，断言两次重开。真实文件的行缓冲与轮转由文件地图中的两项性能测试覆盖。
 
 ### 思考题
 
@@ -226,12 +244,12 @@ with tempfile.TemporaryDirectory() as tmp:
 
    </details>
 
-2. 为什么桌面服务要在 `record()` 里拦截 `TASK_FINISHED`，推迟到 `finally` 清理后才发布？如果订阅者抛异常，`EventStream` 会怎样？
+2. 为什么桌面服务要在 `record()` 里拦截 `TASK_FINISHED`，在 `finally` 中另行记录？如果订阅者抛异常，`EventStream` 会怎样？
 
    <details>
    <summary>参考思路</summary>
 
-   终态事件要携带清理后的最终状态（取消/错误判定、最终补丁字符数），提前发布会让 UI 与轨迹记录一个尚未定稿的终态；桌面在 `finally` 里自行构造并发布清洗后的 `TASK_FINISHED`，随后关闭日志器。`publish()` 不捕获异常，订阅者异常会传回控制器终止运行——这正是落盘失败应当显式失败的设计，容错由消费方自己负责。
+   终态事件要携带清理后的最终状态（取消/错误判定、最终补丁字符数），提前发布会让 UI 与轨迹记录一个尚未定稿的终态；桌面在 `finally` 里直接记录清洗后的 `TASK_FINISHED`，随后关闭日志器。`publish()` 不捕获异常，订阅者异常会传回发布者，先前回调的结果保留，后续回调跳过。
 
    </details>
 

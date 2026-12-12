@@ -11,11 +11,11 @@ ACI（Agent-Computer Interface）把模型的结构化调用变成有边界的�
 
 | 文件 | 行数约数 | 核心类型或函数 | 职责 |
 | --- | ---: | --- | --- |
-| [registry.py](../../src/harness/tools/registry.py) | 90 | `ToolSpec`、`ToolRegistry` | 声明工具、稳定导出 schema、按名分发并转换异常。 |
+| [registry.py](../../src/harness/tools/registry.py) | 88 | `ToolSpec`、`ToolRegistry` | 声明工具、稳定导出 schema、按名分发并转换异常。 |
 | [aci.py](../../src/harness/tools/aci.py) | 415 | `build_default_tool_registry()`、`_find_whitespace_tolerant_span()` | 装配默认与可选工具，提供面向模型的操作语义。 |
-| [verification.py](../../src/harness/tools/verification.py) | 300 | `PatchChanges`、`patch_changes()`、`VerificationGate` | 识别工作区变更，记录测试证据并检查提交条件。 |
-| [test_aci_tools.py](../../tests/test_aci_tools.py) | 115 | `TestACIToolsAndRuntime` | 覆盖阅读窗、搜索、编辑回执、路径边界、回滚和截断。 |
-| [test_fix_regressions.py](../../tests/test_fix_regressions.py) | 700（选读） | `test_verified_source_survives_cleanup_of_existing_test_and_temporary_files` 等 | 覆盖证据作废、测试识别、定向清理和推理输入隔离。 |
+| [verification.py](../../src/harness/tools/verification.py) | 298 | `PatchChanges`、`patch_changes()`、`VerificationGate` | 识别工作区变更，记录测试证据并检查提交条件。 |
+| [test_aci_tools.py](../../tests/test_aci_tools.py) | 116 | `TestACIToolsAndRuntime` | 覆盖阅读窗、搜索、编辑回执、路径边界、回滚和截断。 |
+| [test_fix_regressions.py](../../tests/test_fix_regressions.py) | 701（选读） | `test_verified_source_survives_cleanup_of_existing_test_and_temporary_files` 等 | 覆盖证据作废、测试识别、定向清理和推理输入隔离。 |
 
 ## 3. 核心数据结构与接口契约
 
@@ -118,6 +118,12 @@ flowchart TB
 3. 两级均找不到时，提示先用 `view_file`。当前 `edit_feedback=True`，以目标首个非空行比较各行去首尾空白后的文本，`SequenceMatcher.ratio() >= 0.65` 的候选最多提示 `3` 个行号。候选仅用于定位。
 4. `updated == original` 时拒绝空操作。路径以 `.py` 结尾时，用 `ast.parse(updated, filename=path)` 校验整份新文本，`SyntaxError` 时直接返回错误。成功才调用 `runtime.write_file()`，启用门禁时再调用 `record_edit(path)`，最后返回变更处附近的带行号预览。[ACI 源码](../../src/harness/tools/aci.py)
 
+模块头注释仍写 150 行和三级容错。实际阅读上限是 300 行，只有两级匹配，第三步是语法检查。以下细节会直接影响替换结果。
+
+- 精确匹配允许行内子串，保留子串外的所有字符。比如 `"aaa".count("aa") == 1`，会替换最左侧一次。多命中诊断用 `find` 从上个起点加一继续找，可能报告重叠位置或重复行号。
+- 容错匹配用原文的 `splitlines(keepends=True)` 和目标的 `splitlines()` 滑窗比较，允许重叠窗口。空白行经 `rstrip()` 变为空串，非空行的缩进和行内空格仍须一致。若精确命中一次，即使还有另一处仅差行尾空白也不会进入此级。容错级以空串替换会连同行尾删除整块，精确级只删除命中的字符。
+- 成功预览从变更起行前 5 行到起行加 `max(1, len(new_str.splitlines())) + 5`，按新文件边界裁剪。相似行提示按相似度、行号的二元组降序排列，永远不会触发写入。
+
 ### 命令超时与输出截断
 
 `run_command()` 要求 `type(timeout) is int` 且 `timeout > 0`，布尔值也会被拒绝。调用者在仓库根目录发起无状态 shell 命令，退出码为 `0` 时观察状态为 `ok`。回执有退出码、耗时和运行时超时标记，空输出用 `(no output)`。工具描述要求前台执行测试，用 `-x` 定位首错，并验证直接受影响的完整模块。[工具定义](../../src/harness/tools/aci.py)
@@ -125,28 +131,37 @@ flowchart TB
 | 输出通道 | 限制与回执 |
 | --- | --- |
 | `run_command` 的 stdout、stderr | 本地与 Docker 运行时默认给 stdout `8000` 字符，stderr 取 `max(1000, max_output_chars // 2)`。任一路截断会传给 `Observation.truncated`。合并时 stderr 带 `[stderr]` 标记。 |
-| `git_status_diff` | 固定执行 `git status -s`，超时 `20` 秒。默认另取 `runtime.git_diff()`，按 `6000` 字符截取首尾。 |
+| `git_status_diff` | 固定执行 `git status -s`，超时 `20` 秒。只读状态命令的 stdout，即使返回非零且 stdout 为空也可能显示 clean。默认另取 `runtime.git_diff()`，按 `6000` 字符截取首尾，仅此截断设置观察标志。 |
 | `truncate_head_tail()` | 默认保留预算的 `30%` 开头和其余尾部，插入标明省略量的提示。完整回执长度包含这条提示。 |
 
 [运行时输出契约](../../src/harness/runtime/base.py) · [本地实现](../../src/harness/runtime/local.py) · [Docker 实现](../../src/harness/runtime/docker.py)
 
 ### 测试识别与源码证据
 
-`run_test(target, timeout=120)` 接受存在的仓库相对 Python 文件，拒绝绝对路径、以 `-` 开头的目标和含 `..` 的路径。常规项目运行 `python -m pytest -q` 加目标。若 `repo == "django/django"` 且目标在 `tests/` 下，则用 `python tests/runtests.py` 加点分选择器。若 `repo == "sympy/sympy"`，则用 `python bin/test` 加目标。命令用 `shlex.join()` 构造。
+`run_test(target, timeout=120)` 接受存在的仓库相对 Python 文件，要求完整匹配 `[\w./-]+\.py`，拒绝以 `/` 或 `-` 开头的输入和独立的 `..` 分量，随后去掉一次 `./` 再检查存在性。不能传 pytest 的 `::` 节点。此处理器没有 `run_command` 的正整数超时校验。常规项目运行 `python -m pytest -q` 加目标。若 `repo == "django/django"` 且目标在 `tests/` 下，则用 `python tests/runtests.py` 加点分选择器。若 `repo == "sympy/sympy"`，则用 `python bin/test` 加目标。命令用 `shlex.join()` 构造。
 
 `run_command()` 经 `_test_selection()` 切分 shell 命令，检查真实命令位置，识别 pytest、Django runner、`python -m unittest`、SymPy 的 `bin/test` 或 `python -c` 中的 `sympy.test()` 等。遇到可掩盖退出状态的 `||`、后台 `&` 等情形时，命令仍执行，观察元数据为空。识别时允许有限的输出过滤器，管道的真实退出状态依赖运行时的 `pipefail` 配置。
+
+| 识别阶段 | 精确边界 |
+| --- | --- |
+| 分词 | 反斜杠续行先换成空格，POSIX `shlex` 处理引号。遇到 here-document、here-string 或引号解析失败，整条放弃识别。常见重定向会跳过目标，前置独立的 `0/1/2` 也被移除。逐段跳过前导变量赋值，`env pytest` 和 `echo pytest` 不匹配。 |
+| 入口 | 取程序基名识别 `pytest`、`py.test`、`runtests.py`。另接受移去前缀 `/testbed/`、`./` 后等于 `bin/test` 的路径。Python 可带主版本和一次小版本，跳过 `-b -bb -B -u -Werror` 后接受上述脚本、`-m pytest`、`-m unittest`。对 `-c` 只找 AST 中首个直接形如 `sympy.test(...)` 的调用，只取字符串常量位置实参，不验证分支是否执行。 |
+| 后续命令 | 从首个识别的 runner 起，任一 `||` 或后台 `&` 均否决。紧接 runner 的 `;` 要求下一段恰为 `echo exit=$?`。所有后续段必须非空，且为该回显或基名属于 `cat/grep/head/sed/tail` 的命令。因此 `pytest -q \| tail` 可识别，`pytest ; tail`、`pytest && pytest` 和末尾单独的分号均不行。 |
+| 目标 | 跳过 `discover` 和以短横线开头的参数，遇到 `TEST_SELECTION_OPTIONS` 中的独立选项（如 `-k`、`-m`、`--tb`）再跳过下一项。保留其余参数的顺序。`()` 仍执行证据判定，只有 `None` 绕过。复现按元组相等判断，过滤条件不同也可能共用一个键。 |
 
 | `_execute_test()` 判定 | 证据状态 |
 | --- | --- |
 | 未超时，输出命中 `TEST_FAILURE` | `test_result="failed"`。测试前无源码差异时记录复现目标。若测试的是当前已验证摘要，则清空该摘要。 |
-| 未超时、退出码为 `0`、无失败信号，并有正数通过计数，或 unittest 的正数运行计数与有效 `OK` | `test_result="passed"`。只有测试前源码 diff 非空且测试后与测试前相同，才保存 `patch_digest(source)`。全跳过的 unittest 输出不算通过证据。 |
+| 未超时、退出码为 `0`、无失败信号，并有正数通过计数，或 unittest 的正数运行计数与有效 `OK` | `test_result="passed"`。只有测试前源码 diff 非空且测试后与测试前相同，才保存 `patch_digest(source)`。unittest 分支只排除整行恰为 `OK (skipped=N)` 且 N 等于 `Ran` 计数的格式。 |
 | 超时或信号不足 | `test_result="inconclusive"`，不更新成功证据。 |
+
+`TEST_FAILURE` 忽略大小写，检查行首失败、错误、Traceback、非零 `exit=` 等标记和正数 failed/error 计数，优先于通过信号。非零退出码但无失败标记时仍为 `inconclusive`，不会清除旧摘要。通过分支要求正数 `N passed` 或 `Ran N test(s)` 配合独立的 `OK` 行（可带括号）。匹配对象为运行时截断后的 `combined_output`。
 
 识别到测试时，元数据包含 `test=True`、`test_result`、`targets` 和 `baseline_reproduction`。`run_test` 还返回 `target`。观察状态取退出码，验证结果取这里的组合判定。复现信息供追踪，`finish_issue()` 没有复现前置条件。[门禁源码](../../src/harness/tools/verification.py)
 
 ### 变更分类与清理顺序
 
-`patch_changes()` 按 `diff --git` 分段，用 hunk 前的文件头识别路径和新增状态。路径分类依据如下。[门禁源码](../../src/harness/tools/verification.py)
+`patch_changes()` 按 `diff --git` 分段，用 hunk 前的文件头识别路径和新增状态。新增依据是 `new file mode` 或 `--- /dev/null`。优先取 `---`、`+++` 和重命名两端，缺失时回退到 `diff --git` 文件头。跨类别重命名可同时进入两类路径集，只要一端是源码，整段就参与摘要。路径分类依据如下。[门禁源码](../../src/harness/tools/verification.py)
 
 | 分类 | 规则 |
 | --- | --- |
@@ -186,7 +201,7 @@ flowchart TB
 | 3 | [verification.py](../../src/harness/tools/verification.py) 的 `patch_changes()` → `_execute_test()` → `finish_issue()` | 证据何时绑定源码，清理哪个字段能保留证据？ |
 | 4 | [test_aci_tools.py](../../tests/test_aci_tools.py) 的 `test_edit_file_level2_whitespace_and_ast_guardrail`，再读 [test_fix_regressions.py](../../tests/test_fix_regressions.py) 的 `test_verified_source_survives_cleanup_of_existing_test_and_temporary_files` | 从断言核对拒绝写入和清理后可提交的条件。 |
 
-从仓库根目录运行。第一段使用内存夹具验证分页、搜索聚合和 AST 写入前拦截。第二段只运行使用 mock 工作区和合成 diff 的门禁回归。两段均无需模型凭据、Docker 或网络服务。ACI 测试类的 `setUp()` 会初始化并提交临时 Git 仓库，因此这里用内存夹具复验对应行为。
+从仓库根目录运行。第一段使用内存夹具验证分页、搜索聚合、AST 拦截、容错匹配和命令识别。`test_edit_file_level2_whitespace_and_ast_guardrail` 中的目标省略行尾空格，也没有末尾换行，仍是原行的精确子串。下例特意在 `old_str` 末尾保留换行，迫使精确匹配失败，再断言整行替换和多处拒绝。第二段只运行使用 mock 工作区和合成 diff 的门禁回归。两段均无需模型凭据、Docker 或网络服务。ACI 测试类的 `setUp()` 会初始化并提交临时 Git 仓库，因此这里用内存夹具复验对应行为。
 
 ```bash
 .venv/bin/python -B - <<'PY'
@@ -209,6 +224,19 @@ runtime.read_file.return_value = "value = 1\n"
 bad = tools.execute("edit_file", {"path": "sample.py", "old_str": "1", "new_str": "("})
 assert bad.status == "error" and "SyntaxError" in bad.content
 runtime.write_file.assert_not_called()
+runtime.read_file.return_value = "x = 1  \ny = 2\n"
+edit = {"path": "sample.py", "old_str": "x = 1\n", "new_str": "x = 3"}
+assert tools.execute("edit_file", edit).status == "ok"
+runtime.write_file.assert_called_once_with("sample.py", "x = 3\ny = 2\n")
+runtime.read_file.return_value = "x = 1  \nx = 1\t\n"
+assert tools.execute("edit_file", edit).status == "error"
+assert runtime.write_file.call_count == 1
+
+from harness.tools.verification import _test_selection
+assert _test_selection("pytest -k unit | tail") == ()
+assert _test_selection("python3 -B -m pytest a.py; echo exit=$?") == ("a.py",)
+assert _test_selection("pytest || true") is None
+assert _test_selection("pytest; tail") is None
 print("ACI checks passed")
 PY
 
@@ -244,4 +272,4 @@ PY
 
    </details>
 
-[上一讲 · 05 执行运行时与沙箱池](05-runtime-and-pool.md) / [下一讲 · 07 RepoMap](07-repomap.md)
+上一讲：[05 · 执行运行时与沙箱池](05-runtime-and-pool.md) / 下一讲：[07 · RepoMap 仓库图](07-repomap.md)
