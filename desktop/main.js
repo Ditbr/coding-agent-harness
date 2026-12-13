@@ -24,7 +24,7 @@ const files = new Map([
   ["/i18n.js", "text/javascript; charset=utf-8"],
   ["/app.js", "text/javascript; charset=utf-8"],
 ]);
-const studioRoute = /^\/api\/studio\/(?:status|git\/check|settings(?:\/test)?|approvals(?:\/[a-f0-9]{32}\/decision)?|solve\/(?:start|jobs(?:\/[a-f0-9]{32}(?:\/(?:events|cancel|rollback))?)?)|files\/(?:list|read|write|mkdir|rename|delete)|terminal\/(?:status|exec|cancel)|mcp\/(?:discover|config-example)|pool\/(?:status|gc))$/;
+const studioRoute = /^\/api\/studio\/(?:status|git\/check|settings(?:\/test)?|approvals(?:\/[a-f0-9]{32}\/decision)?|solve\/(?:start|history\/clear|jobs(?:\/[a-f0-9]{32}(?:\/(?:events|cancel|rollback))?)?)|files\/(?:list|read|write|mkdir|rename|delete)|terminal\/(?:status|exec|cancel)|mcp\/(?:discover|config-example)|pool\/(?:status|gc))$/;
 protocol.registerSchemesAsPrivileged([{
   scheme,
   privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
@@ -864,7 +864,8 @@ async function initializeWorkspace() {
 }
 
 function localError(status, error) {
-  return Response.json({ error }, { status, headers: { "Cache-Control": "no-store" } });
+  const body = status === 401 ? { error, error_code: "workspace_session_expired" } : { error };
+  return Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
 }
 
 async function requestBody(request) {

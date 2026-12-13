@@ -5,10 +5,11 @@ import os
 import selectors
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tomllib
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
@@ -38,6 +39,7 @@ MCP_ARG = "synthetic-mcp-arg-secret"
 GITHUB_TOKEN = "synthetic-github-credential"
 INSTANCE = "example__project-1"
 JOB_PATH = "/api/studio/solve/jobs"
+HISTORY_CLEAR = "/api/studio/solve/history/clear"
 START = "/api/studio/solve/start"
 SETTINGS = "/api/studio/settings"
 PROBE = SETTINGS + "/test"
@@ -131,6 +133,7 @@ def assert_restricted_http(port):
     assert code == 200 and status["restricted"] is True
     for route, body in (
         (START, {"task": "Inspect the synthetic workspace"}),
+        (HISTORY_CLEAR, {}),
         (TERMINAL + "/exec", {"command": "touch terminal-fixture"}),
         (FILES + "/write", {"path": "number.py", "content": "value = 2\n"}),
         (FILES + "/mkdir", {"path": "fixture-folder"}),
@@ -231,10 +234,14 @@ def test_token_auth_status_and_browser_boundaries(studio, workspace, monkeypatch
             ("POST", "/api/studio/mcp/discover"), ("GET", "/api/studio/mcp/config-example"),
             ("GET", "/api/studio/pool/status"), ("POST", "/api/studio/pool/gc"),
             ("GET", SETTINGS), ("POST", SETTINGS), ("POST", PROBE),
+            ("POST", HISTORY_CLEAR),
             ("OPTIONS", "/api/studio/status"), ("GET", "/api/st%75dio/status"),
         ):
             assert request(port, path, method)[0] == 401
-        assert request(port, "/api/studio/status?token=" + TOKEN, token="wrong")[0] == 401
+        code, _, body = request(port, "/api/studio/status?token=" + TOKEN, token="wrong")
+        assert code == 401 and json.loads(body) == {
+            "error": "Invalid or missing X-Harness-Token", "error_code": "workspace_session_expired",
+        }
         assert calls[-1] == (b"wrong", TOKEN.encode())
         code, data = api(port, "/api/studio/status")
         assert code == 200
@@ -254,6 +261,7 @@ def test_token_auth_status_and_browser_boundaries(studio, workspace, monkeypatch
             "model": "synthetic-model",
             "usd_to_cny": 7.2, "active_job": None,
             "active_jobs": [], "active_job_count": 0, "max_concurrent_jobs": 4,
+            "history": {"persisted_count": 0, "degraded": False, "degraded_reason": ""},
             "budget": {
                 "daily_spent_usd": 0, "monthly_spent_usd": 0, "daily_reserved_usd": 0, "monthly_reserved_usd": 0,
                 "daily_limit_usd": None, "monthly_limit_usd": None,
@@ -801,7 +809,7 @@ def test_job_history_evicts_oldest_completed_and_keeps_active_jobs(workspace, tm
         assert oldest_snapshot()["status"] == "finished"
         release.set()
         list(service.subscribe_events(active))
-        assert {job["job_id"] for job in service.list_jobs()} == {active, completed[-1]}
+        assert {job["job_id"] for job in service.list_jobs()} == set(completed[1:])
     finally:
         release.set()
         service.shutdown()
@@ -901,7 +909,7 @@ def test_failed_solve_emits_redacted_terminal_events(workspace, tmp_path, monkey
     monkeypatch.setenv("GITHUB_TOKEN", GITHUB_TOKEN)
 
     def fail(config):
-        raise RuntimeError(f"Synthetic startup failure for {GITHUB_TOKEN}")
+        raise RuntimeError(f"LLM gateway returned HTTP 403: synthetic failure for {GITHUB_TOKEN}")
 
     service = DesktopStudioService(workspace, tmp_path / "runs", llm_factory=fail)
     with running(service, token=TOKEN) as port:
@@ -911,7 +919,8 @@ def test_failed_solve_emits_redacted_terminal_events(workspace, tmp_path, monkey
         assert code == 200 and b"event: done" in stream and GITHUB_TOKEN.encode() not in stream
         code, job = api(port, target)
         assert code == 200 and job["status"] == "error"
-        assert job["errors"] == ["Synthetic startup failure for [redacted]"]
+        assert job["errors"] == ["LLM gateway returned HTTP 403: synthetic failure for [redacted]"]
+        assert job["error_code"] == "provider_auth_failed"
         assert api(port, target + "/cancel", "POST", {"extra": True})[0] == 400
 
 
@@ -1346,7 +1355,7 @@ def test_settings_persist_merge_clear_and_reset(workspace, tmp_path, monkeypatch
             })
             assert code == 200
             assert json.load(old)["llm"]["model"] == "saved-model"
-        assert list(path.parent.iterdir()) == [path]
+        assert {entry.name for entry in path.parent.iterdir()} - set(desktop_service.HISTORY_FILES) == {path.name}
         assert json.loads(path.read_text())["llm"]["api_key"] == saved_key
         assert after == new_service().get_settings()
 
@@ -1382,7 +1391,7 @@ def test_failed_atomic_write_preserves_effective_settings(workspace, tmp_path, m
         assert api(port, SETTINGS, "POST", {"llm": {"model": "discarded"}})[0] == 500
         assert api(port, SETTINGS) == (200, original)
         assert json.loads(path.read_text()) == {"llm": {"model": "original"}}
-        assert list(path.parent.iterdir()) == [path]
+        assert {entry.name for entry in path.parent.iterdir()} - set(desktop_service.HISTORY_FILES) == {path.name}
 
 
 def test_settings_path_protects_existing_files(workspace, tmp_path, monkeypatch):
@@ -1490,6 +1499,8 @@ def test_connection_probe_http_success_auth_and_redirect(studio):
             return 302, {"Location": redirect_origin + "/target"}, b""
         if path.startswith("/large/"):
             return 200, {}, b" " * (65_537)
+        if path.startswith("/quota/"):
+            return 429, {}, f'{{"code":"insufficient_quota","message":"{KEY}"}}'.encode()
         if authorization != f"Bearer {KEY}":
             return 401, {}, f"synthetic error {OTHER_KEY}".encode()
         return 200, {}, b'{"data": [{"id": "configured-model"}]}'
@@ -1513,9 +1524,13 @@ def test_connection_probe_http_success_auth_and_redirect(studio):
         assert api(port, PROBE, "POST", {"model": "missing"})[1]["model_found"] is False
         _, auth_error = api(port, PROBE, "POST", {"api_key": OTHER_KEY})
         assert not auth_error["ok"] and auth_error["status_code"] == 401
+        assert auth_error["error_code"] == "provider_auth_failed"
         assert auth_error["model_found"] is None and OTHER_KEY not in json.dumps(auth_error)
         assert hits[-1] == ("/v1/models", f"Bearer {OTHER_KEY}")
 
+        _, quota = api(port, PROBE, "POST", {"base_url": f"{origin}/quota"})
+        assert not quota["ok"] and quota["status_code"] == 429
+        assert quota["error_code"] == "provider_quota_exceeded" and KEY not in json.dumps(quota)
         _, result = api(port, PROBE, "POST", {"base_url": f"{origin}/redirect"})
         assert not result["ok"] and result["status_code"] == 302
         assert hits[-1] == ("/redirect/models", f"Bearer {KEY}")
@@ -1541,6 +1556,7 @@ def test_connection_probe_timeout_and_redacted_exception(workspace, monkeypatch)
         code, result = api(port, PROBE, "POST", {"timeout_seconds": 600})
         assert code == 200 and result["detail"] == "Connection timed out"
         assert result["status_code"] is None and not result["ok"]
+        assert result["error_code"] == "provider_timeout"
         assert calls[0] == ("http://127.0.0.1:1/v1/models", KEY, 15)
         code, result = api(port, PROBE, "POST", {
             "api_key": candidate_key, "model": f"model-{candidate_key}", "timeout_seconds": 5,
@@ -2299,6 +2315,7 @@ def test_solve_budget_is_shared_before_network_io(workspace, tmp_path, monkeypat
         blocked = second.start_solve("Attempt concurrent request", daily_max_cost_usd=1)["job_id"]
         list(second.subscribe_events(blocked))
         assert any("daily LLM budget" in message for message in second.get_job(blocked)["errors"])
+        assert second.get_job(blocked)["error_code"] == "budget_limit_exceeded"
         assert second.get_job(blocked)["rollback_status"] == "unavailable_non_git"
         assert len(hits) == 1 and not hits[0].has_header("Authorization")
         assert second.status()["budget"]["daily_reserved_usd"] >= .064
@@ -2310,3 +2327,281 @@ def test_solve_budget_is_shared_before_network_io(workspace, tmp_path, monkeypat
         release.set()
         first.shutdown()
         second.shutdown()
+
+
+@pytest.mark.parametrize(("status_code", "detail", "local_auth", "expected"), [
+    (401, "Invalid token", True, "workspace_session_expired"),
+    (403, "Restricted workspace", True, None),
+    (401, "Unauthorized", False, "provider_auth_failed"),
+    (403, "Forbidden", False, "provider_auth_failed"),
+    (None, "All LLM API keys are disabled (LLM gateway returned HTTP 403)", False, "provider_auth_failed"),
+    (402, "Payment required", False, "provider_quota_exceeded"),
+    (429, '{"code": "insufficient_quota"}', False, "provider_quota_exceeded"),
+    (400, "账户余额不足", False, "provider_quota_exceeded"),
+    (429, "Too many requests", False, "provider_rate_limited"),
+    (None, "LLM request failed after 3 attempts: HTTP 429", False, "provider_rate_limited"),
+    (None, "Connection timed out", False, "provider_timeout"),
+    (None, "<urlopen error [Errno 61] Connection refused>", False, "provider_timeout"),
+    (None, "Git is not installed or is unavailable on PATH.", False, "missing_git"),
+    (None, "[Errno 2] No such file or directory: 'git'", False, "missing_git"),
+    (None, "The daily LLM budget would be exceeded", False, "budget_limit_exceeded"),
+    (None, "The monthly LLM budget would be exceeded", False, "budget_limit_exceeded"),
+    (None, "The task LLM budget would be exceeded", False, "budget_limit_exceeded"),
+    (None, "Stopped: cost $0.1000 reached ceiling $0.1000.", False, "budget_limit_exceeded"),
+    (500, "A synthetic unknown error", False, None),
+])
+def test_classify_error_code(status_code, detail, local_auth, expected):
+    assert desktop_service.classify_error_code(status_code, detail, local_auth=local_auth) == expected
+
+
+def test_corrupt_history_is_read_only_and_desktop_starts(workspace, tmp_path):
+    settings = tmp_path / "settings.json"
+    history = settings.with_name("history.sqlite")
+    original = b"synthetic invalid SQLite bytes"
+    history.write_bytes(original)
+    finish = LLMResponse(tool_calls=[ToolCallRequest("finish", "finish", {"summary": "Done"})])
+    service = DesktopStudioService(
+        workspace, settings_path=settings, load_workspace_dotenv=False,
+        llm_factory=lambda _: MockLLMClient([finish]),
+    )
+    with running(service, token=TOKEN) as port:
+        code, status = api(port, "/api/studio/status")
+        assert code == 200
+        assert status["history"]["degraded"] is True and status["history"]["persisted_count"] == 0
+        assert status["history"]["degraded_reason"] and str(tmp_path) not in status["history"]["degraded_reason"]
+        code, job = api(port, START, "POST", {"task": "Solve while history is unavailable"})
+        assert code == 202
+        assert request(port, f"{JOB_PATH}/{job['job_id']}/events", token=TOKEN)[0] == 200
+        assert api(port, f"{JOB_PATH}/{job['job_id']}")[1]["status"] == "finished"
+        assert api(port, HISTORY_CLEAR, "POST", {}) == (200, {"cleared": 0, "retained_active": 0})
+    assert history.read_bytes() == original
+    assert not history.with_suffix(".sqlite.bak").exists()
+
+
+def test_killed_workspaces_restore_isolated_jobs_and_resume_events(workspace, tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    settings = tmp_path / "user-data" / "settings.json"
+    script = """
+import json
+import sys
+from pathlib import Path
+from threading import Event
+
+from harness.desktop import DesktopStudioService
+from harness.events.schema import TokenUsage, ToolCallRequest
+from harness.llm.client import LLMResponse, MockLLMClient
+
+secret = "synthetic-history-credential"
+entered = [Event(), Event()]
+hold = Event()
+
+class WaitingLLM(MockLLMClient):
+    def __init__(self, event):
+        super().__init__([])
+        self.event = event
+
+    def chat(self, messages, tools=None):
+        self.event.set()
+        hold.wait()
+
+def make(repo, event):
+    clients = iter((
+        MockLLMClient([
+            LLMResponse(tool_calls=[ToolCallRequest("edit", "edit_file", {
+                "path": "number.py", "old_str": "value = 1", "new_str": "value = 2 # " + secret,
+            })], usage=TokenUsage(cost_usd=0.04)),
+            LLMResponse(tool_calls=[ToolCallRequest("finish", "finish", {"summary": "Done " + secret})],
+                        usage=TokenUsage(cost_usd=0.01)),
+        ]),
+        WaitingLLM(event),
+    ))
+    return DesktopStudioService(repo, settings_path=Path(sys.argv[3]), load_workspace_dotenv=False,
+                                llm_factory=lambda _: next(clients))
+
+services = [make(repo, event) for repo, event in zip(sys.argv[1:3], entered)]
+jobs = [service.start_solve("Completed " + secret)["job_id"] for service in services]
+for service, job in zip(services, jobs):
+    list(service.subscribe_events(job))
+active = [service.start_solve("Active " + secret)["job_id"] for service in services]
+assert all(event.wait(5) for event in entered)
+services[1].cancel_job(active[1])
+print(json.dumps({"jobs": jobs, "active": active, "budget": services[0].status()["budget"]}), flush=True)
+hold.wait()
+"""
+    env = {
+        "PATH": os.defpath,
+        "LLM_BASE_URL": "http://127.0.0.1:1/v1",
+        "LLM_API_KEY": "synthetic-history-credential",
+        "HARNESS_TRAJECTORIES_DIR": str(tmp_path / "synthetic-trajectories"),
+    }
+    with subprocess.Popen(
+        [sys.executable, "-B", "-c", script, str(workspace), str(other), str(settings)],
+        env=env, stdout=subprocess.PIPE, text=True,
+    ) as child:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(child.stdout, selectors.EVENT_READ)
+                assert selector.select(timeout=10), "Synthetic backends did not write their history"
+                previous = json.loads(child.stdout.readline())
+        finally:
+            child.kill()
+            child.wait(timeout=5)
+
+    assert previous["budget"]["daily_spent_usd"] == .1
+    history = settings.with_name("history.sqlite")
+    with closing(sqlite3.connect(history)) as db:
+        assert dict(db.execute("SELECT id, status FROM jobs")) == {
+            previous["active"][0]: "running", previous["active"][1]: "cancelling",
+            **dict.fromkeys(previous["jobs"], "finished"),
+        }
+        for table in ("jobs", "job_events"):
+            for (payload,) in db.execute(f"SELECT payload_json FROM {table}"):
+                assert env["LLM_API_KEY"] not in payload
+
+    for _ in range(2):
+        for index, repo in enumerate((workspace, other)):
+            service = DesktopStudioService(repo, settings_path=settings, load_workspace_dotenv=False)
+            with running(service, token=TOKEN) as port:
+                finished, interrupted = previous["jobs"][index], previous["active"][index]
+                code, data = api(port, JOB_PATH)
+                assert code == 200
+                assert {job["job_id"] for job in data["jobs"]} == {finished, interrupted}
+                assert all("patch" not in job for job in data["jobs"])
+                assert api(port, f"{JOB_PATH}/{previous['jobs'][1 - index]}")[0] == 404
+                assert request(port, f"{JOB_PATH}/{previous['active'][1 - index]}/events", token=TOKEN)[0] == 404
+                status = api(port, "/api/studio/status")[1]
+                assert status["active_job_count"] == 0 and status["budget"] == previous["budget"]
+                assert status["history"] == {"persisted_count": 2, "degraded": False, "degraded_reason": ""}
+                for job_id in (finished, interrupted):
+                    target = f"{JOB_PATH}/{job_id}"
+                    code, job = api(port, target)
+                    assert code == 200 and job["persisted"] is True and job["rollback_available"] is False
+                    assert api(port, target + "/rollback", "POST", {}) == (409, {"error": job["rollback_reason"]})
+                    if job_id == interrupted:
+                        assert job["status"] == "interrupted"
+                        assert job["summary"] == "Interrupted when the app exited."
+                        continue
+                    assert job["status"] == "finished" and job["error_code"] is None
+                    assert job["cost_usd"] == .05 and job["summary"] == "Done [redacted]"
+                    if index == 0:
+                        assert "+value = 2 # [redacted]" in job["patch"]
+                    code, _, full = request(port, target + "/events", token=TOKEN)
+                    assert code == 200 and full.startswith(b"id: 1\n") and b"event: done" in full
+                    code, _, remainder = request(port, target + "/events", token=TOKEN,
+                                                 headers={"Last-Event-ID": "2"})
+                    assert code == 200 and remainder.startswith(b"id: 3\n")
+                    assert remainder == full[full.index(b"id: 3\n"):]
+
+
+def test_clear_history_keeps_active_jobs_other_workspaces_and_budget(workspace, tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    settings = tmp_path / "user-data" / "settings.json"
+    entered, release = Event(), Event()
+    finish = LLMResponse(tool_calls=[ToolCallRequest("finish", "finish", {"summary": "Done"})],
+                         usage=TokenUsage(cost_usd=.05))
+
+    class WaitingLLM(MockLLMClient):
+        def chat(self, messages, tools=None):
+            entered.set()
+            assert release.wait(5)
+            return super().chat(messages, tools)
+
+    def new_service(repo, *, restricted=False, factory=lambda _: MockLLMClient([finish])):
+        return DesktopStudioService(
+            repo, settings_path=settings, load_workspace_dotenv=False, llm_factory=factory, restricted=restricted,
+        )
+
+    with running(new_service(workspace), token=TOKEN) as port:
+        recovered = api(port, START, "POST", {"task": "Finish before restart"})[1]["job_id"]
+        assert request(port, f"{JOB_PATH}/{recovered}/events", token=TOKEN)[0] == 200
+    clients = iter([WaitingLLM([finish]), MockLLMClient([finish])])
+    state = new_service(workspace, factory=lambda _: next(clients))
+    with ExitStack() as stack:
+        peer = stack.enter_context(running(new_service(other), token=TOKEN))
+        port = stack.enter_context(running(state, token=TOKEN))
+        stack.callback(release.set)
+        foreign = api(peer, START, "POST", {"task": "Finish in the other workspace"})[1]["job_id"]
+        assert request(peer, f"{JOB_PATH}/{foreign}/events", token=TOKEN)[0] == 200
+        active = api(port, START, "POST", {"task": "Keep this task active"})[1]["job_id"]
+        assert entered.wait(5)
+        done = api(port, START, "POST", {"task": "Finish in this session"})[1]["job_id"]
+        assert request(port, f"{JOB_PATH}/{done}/events", token=TOKEN)[0] == 200
+        budget = api(port, "/api/studio/status")[1]["budget"]
+        assert budget["daily_spent_usd"] == .15
+        assert api(port, HISTORY_CLEAR, "POST", {}, token=None)[0] == 401
+        assert request(port, HISTORY_CLEAR, "POST", {}, token=TOKEN,
+                       headers={"Host": "example.invalid"})[0] == 403
+        with connection(port) as client:
+            client.putrequest("POST", HISTORY_CLEAR, skip_host=True)
+            client.putheader("X-Harness-Token", TOKEN)
+            client.putheader("Content-Length", "0")
+            client.endheaders()
+            assert client.getresponse().status == 400
+        assert api(port, HISTORY_CLEAR, "POST", {}) == (200, {"cleared": 2, "retained_active": 1})
+        assert api(port, HISTORY_CLEAR, "POST", {}) == (200, {"cleared": 0, "retained_active": 1})
+        assert [job["job_id"] for job in api(port, JOB_PATH)[1]["jobs"]] == [active]
+        for erased in (recovered, done):
+            assert api(port, f"{JOB_PATH}/{erased}")[0] == 404
+            assert request(port, f"{JOB_PATH}/{erased}/events", token=TOKEN)[0] == 404
+        assert api(peer, f"{JOB_PATH}/{foreign}")[0] == 200
+        assert api(port, "/api/studio/status")[1]["budget"] == budget
+        assert api(port, "/api/studio/status")[1]["history"]["persisted_count"] == 1
+        with closing(sqlite3.connect(settings.with_name("history.sqlite"))) as db:
+            assert {job for job, in db.execute("SELECT DISTINCT job_id FROM job_events")} == {foreign, active}
+    with running(new_service(other, restricted=True), token=TOKEN) as port:
+        assert api(port, HISTORY_CLEAR, "POST", {}) == (403, {"error": RESTRICTED_ERROR})
+        assert api(port, f"{JOB_PATH}/{foreign}")[1]["persisted"] is True
+
+
+@pytest.mark.parametrize(("manifest", "filename", "toolchains", "guidance"), [
+    ("package.json", "示例.mjs", {"npm"}, "npm test"),
+    ("go.mod", "示例.go", {"go"}, "go test ./..."),
+    ("Cargo.toml", "示例.rs", {"cargo"}, "cargo test --offline"),
+    ("go.mod", "示例.go", set(), "go is unavailable. Skip automated verification and report it as unverified."),
+    (None, "示例.md", set(), "checks documented by the project"),
+])
+def test_non_python_workspace_files_and_solve_verification(
+    workspace, tmp_path, monkeypatch, manifest, filename, toolchains, guidance,
+):
+    non_python = tmp_path / "non-python"
+    non_python.mkdir()
+    if manifest is not None:
+        (non_python / manifest).touch()
+    original = "第一行\r\n第二行\r\n"
+    updated = "第一行\r\n修改后\r\n"
+    (non_python / filename).write_bytes(original.encode())
+    which = desktop_service.shutil.which
+
+    def find_executable(name):
+        if name in {"npm", "go", "cargo"}:
+            return name if name in toolchains else None
+        return which(name)
+
+    monkeypatch.setattr(desktop_service.shutil, "which", find_executable)
+    finish = LLMResponse(tool_calls=[ToolCallRequest("finish", "finish", {"summary": "Done"})])
+
+    class ProjectLLM(MockLLMClient):
+        def chat(self, messages, tools=None):
+            assert guidance in messages[0]["content"]
+            assert "python -c" not in messages[0]["content"] and "pytest" not in messages[0]["content"]
+            assert "run_test" not in {tool["function"]["name"] for tool in tools}
+            return super().chat(messages, tools)
+
+    service = DesktopStudioService(non_python, load_workspace_dotenv=False,
+                                   llm_factory=lambda _: ProjectLLM([finish]))
+    with running(service, token=TOKEN) as port:
+        files = [item["path"] for item in api(port, f"{FILES}/list")[1]["entries"]]
+        assert set(files) == ({filename, manifest} if manifest else {filename})
+        hits = api(port, f"{FILES}/list?" + urlencode({"query": "示例"}))[1]["entries"]
+        assert [item["path"] for item in hits] == [filename]
+        read = f"{FILES}/read?" + urlencode({"path": filename})
+        assert api(port, read)[1]["content"] == original
+        assert api(port, f"{FILES}/write", "POST", {"path": filename, "content": updated})[0] == 200
+        assert api(port, read)[1]["content"] == updated
+        assert (non_python / filename).read_bytes() == updated.encode()
+        code, job = api(port, START, "POST", {"task": "Review the project", "with_verification": True})
+        assert code == 202
+        assert request(port, f"{JOB_PATH}/{job['job_id']}/events", token=TOKEN)[0] == 200
+        assert api(port, f"{JOB_PATH}/{job['job_id']}")[1]["status"] == "finished"

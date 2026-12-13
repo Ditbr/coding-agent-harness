@@ -22,13 +22,14 @@ from harness.dashboard.loader import DashboardStore
 from harness.dashboard.server import _BAD_ESCAPE, _CSP, _check_path, _parameter, _read_index
 from harness.mcp.protocol import MCPProtocolError, parse_json
 
-from .service import DesktopStudioService, SolveConflictError, _Redactor
+from .service import DesktopStudioService, SolveConflictError, _Redactor, classify_error_code
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 _MAX_BODY = 256 * 1024
 _MAX_WRITE_BODY = 560 * 1024
 _STUDIO = "/api/studio/"
 _JOBS = _STUDIO + "solve/jobs"
+_HISTORY_CLEAR = _STUDIO + "solve/history/clear"
 _SETTINGS = _STUDIO + "settings"
 _SETTINGS_TEST = _SETTINGS + "/test"
 _FILES = _STUDIO + "files/"
@@ -156,7 +157,10 @@ def create_desktop_server(
 
         def _error(self, code: int, message: str) -> None:
             self.close_connection = True
-            self._json(code, {"error": message})
+            result = {"error": message}
+            if error_code := classify_error_code(code, message, local_auth=True):
+                result["error_code"] = error_code
+            self._json(code, result)
 
         def __getattr__(self, name: str) -> Callable[[], None]:
             if name.startswith("do_"):
@@ -216,7 +220,7 @@ def create_desktop_server(
         def _dispatch(self) -> None:
             try:
                 path, query = _target(self.requestline)
-                sensitive = (path == _CREDENTIALS or path == _APPROVALS or path.startswith(_APPROVALS + "/")
+                sensitive = (path in (_CREDENTIALS, _APPROVALS, _HISTORY_CLEAR) or path.startswith(_APPROVALS + "/")
                              or (path.startswith(_JOBS + "/") and path.endswith("/rollback")))
                 self._check_host(required=sensitive)
                 is_studio = path.startswith(_STUDIO)
@@ -378,7 +382,11 @@ def create_desktop_server(
                 else:
                     self._solve_job(path, body)
             elif self.command == "POST":
-                if path == _STUDIO + "solve/start":
+                if path == _HISTORY_CLEAR:
+                    if body:
+                        raise ValueError("Clear history does not accept parameters")
+                    self._json(200, studio.clear_history())
+                elif path == _STUDIO + "solve/start":
                     if any(key in body and body[key] is None for key in (
                         "repo", "max_steps", "max_cost_usd", "thinking", "with_compaction",
                         "with_loop_recovery", "daily_max_cost_usd", "monthly_max_cost_usd",

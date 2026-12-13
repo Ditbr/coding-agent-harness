@@ -1580,14 +1580,14 @@ test("Studio proxy allows only declared APIs and serves translations alongside t
   assert.ok(literal);
   const route = runInNewContext(literal);
   const id = "ab".repeat(16);
-  for (const allowed of ["status", "git/check", "settings", "settings/test", "solve/start", "solve/jobs", "solve/jobs/" + id,
+  for (const allowed of ["status", "git/check", "settings", "settings/test", "solve/start", "solve/history/clear", "solve/jobs", "solve/jobs/" + id,
     "solve/jobs/" + id + "/events", "solve/jobs/" + id + "/cancel", "mcp/discover", "mcp/config-example", "pool/status", "pool/gc",
     "solve/jobs/" + id + "/rollback", "approvals", "approvals/" + id + "/decision",
     "files/list", "files/read", "files/write", "files/mkdir", "files/rename", "files/delete",
     "terminal/status", "terminal/exec", "terminal/cancel"]) {
     assert.ok(route.test("/api/studio/" + allowed), allowed);
   }
-  for (const denied of ["credentials", "approvals/decision", "settings/", "settings/reset", "settings/test/extra", "settings%2ftest", "solve/jobs/", "solve/jobs/cancel",
+  for (const denied of ["credentials", "approvals/decision", "settings/", "settings/reset", "settings/test/extra", "settings%2ftest", "solve/history", "solve/history/clear/extra", "solve/jobs/", "solve/jobs/cancel",
     "solve/jobs/" + id.toUpperCase(), "solve/jobs/" + id + "/extra", "solve/jobs/" + id.slice(1), "../settings", "pool/unknown", "files/exec", "files/read/extra", "terminal/shell", "terminal/exec/extra"]) {
     assert.equal(route.test("/api/studio/" + denied), false, denied);
   }
@@ -2000,12 +2000,17 @@ test("real workspace pool routes tokens, shares settings, and stops backend proc
       await a.body.cancel();
       await b.body.cancel();
     }
-    assert.equal((await request("solve/jobs", "f".repeat(64))).status, 401);
+    const stale = await request("solve/jobs", "f".repeat(64));
+    assert.equal(stale.status, 401);
+    assert.equal((await stale.json()).error_code, "workspace_session_expired");
     assert.equal((await request("solve/jobs", null)).status, 401);
     assert.equal((await request("solve/jobs", alpha.token, { origin: "https://example.invalid" })).status, 403);
     const crossToken = await fetch(beta.apiBaseUrl + "/api/studio/solve/jobs", { headers: { "X-Harness-Token": alpha.token } });
     assert.equal(crossToken.status, 401);
-    await crossToken.body.cancel();
+    assert.equal((await crossToken.json()).error_code, "workspace_session_expired");
+    const cleared = await request("solve/history/clear", alpha.token, { data: {} });
+    assert.equal(cleared.status, 200);
+    assert.deepEqual(await cleared.json(), { cleared: 0, retained_active: 0 });
     const saved = await request("settings", alpha.token, {
       data: { llm: {
         model: "synthetic-model", api_key: "synthetic-fixture-key",
@@ -2789,4 +2794,345 @@ test("Markdown answers render as injection-free DOM previews with a Preview/Raw 
     ".md-code-copy", ".md-toggle button[aria-pressed=true]"]) {
     assert.ok(css.includes(selector), selector);
   }
+});
+
+test("Stage 4B interface modes, plain-language errors and restored history work offline", async t => {
+  const [source, renderer] = await Promise.all([read("renderer/i18n.js"), read("renderer/app.js")]);
+  const { i18n } = i18nContext(source, "zh-CN");
+  const storage = new Map();
+  const requests = [];
+  const sessions = [];
+  const reply = (json, ok = true, status = 200) => ({ ok, status, json: async () => json });
+  const baseFetch = (route, { method = "GET", body } = {}) => {
+    requests.push([route, method, body]);
+    if (route === "/api/studio/solve/jobs") return reply({ jobs: [] });
+    if (route === "/api/studio/solve/history/clear") return reply({ cleared: 2, retained_active: 1 });
+    if (route === "/api/studio/git/check") return reply({ status: "ok" });
+    return reply({});
+  };
+
+  const openWindow = (globals = {}) => {
+    const nodes = new Map();
+    const element = (tag = "") => {
+      let own = "";
+      const node = {
+        tag,
+        children: [],
+        dataset: {},
+        attributes: new Map(),
+        classList: { add() {}, toggle() {} },
+        listeners: new Map(),
+        style: { setProperty(name, value) { this[name] = value; } },
+        type: "",
+        open: false,
+        hidden: false,
+        disabled: false,
+        append(...children) { this.children.push(...children); },
+        before(child) { this.children.unshift(child); },
+        replaceChildren(...children) { own = ""; this.children = children; },
+        get firstElementChild() { return this.children[0]; },
+        contains(other) { return this.children.includes(other); },
+        addEventListener(type, listener) { this.listeners.set(type, listener); },
+        setAttribute(name, value) { this.attributes.set(name, String(value)); },
+        getAttribute(name) { return this.attributes.get(name); },
+        removeAttribute(name) { this.attributes.delete(name); },
+        querySelector(name) { return this.children.find(child => child.tag === name); },
+        querySelectorAll() { return []; },
+        matches() { return false; },
+        focus() {}, select() {}, setSelectionRange() {},
+      };
+      Object.defineProperty(node, "textContent", {
+        get: () => own + node.children.map(child => child.textContent ?? "").join(""),
+        set: value => { own = String(value ?? ""); node.children = []; },
+        enumerable: true,
+      });
+      let stored = "";
+      Object.defineProperty(node, "value", {
+        get: () => stored,
+        set: next => { stored = next == null ? "" : String(next); },
+        enumerable: true,
+      });
+      return node;
+    };
+    const byId = id => {
+      if (!nodes.has(id)) nodes.set(id, element());
+      return nodes.get(id);
+    };
+    const tabs = ["solve", "dashboard", "mcp", "pool", "settings"].map(panel => {
+      const tab = byId("tab-" + panel);
+      tab.dataset.panel = panel;
+      return tab;
+    });
+    const context = {
+      window: {
+        HarnessI18n: i18n, addEventListener() {},
+        harnessDesktop: {
+          getSession: async () => {
+            sessions.push("getSession");
+            return {
+              apiBaseUrl: "http://127.0.0.1:49400", token: "synthetic-stage4b-token",
+              activeWorkspaceId: "fixture-a", platform: "linux", trustWorkspace: true,
+              workspaces: [{ id: "fixture-a", workspaceDir: "/fixture/a",
+                token: "synthetic-stage4b-token", trustWorkspace: true }],
+            };
+          },
+        },
+      },
+      document: {
+        documentElement: { dataset: {}, lang: "" },
+        body: { dataset: {} },
+        getElementById: byId,
+        querySelectorAll: selector => (selector === "#tabs [role=tab]" ? tabs : []),
+        createElement: name => element(name),
+        createElementNS: (_namespace, name) => element(name),
+        createTextNode: text => ({ isText: true, children: [], textContent: String(text) }),
+        createDocumentFragment: () => element("fragment"),
+      },
+      localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
+      AbortController, URL, URLSearchParams, clearTimeout, setTimeout, crypto: webcrypto,
+      ResizeObserver: class { observe() {} },
+    };
+    const setup = renderer.slice(0, renderer.indexOf("\nbuildSettings();")) + `
+      renderKeyHints = renderPool = renderGc = renderDiscovery = renderProviderPresets =
+        renderKeychain = renderApproval = renderOnboarding = renderBrowserState = renderFiles =
+        renderFileAction = renderFileBreadcrumbs = renderFileViewer = translateWorkspaceOutput =
+        openDashboard = syncBrowserViewport = syncDashboardLanguage = renderStepsBar =
+        renderRestrictedNotices = renderGitState = renderWorkspace = renderBudget =
+        scheduleSnapshot = followThread = updateGateway = renderWorkbenchCapabilities =
+        editViewControls = updateControls = generateConfig = refreshPool = () => {};
+      loadSettings = async () => {};
+      buildSettings();
+      bindStage4B();
+      session = {
+        apiBaseUrl: "http://127.0.0.1:49400", token: "synthetic-stage4b-token",
+        activeWorkspaceId: "fixture-a", platform: "linux", trustWorkspace: true,
+        workspaces: [{ id: "fixture-a", workspaceDir: "/fixture/a",
+          token: "synthetic-stage4b-token", trustWorkspace: true }],
+      };
+      workspaceStates.set("fixture-a", workspace);
+      ({
+        applyUiMode, getUiMode, selectTab, changeLanguage, message, problem, jsonApi,
+        renderHistory, renderThreadHeader, renderRollback, renderProbe, clearHistory, refreshJobs,
+        setJobs: jobs => { workspace.jobs = jobs; },
+        setHistory: history => { workspace.history = history; },
+        setThread: job => { thread = { snapshot: job, abort: new AbortController(), calls: new Map(), cards: [], cursor: 0 }; },
+        setProbe: value => { probe = value; renderProbe(); },
+        setRestricted: () => { session.trustWorkspace = false; renderHistoryClear(); },
+        panel: () => activePanel,
+      });
+    `;
+    return { vm: runInNewContext(setup, { ...context, setInterval() {}, ...globals }), byId };
+  };
+
+  const restoredJob = {
+    job_id: "job-restored", status: "interrupted", task: "restored task", steps: 1, patch: "",
+    persisted: true, rollback_available: false, rollback_status: "unavailable",
+    rollback_reason: "Rollback is only available in the session that ran the task.",
+  };
+
+  await t.test("standard mode hides advanced entries and developer mode expands them without losing the draft", () => {
+    const { vm, byId } = openWindow();
+    assert.equal(vm.getUiMode(), "standard");
+    for (const panel of ["dashboard", "mcp", "pool"]) assert.equal(byId("tab-" + panel).hidden, true, panel);
+    assert.equal(byId("run-extras").hidden, true);
+    assert.equal(byId("mode-standard").getAttribute("aria-pressed"), "true");
+    assert.equal(byId("mode-developer").getAttribute("aria-pressed"), "false");
+
+    byId("task").value = "draft task";
+    byId("max-steps").value = "7";
+    byId("run-extras").open = true;
+    byId("mode-developer").listeners.get("click")();
+    assert.equal(storage.get("harness-ui-mode"), "developer");
+    for (const panel of ["dashboard", "mcp", "pool"]) assert.equal(byId("tab-" + panel).hidden, false, panel);
+    assert.equal(byId("run-extras").hidden, false);
+    assert.equal(byId("run-extras").open, true);
+    assert.equal(byId("mode-developer").getAttribute("aria-pressed"), "true");
+    assert.equal(byId("task").value, "draft task");
+    assert.equal(byId("max-steps").value, "7");
+
+    vm.selectTab(byId("tab-pool"));
+    assert.equal(vm.panel(), "pool");
+    byId("mode-standard").listeners.get("click")();
+    assert.equal(vm.panel(), "solve");
+    assert.equal(byId("tab-pool").hidden, true);
+    assert.equal(byId("pool").hidden, true);
+    assert.equal(byId("solve").hidden, false);
+    assert.equal(byId("task").value, "draft task");
+    assert.equal(byId("max-steps").value, "7");
+
+    byId("mode-developer").listeners.get("click")();
+    const reopened = openWindow();
+    assert.equal(reopened.vm.getUiMode(), "developer");
+    assert.equal(reopened.byId("tab-dashboard").hidden, false);
+    assert.equal(reopened.byId("run-extras").hidden, false);
+  });
+
+  await t.test("known error codes render a plain sentence, an action and only the desensitized code", () => {
+    const { vm, byId } = openWindow();
+    const expected = {
+      provider_auth_failed: ["errorProviderAuth", "errorOpenSettings"],
+      workspace_session_expired: ["errorWorkspaceSession", "errorReconnect"],
+      provider_rate_limited: ["errorRateLimited", null],
+      provider_quota_exceeded: ["errorQuota", "errorOpenSettings"],
+      provider_timeout: ["errorTimeout", "errorOpenSettings"],
+      missing_git: ["errorMissingGit", "gitRecheck"],
+      budget_limit_exceeded: ["errorBudgetLimit", "errorOpenSettings"],
+    };
+    for (const [code, [textKey, actionKey]] of Object.entries(expected)) {
+      vm.problem("solve-message", "requestFailed", { detail: "Traceback (most recent call last)", code });
+      const node = byId("solve-message");
+      assert.equal(node.hidden, false, code);
+      const notice = node.children[0];
+      assert.equal(notice.children[0].textContent, i18n.t(textKey), code);
+      assert.equal(notice.children.at(-1).textContent, i18n.t("errorCodeLabel", { code }), code);
+      assert.equal(notice.children.some(child => String(child.textContent).includes("Traceback")), false, code);
+      if (actionKey) {
+        const button = notice.children[1];
+        assert.equal(button.textContent, i18n.t(actionKey), code);
+        assert.equal(button.dataset.i18n, actionKey, code);
+      } else {
+        assert.equal(notice.children.length, 2, code);
+      }
+    }
+
+    vm.problem("solve-message", "requestFailed", { detail: "plain failure" });
+    assert.equal(byId("solve-message").children.length, 0);
+    assert.equal(byId("solve-message").textContent, i18n.t("requestFailed") + "\nplain failure");
+  });
+
+  await t.test("error actions open Settings, reconnect the workspace and recheck Git", async () => {
+    requests.length = 0;
+    sessions.length = 0;
+    const { vm, byId } = openWindow({ fetch: baseFetch });
+    vm.problem("solve-message", "requestFailed", { code: "provider_auth_failed" });
+    byId("solve-message").children[0].children[1].listeners.get("click")();
+    assert.equal(vm.panel(), "settings");
+    assert.equal(byId("settings").hidden, false);
+
+    vm.problem("solve-message", "requestFailed", { code: "workspace_session_expired" });
+    byId("solve-message").children[0].children[1].listeners.get("click")();
+    await delay(0);
+    assert.equal(sessions.length, 1);
+
+    vm.problem("solve-message", "requestFailed", { code: "missing_git" });
+    byId("solve-message").children[0].children[1].listeners.get("click")();
+    await delay(0);
+    assert.equal(requests.at(-1)[0], "/api/studio/git/check");
+  });
+
+  await t.test("language switching refreshes notices and buttons in place", () => {
+    const { vm, byId } = openWindow();
+    vm.problem("solve-message", "requestFailed", { code: "provider_quota_exceeded" });
+    assert.equal(byId("solve-message").children[0].children[0].textContent, i18n.t("errorQuota"));
+    vm.changeLanguage("en");
+    assert.equal(byId("solve-message").children[0].children[0].textContent,
+      i18n.dictionaries.en.errorQuota);
+    assert.equal(byId("solve-message").children[0].children[1].textContent,
+      i18n.dictionaries.en.errorOpenSettings);
+    assert.equal(byId("solve-message").children[0].children[2].textContent, "Error code provider_quota_exceeded");
+    vm.changeLanguage("zh-CN");
+  });
+
+  await t.test("failed Solve summaries and connection tests show the coded notice instead of raw output", () => {
+    const { vm, byId } = openWindow();
+    vm.setThread({ job_id: "job-failed", status: "error", task: "fixture task", steps: 2, patch: "",
+      summary: "Solve failed", errors: ["boom"], error_code: "provider_timeout" });
+    vm.renderThreadHeader();
+    const summary = byId("summary-notice");
+    assert.equal(summary.hidden, false);
+    assert.equal(summary.children[0].children[0].textContent, i18n.t("errorTimeout"));
+    assert.equal(byId("summary-errors").textContent, "boom");
+
+    vm.setProbe({ ok: false, status_code: 401, detail: "Traceback (most recent call last)",
+      error_code: "provider_auth_failed" });
+    const output = byId("probe-result");
+    assert.equal(output.hidden, false);
+    assert.equal(output.children.some(child => child.tag === "pre"), false);
+    const row = output.children.at(-1);
+    assert.equal(row.className, "notice");
+    assert.equal(row.children[0].children[0].textContent, i18n.t("errorProviderAuth"));
+
+    vm.setProbe({ ok: false, detail: "Connection timed out" });
+    assert.equal(byId("probe-result").children.at(-1).tag, "pre");
+    assert.equal(byId("probe-result").children.at(-1).textContent, i18n.t("probeTimeout"));
+  });
+
+  await t.test("restored interrupted jobs stay read-only with rollback disabled and explained", () => {
+    const { vm, byId } = openWindow();
+    vm.setJobs([restoredJob]);
+    vm.renderHistory();
+    const button = byId("recent-jobs").children[0].children[0].children[0];
+    assert.equal(button.children[0].dataset.tone, "warm");
+    assert.equal(button.children[2].textContent, i18n.t("interrupted"));
+    assert.equal(button.children[2].dataset.tone, "warm");
+    assert.equal(button.children[3].textContent, i18n.t("historyRestored"));
+
+    vm.setThread(restoredJob);
+    vm.renderRollback();
+    assert.equal(byId("rollback-job").disabled, true);
+    assert.equal(byId("rollback-reason").hidden, false);
+    assert.equal(byId("rollback-reason").textContent, restoredJob.rollback_reason);
+
+    vm.setThread({ job_id: "job-live", status: "success", task: "live task", steps: 1,
+      rollback_available: true, rollback_status: "available", rollback_reason: null });
+    vm.renderRollback();
+    assert.equal(byId("rollback-job").disabled, false);
+    assert.equal(byId("rollback-reason").hidden, true);
+  });
+
+  await t.test("degraded history shows a non-blocking read-only hint", () => {
+    const { vm, byId } = openWindow();
+    vm.setHistory({ persisted_count: 3, degraded: true, degraded_reason: "history.db is locked" });
+    vm.renderHistory();
+    assert.equal(byId("history-degraded").hidden, false);
+    assert.equal(byId("history-degraded").textContent,
+      i18n.t("historyDegraded") + "\nhistory.db is locked");
+    vm.setHistory({ persisted_count: 3, degraded: false, degraded_reason: null });
+    vm.renderHistory();
+    assert.equal(byId("history-degraded").hidden, true);
+  });
+
+  await t.test("clearing history confirms first, posts an empty body and refreshes the session list", async () => {
+    requests.length = 0;
+    const { vm, byId } = openWindow({ fetch: baseFetch });
+    vm.setJobs([restoredJob]);
+    vm.renderHistory();
+    assert.equal(byId("clear-history").hidden, false);
+    assert.equal(byId("clear-history-confirm").hidden, true);
+
+    byId("clear-history").listeners.get("click")();
+    assert.equal(byId("clear-history").hidden, true);
+    assert.equal(byId("clear-history-confirm").hidden, false);
+    assert.equal(byId("clear-history-message").hidden, true);
+    assert.equal(requests.length, 0);
+
+    byId("clear-history-confirm-button").listeners.get("click")();
+    await delay(0);
+    const cleared = requests.find(([route]) => route === "/api/studio/solve/history/clear");
+    assert.deepEqual(cleared, ["/api/studio/solve/history/clear", "POST", "{}"]);
+    assert.equal(byId("clear-history-message").textContent,
+      i18n.t("historyCleared", { cleared: 2, retained: 1 }));
+    assert.equal(byId("clear-history-confirm").hidden, true);
+    assert.equal(byId("clear-history").hidden, false);
+    assert.equal(requests.at(-1)[0], "/api/studio/solve/jobs");
+
+    byId("clear-history").listeners.get("click")();
+    byId("clear-history-cancel").listeners.get("click")();
+    assert.equal(byId("clear-history-confirm").hidden, true);
+    assert.equal(byId("clear-history").hidden, false);
+    assert.equal(requests.filter(([route]) => route === "/api/studio/solve/history/clear").length, 1);
+    assert.ok(vm);
+  });
+
+  await t.test("restricted workspaces cannot clear history", async () => {
+    requests.length = 0;
+    const { vm, byId } = openWindow({ fetch: baseFetch });
+    vm.setRestricted();
+    vm.renderHistory();
+    assert.equal(byId("clear-history").disabled, true);
+    byId("clear-history").listeners.get("click")();
+    byId("clear-history-confirm-button").listeners.get("click")();
+    await delay(0);
+    assert.equal(requests.length, 0);
+  });
 });

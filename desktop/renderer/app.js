@@ -8,7 +8,7 @@ const messages = new Map();
 const statusKeys = {
   running: "running", cancelling: "cancelling", cancelled: "cancelled",
   success: "success", finished: "success", error: "error", budget_exceeded: "budget_exceeded",
-  max_steps: "max_steps", loop_detected: "loop_detected",
+  max_steps: "max_steps", loop_detected: "loop_detected", interrupted: "interrupted",
 };
 let session;
 let workspaceRequests = new AbortController();
@@ -16,6 +16,7 @@ let activePanel = "solve";
 const workspaceStates = new Map();
 let workspace = createWorkspaceState();
 let thread;
+let historyClearing = false;
 
 const composerFields = [
   "task", "thinking", "explorer", "repomap", "verification", "compaction",
@@ -50,6 +51,7 @@ function createWorkspaceState() {
   return {
     requests: new AbortController(),
     jobs: [], jobsRequest: 0, historyState: "noThreads", submitting: false,
+    history: null, historyArmed: false,
     pendingCancels: new Set(),
     terminal: { status: { cwd: "", running: false }, history: [], index: 0, draft: "" },
     git: null, gitRequest: 0, gitChecking: false, gitError: false,
@@ -402,16 +404,56 @@ function createMarkdownBlock(text) {
   return block;
 }
 
+const errorNotices = {
+  provider_auth_failed: { text: "errorProviderAuth", action: "errorOpenSettings" },
+  workspace_session_expired: { text: "errorWorkspaceSession", action: "errorReconnect" },
+  provider_rate_limited: { text: "errorRateLimited" },
+  provider_quota_exceeded: { text: "errorQuota", action: "errorOpenSettings" },
+  provider_timeout: { text: "errorTimeout", action: "errorOpenSettings" },
+  missing_git: { text: "errorMissingGit", action: "gitRecheck" },
+  budget_limit_exceeded: { text: "errorBudgetLimit", action: "errorOpenSettings" },
+};
+const errorActions = {
+  errorOpenSettings: () => selectTab(byId("tab-settings"), true),
+  errorReconnect: () => { void reconnectWorkspace(); },
+  gitRecheck: () => { void recheckGit(); },
+};
+
+// A known code replaces the raw failure text with a plain sentence, a direct
+// action and the desensitized code label.
+function errorNoticeNodes(code) {
+  if (typeof code !== "string" || !Object.hasOwn(errorNotices, code)) return null;
+  const entry = errorNotices[code];
+  const nodes = document.createDocumentFragment();
+  nodes.append(element("span", t(entry.text), "notice-text"));
+  if (entry.action) {
+    const button = translated("button", entry.action);
+    button.type = "button";
+    button.addEventListener("click", errorActions[entry.action]);
+    nodes.append(button);
+  }
+  nodes.append(element("small", t("errorCodeLabel", { code }), "notice-code mono"));
+  return nodes;
+}
+
+function renderNotice(node, code) {
+  const notice = errorNoticeNodes(code);
+  node.hidden = !notice;
+  node.replaceChildren(...(notice ? [notice] : []));
+}
+
 function renderMessage(id) {
   const node = byId(id);
   const state = messages.get(id);
-  node.textContent = state ? t(state.key, state.params) + (state.detail ? "\n" + state.detail : "") : "";
+  const notice = state ? errorNoticeNodes(state.code) : null;
+  if (notice) node.replaceChildren(notice);
+  else node.textContent = state ? t(state.key, state.params) + (state.detail ? "\n" + state.detail : "") : "";
   node.hidden = !state;
   node.classList.toggle("error", Boolean(state?.error));
 }
 
-function message(id, key, { params, detail, error = false } = {}) {
-  if (key) messages.set(id, { key, params, detail, error });
+function message(id, key, { params, detail, error = false, code } = {}) {
+  if (key) messages.set(id, { key, params, detail, error, code });
   else messages.delete(id);
   renderMessage(id);
 }
@@ -426,7 +468,58 @@ const localizedErrors = {
 function problem(id, key, error) {
   const detail = error?.detail;
   const known = detail && Object.hasOwn(localizedErrors, detail);
-  message(id, known ? localizedErrors[detail] : key, { error: true, detail: known ? "" : detail });
+  message(id, known ? localizedErrors[detail] : key, { error: true, detail: known ? "" : detail, code: error?.code });
+}
+
+const uiModeStorageKey = "harness-ui-mode";
+const uiModes = new Set(["standard", "developer"]);
+const advancedPanels = ["dashboard", "mcp", "pool"];
+let uiMode;
+
+function getUiMode() {
+  if (uiMode) return uiMode;
+  try {
+    const saved = localStorage.getItem(uiModeStorageKey);
+    if (uiModes.has(saved)) return saved;
+  } catch {
+    // The mode stays available for this window when storage is blocked.
+  }
+  return "standard";
+}
+
+// Standard mode only hides the advanced entry points. Drafts, the selected
+// thread, workspace trust and budget state stay untouched.
+function applyUiMode(mode) {
+  uiMode = uiModes.has(mode) ? mode : "standard";
+  try {
+    localStorage.setItem(uiModeStorageKey, uiMode);
+  } catch {
+    // Keep the selected mode for this window.
+  }
+  const developer = uiMode === "developer";
+  for (const panel of advancedPanels) byId("tab-" + panel).hidden = !developer;
+  byId("run-extras").hidden = !developer;
+  for (const [id, value] of [["mode-standard", "standard"], ["mode-developer", "developer"]]) {
+    byId(id).setAttribute("aria-pressed", String(value === uiMode));
+  }
+  if (!developer && advancedPanels.includes(activePanel)) selectTab(tabs[0]);
+}
+
+function bindStage4B() {
+  applyUiMode(getUiMode());
+  for (const [id, mode] of [["mode-standard", "standard"], ["mode-developer", "developer"]]) {
+    byId(id).addEventListener("click", () => applyUiMode(mode));
+  }
+  byId("clear-history").addEventListener("click", () => {
+    workspace.historyArmed = true;
+    message("clear-history-message");
+    renderHistoryClear();
+  });
+  byId("clear-history-confirm-button").addEventListener("click", () => { void clearHistory(); });
+  byId("clear-history-cancel").addEventListener("click", () => {
+    workspace.historyArmed = false;
+    renderHistoryClear();
+  });
 }
 
 async function api(route, { data, cursor, signal = workspaceRequests.signal, token = session?.token } = {}) {
@@ -443,6 +536,7 @@ async function api(route, { data, cursor, signal = workspaceRequests.signal, tok
     const error = new Error(t("requestFailed", { status: response.status }));
     error.status = response.status;
     error.detail = typeof detail?.error === "string" ? detail.error : undefined;
+    error.code = typeof detail?.error_code === "string" ? detail.error_code : undefined;
     throw error;
   }
   return response;
@@ -459,7 +553,7 @@ function statusKey(status) {
 function tone(status) {
   if (["success", "finished"].includes(status)) return "good";
   if (["error", "budget_exceeded", "max_steps", "loop_detected"].includes(status)) return "bad";
-  if (["running", "cancelling"].includes(status)) return "warm";
+  if (["running", "cancelling", "interrupted"].includes(status)) return "warm";
   return "";
 }
 
@@ -528,11 +622,54 @@ function jobRoute(job) {
   return "solve/jobs/" + encodeURIComponent(job.job_id);
 }
 
+function renderHistoryNotice() {
+  const history = workspace.history;
+  const degraded = Boolean(history?.degraded);
+  message("history-degraded", degraded ? "historyDegraded" : null, {
+    detail: degraded ? (history.degraded_reason ?? "") : "",
+  });
+}
+
+function renderHistoryClear() {
+  const armed = Boolean(workspace.historyArmed);
+  byId("clear-history").hidden = armed;
+  byId("clear-history").disabled = historyClearing || restrictedWorkspace() || !session?.token;
+  byId("clear-history-confirm").hidden = !armed;
+  byId("clear-history-confirm-button").disabled = historyClearing;
+  byId("clear-history-cancel").disabled = historyClearing;
+}
+
+async function clearHistory() {
+  const state = workspace;
+  const token = session?.token;
+  const signal = state.requests.signal;
+  if (historyClearing || restrictedWorkspace() || !token) return;
+  historyClearing = true;
+  message("clear-history-message", "historyClearing");
+  renderHistoryClear();
+  try {
+    const result = await jsonApi("solve/history/clear", { data: {}, token, signal });
+    if (signal.aborted) return;
+    state.historyArmed = false;
+    message("clear-history-message", "historyCleared", {
+      params: { cleared: result?.cleared ?? 0, retained: result?.retained_active ?? 0 },
+    });
+    await refreshJobs(state, token);
+  } catch (error) {
+    if (!signal.aborted) problem("clear-history-message", "historyClearFailed", error);
+  } finally {
+    historyClearing = false;
+    renderHistoryClear();
+  }
+}
+
 function renderHistory() {
   const list = byId("recent-jobs");
   const focused = list.contains(document.activeElement) ? document.activeElement.dataset.job : null;
   const nodes = document.createDocumentFragment();
   let restoreFocus;
+  renderHistoryNotice();
+  renderHistoryClear();
   if (!workspace.jobs.length) nodes.append(translated("li", workspace.historyState, "muted"));
   for (const job of workspace.jobs) {
     const button = element("button");
@@ -543,6 +680,11 @@ function renderHistory() {
     const dot = element("span", null, "dot");
     dot.dataset.tone = tone(job.status);
     button.append(dot, element("span", job.task, "thread-name"));
+    if (job.persisted) {
+      const status = element("span", t(statusKey(job.status)), "badge thread-badge");
+      status.dataset.tone = tone(job.status);
+      button.append(status, element("span", t("historyRestored"), "badge thread-badge"));
+    }
     button.addEventListener("click", () => selectThread(job));
     const row = element("li");
     row.append(button);
@@ -570,6 +712,7 @@ function renderThreadHeader() {
     byId("summary-errors").hidden = !errors.length;
     byId("summary-errors").textContent = errors.join("\n");
   }
+  renderNotice(byId("summary-notice"), complete ? job.error_code : null);
   renderRollback();
 }
 
@@ -1146,6 +1289,13 @@ function renderProbe() {
     const key = probe.model_found == null ? "probeUnknown" : probe.model_found ? "probeFound" : "probeMissing";
     output.append(element("span", t(key, { model: probe.model })));
   }
+  const notice = errorNoticeNodes(probe.error_code);
+  if (notice) {
+    const row = element("div", null, "notice");
+    row.replaceChildren(notice);
+    output.append(row);
+    return;
+  }
   if (probe.detail) {
     const detail = probe.detail === "Connection timed out" ? t("probeTimeout") : probe.detail;
     output.append(element("pre", detail, "details"));
@@ -1219,7 +1369,7 @@ async function testConnection() {
     probe = result;
     if (installed) gatewayProbe = probe.ok;
   } catch (error) {
-    if (!signal.aborted) probe = { ok: false, detail: error.detail };
+    if (!signal.aborted) probe = { ok: false, detail: error.detail, error_code: error.code };
   } finally {
     settingsBusy = false;
     if (signal.aborted) await loadSettings();
@@ -1241,6 +1391,7 @@ let approvalShownId = null;
 let onboardingOpen = false;
 let onboardingStep = 1;
 let onboardingBusy = false;
+let onboardingProbe = null;
 let onboardingDraft = { provider: null, base_url: "", requires_api_key: true };
 
 function usd(value) {
@@ -1499,9 +1650,13 @@ async function decideApproval(decision) {
 function renderRollback() {
   const button = byId("rollback-job");
   const job = thread?.snapshot;
+  const unavailable = job && !job.rollback_available ? (job.rollback_reason || t("rollbackUnavailable")) : "";
+  const reason = byId("rollback-reason");
   button.hidden = !job;
   button.disabled = !job?.rollback_available || restrictedWorkspace() || rollbackBusy;
-  button.title = job && !job.rollback_available ? (job.rollback_reason || t("rollbackUnavailable")) : "";
+  button.title = unavailable;
+  reason.textContent = unavailable;
+  reason.hidden = !unavailable;
 }
 
 async function rollbackJob() {
@@ -1632,18 +1787,26 @@ function selectOnboardingProvider(preset) {
   renderOnboarding();
 }
 
-function renderOnboardingProbe(result) {
+function renderOnboardingProbe(result = onboardingProbe) {
+  onboardingProbe = result ?? null;
   const output = byId("onboarding-probe");
-  output.hidden = !result;
+  output.hidden = !onboardingProbe;
   output.replaceChildren();
-  if (!result) return;
-  const badge = element("span", t(result.ok ? "probeOk" : "probeFailed"), "badge");
-  badge.dataset.tone = result.ok ? "good" : "bad";
+  if (!onboardingProbe) return;
+  const badge = element("span", t(onboardingProbe.ok ? "probeOk" : "probeFailed"), "badge");
+  badge.dataset.tone = onboardingProbe.ok ? "good" : "bad";
   output.append(badge);
-  if (result.status_code != null) output.append(element("span", t("probeHttp", { status: result.status_code })));
-  if (result.latency_ms != null) output.append(element("span", t("probeLatency", { ms: result.latency_ms })));
-  if (result.detail) {
-    output.append(element("pre", result.detail === "Connection timed out" ? t("probeTimeout") : result.detail, "details"));
+  if (onboardingProbe.status_code != null) output.append(element("span", t("probeHttp", { status: onboardingProbe.status_code })));
+  if (onboardingProbe.latency_ms != null) output.append(element("span", t("probeLatency", { ms: onboardingProbe.latency_ms })));
+  const notice = errorNoticeNodes(onboardingProbe.error_code);
+  if (notice) {
+    const row = element("div", null, "notice");
+    row.replaceChildren(notice);
+    output.append(row);
+    return;
+  }
+  if (onboardingProbe.detail) {
+    output.append(element("pre", onboardingProbe.detail === "Connection timed out" ? t("probeTimeout") : onboardingProbe.detail, "details"));
   }
 }
 
@@ -2053,7 +2216,11 @@ async function refreshWorkspace() {
     byId("hub-config").value = result.default_mcp_config ?? "";
     applyGit(state, gitRequest, result.git);
     state.budget = result.budget ?? null;
-    if (state === workspace) renderBudget();
+    state.history = result.history ?? null;
+    if (state === workspace) {
+      renderBudget();
+      renderHistoryNotice();
+    }
   }).catch(() => {});
   await Promise.all([loadSettings(), refreshJobs(state, token), status]);
   if (signal.aborted) return;
@@ -2105,7 +2272,8 @@ function resetWorkspaceView() {
   setClear("clear-key", "api-key", false);
   setClear("clear-keys", "api-keys", false);
   for (const id of ["discover-message", "config-message", "pool-status", "gc-message", "settings-message",
-    "approval-message", "rollback-message", "onboarding-message"]) message(id);
+    "approval-message", "rollback-message", "onboarding-message", "history-degraded",
+    "clear-history-message"]) message(id);
   onboardingOpen = false;
   selectedProvider = null;
   credentialsStatus = null;
@@ -2119,6 +2287,8 @@ function resetWorkspaceView() {
   renderGc();
   newThread({ preservePanel: true });
   byId("run-extras").open = false;
+  workspace.historyArmed = false;
+  renderHistoryClear();
 }
 
 function restoreWorkspaceView() {
@@ -2196,6 +2366,15 @@ async function workspaceAction(action) {
   } catch (error) {
     message("workspace-message", "workspaceFailed", { error: true, detail: error.message });
     applySession(await desktop.getSession());
+  }
+}
+
+async function reconnectWorkspace() {
+  message("workspace-message");
+  try {
+    applySession(await desktop.getSession());
+  } catch (error) {
+    message("workspace-message", "workspaceFailed", { error: true, detail: error.message });
   }
 }
 
@@ -3115,6 +3294,7 @@ function changeLanguage(lang) {
   renderHistory();
   renderKeyHints();
   renderProbe();
+  renderOnboardingProbe();
   updateGateway();
   syncComposer();
   renderPool();
@@ -3145,6 +3325,7 @@ renderPool();
 changeLanguage(getLang());
 bindSidePanel();
 bindStage2B();
+bindStage4B();
 
 byId("lang-zh").addEventListener("click", () => changeLanguage("zh-CN"));
 byId("lang-en").addEventListener("click", () => changeLanguage("en"));
@@ -3231,14 +3412,16 @@ byId("settings-form").addEventListener("submit", event => {
 
 for (const tab of tabs) tab.addEventListener("click", () => selectTab(tab));
 byId("tabs").addEventListener("keydown", event => {
-  const index = tabs.findIndex(tab => tab.dataset.panel === activePanel);
+  const visible = tabs.filter(tab => !tab.hidden);
+  if (!visible.length) return;
+  const index = visible.findIndex(tab => tab.dataset.panel === activePanel);
   const next = {
-    ArrowDown: (index + 1) % tabs.length, ArrowUp: (index + tabs.length - 1) % tabs.length,
-    Home: 0, End: tabs.length - 1,
+    ArrowDown: (index + 1) % visible.length, ArrowUp: (index + visible.length - 1) % visible.length,
+    Home: 0, End: visible.length - 1,
   }[event.key];
   if (next === undefined) return;
   event.preventDefault();
-  selectTab(tabs[next], true);
+  selectTab(visible[next], true);
 });
 
 async function initialize() {

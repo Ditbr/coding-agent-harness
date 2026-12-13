@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 from _thread import LockType
-from collections import ChainMap, Counter, deque
+from collections import ChainMap, Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager, suppress
@@ -25,6 +25,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from http.client import HTTPException
 from pathlib import Path
 from threading import BoundedSemaphore, Condition, Lock, Thread, current_thread
 from threading import Event as StopEvent
@@ -39,6 +40,7 @@ from harness import __version__
 from harness.agent.controller import AgentController
 from harness.agent.explorer import READ_TOOLS
 from harness.config import HarnessConfig, LLMConfig, SandboxConfig, parse_api_keys
+from harness.context.manager import ContextManager
 from harness.events.schema import Event, EventType, Observation, utc_now_iso
 from harness.events.stream import EventStream, JsonlTrajectoryLogger
 from harness.llm.client import (
@@ -64,10 +66,47 @@ from harness.tools.aci import build_default_tool_registry
 from harness.tools.registry import ToolRegistry, ToolSpec
 
 from .budget import BudgetLedger, micro_usd
+from .history import HISTORY_FILES, ROLLBACK_UNAVAILABLE, DesktopHistoryStore, workspace_key
 
 
 class SolveConflictError(RuntimeError):
     """The service cannot accept another operation right now."""
+
+
+def classify_error_code(status_code: int | None, detail: str, *, local_auth: bool = False) -> str | None:
+    if local_auth:
+        return "workspace_session_expired" if status_code == 401 else None
+    detail = detail.casefold()
+    if status_code is None and (match := re.search(r"\bhttp(?: error)?\s+([1-5]\d{2})\b", detail)):
+        status_code = int(match[1])
+    if status_code in (401, 403):
+        return "provider_auth_failed"
+    if status_code == 402 or any(marker in detail for marker in (
+        "insufficient_quota", "insufficient quota", "quota exceeded", "quota has been exceeded",
+        "quota exhausted", "out of quota", "insufficient balance", "balance is insufficient",
+        "insufficient funds", "payment required", "credit balance is too low", "out of credits",
+        "billing_hard_limit_reached", "budget has been exceeded", "exceededbudget", "max budget",
+        "余额不足", "配额不足", "额度不足",
+    )):
+        return "provider_quota_exceeded"
+    if status_code == 429 or any(marker in detail for marker in ("rate limit", "rate_limit", "too many requests")):
+        return "provider_rate_limited"
+    if re.search(r"\b(?:missing git|git\b.{0,35}\b(?:not installed|not found|unavailable))", detail) or (
+        "no such file or directory" in detail and re.search(r"""['"]git['"]""", detail)
+    ):
+        return "missing_git"
+    if any(marker in detail for marker in (
+        "llm budget would be exceeded", "budget limit exceeded", "budget_exceeded",
+    )) or re.search(r"\bcost \$[\d.]+ reached ceiling\b", detail):
+        return "budget_limit_exceeded"
+    if status_code in (408, 504) or any(marker in detail for marker in (
+        "timed out", "timeout", "connection refused", "connection reset", "connection aborted",
+        "connection unavailable", "connection unreachable", "could not connect", "failed to connect", "unable to connect",
+        "network is unreachable", "no route to host", "name or service not known", "nodename nor servname",
+        "temporary failure in name resolution", "server closed connection", "remote end closed connection",
+    )):
+        return "provider_timeout"
+    return None
 
 
 _FILE_LIMIT = 512 * 1024
@@ -390,7 +429,10 @@ class _SolveWorkspaceRuntime(LocalWorkspaceRuntime):
         candidate = self.workspace_root / relative
         if (
             any(_protected_name(part, dotenv=True) for part in relative.parts)
-            or (self._settings_path is not None and candidate.is_relative_to(self._settings_path))
+            or (self._settings_path is not None and (
+                candidate.is_relative_to(self._settings_path)
+                or any(candidate.is_relative_to(self._settings_path.with_name(name)) for name in HISTORY_FILES)
+            ))
         ):
             raise PermissionError("Path is protected")
 
@@ -427,7 +469,8 @@ class _SolveWorkspaceRuntime(LocalWorkspaceRuntime):
             if self._settings_path is not None:
                 for private in (self._settings_path, *(
                     self._settings_path.with_name(name)
-                    for name in ("credentials.enc.json", "budget.sqlite", "budget.sqlite-wal", "budget.sqlite-shm")
+                    for name in ("credentials.enc.json", "budget.sqlite", "budget.sqlite-wal", "budget.sqlite-shm",
+                                 *HISTORY_FILES)
                 )):
                     if private.is_relative_to(self.workspace_root):
                         args += (f":(exclude,literal){private.relative_to(self.workspace_root)}",)
@@ -758,6 +801,7 @@ class _Job:
     patch: str = ""
     summary: str = ""
     errors: list[str] = field(default_factory=list)
+    error_code: str | None = None
 
     def snapshot(self, *, brief: bool = False) -> dict[str, Any]:
         data = {
@@ -777,6 +821,7 @@ class _Job:
             "cache_hit_rate": self.cached_tokens / self.prompt_tokens if self.prompt_tokens else None,
             "summary": self.summary,
             "errors": self.errors.copy(),
+            "error_code": self.error_code,
             "rollback_available": self.rollback_status == "available",
             "rollback_status": self.rollback_status,
             "rollback_reason": self.rollback_reason,
@@ -809,6 +854,25 @@ def _git_root(workspace: Path) -> Path | None:
     except (OSError, subprocess.SubprocessError):
         pass
     return None
+
+
+def _project_verification(runtime: _SolveWorkspaceRuntime) -> str | None:
+    """Return guidance for non-Python projects, which use the generic command tool."""
+    for manifests, executable, command in (
+        (("package.json",), "npm", "npm test"),
+        (("go.mod", "go.work"), "go", "GOPROXY=off GOTOOLCHAIN=local go test ./..."),
+        (("Cargo.toml",), "cargo", "cargo test --offline"),
+    ):
+        if any(runtime.file_exists(name) for name in manifests):
+            if shutil.which(executable) is None:
+                return f"{executable} is unavailable. Skip automated verification and report it as unverified."
+            return f"Use the project's test command (such as `{command}`) when relevant."
+    if any(runtime.file_exists(name) for name in ("pyproject.toml", "setup.py", "setup.cfg", "pytest.ini")) or any(
+        Path(path).suffix == ".py" for path in runtime._visible_files(".", regular_only=True)
+    ):
+        return None
+    return ("Review the resulting diff and use any checks documented by the project. "
+            "Report the result as unverified if no automated check is available.")
 
 
 def _load_mcp(path: str | Path) -> dict[str, MCPServerConfig]:
@@ -1197,20 +1261,16 @@ class _NoRedirect(HTTPRedirectHandler):
 def _probe_models(url: str, key: str, timeout: int) -> tuple[int, bytes]:
     request = Request(url, headers={"Authorization": f"Bearer {key}"} if key else {})
     deadline = time.monotonic() + timeout
-    try:
-        with build_opener(ProxyHandler({}), _NoRedirect()).open(request, timeout=timeout) as response:
-            body = bytearray()
-            while len(body) <= _PROBE_LIMIT:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError
-                chunk = response.read1(_PROBE_LIMIT + 1 - len(body))
-                if not chunk:
-                    break
-                body.extend(chunk)
-            return response.status, bytes(body)
-    except HTTPError as exc:
-        exc.close()
-        raise
+    with build_opener(ProxyHandler({}), _NoRedirect()).open(request, timeout=timeout) as response:
+        body = bytearray()
+        while len(body) <= _PROBE_LIMIT:
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            chunk = response.read1(_PROBE_LIMIT + 1 - len(body))
+            if not chunk:
+                break
+            body.extend(chunk)
+        return response.status, bytes(body)
 
 
 def _model_found(body: bytes, model: str) -> bool | None:
@@ -1253,7 +1313,6 @@ class DesktopStudioService:
         self._llm_factory = llm_factory
         self._changed = Condition()
         self._jobs: dict[str, _Job] = {}
-        self._finished_jobs: deque[str] = deque()
         self._max_concurrent_jobs = max_concurrent_jobs
         self._active_jobs: dict[str, _Job] = {}
         self._workers: dict[str, Thread] = {}
@@ -1281,6 +1340,8 @@ class DesktopStudioService:
                 raise ValueError("settings_file must be outside the runs directory")
             if self._settings_path.name in {"budget.sqlite", "budget.sqlite-shm", "budget.sqlite-wal"}:
                 raise ValueError("settings_file must be separate from the budget ledger")
+            if self._settings_path.name in HISTORY_FILES:
+                raise ValueError("settings_file must be separate from Solve history")
         self._overrides = _read_settings(self._settings_path) if self._settings_path is not None else {}
         self._legacy_secrets: tuple[str, ...] = ()
         if self._managed_secrets and (llm := self._overrides.get("llm")) is not None:
@@ -1291,6 +1352,14 @@ class DesktopStudioService:
         config, _, _ = self._config()
         _validate_public_settings(self._overrides, config.llm.resolved_api_keys())
         self._budget = BudgetLedger(self._settings_path.parent / "budget.sqlite" if self._settings_path else ":memory:")
+        self._workspace_key = workspace_key(self.repo)
+        self._history = DesktopHistoryStore(
+            self._settings_path, limit=_FINISHED_JOB_LIMIT,
+            read_only=restricted and self._settings_path is not None and self._settings_path.is_relative_to(self.repo),
+        )
+        self._restored_jobs = {
+            job["job_id"]: job for job in self._history.recover_workspace(self._workspace_key, limit=_FINISHED_JOB_LIMIT)
+        }
 
     def _require_trusted_workspace(self) -> None:
         if self._restricted:
@@ -1798,16 +1867,23 @@ class DesktopStudioService:
             self._refresh_redactors()
             return self._settings_snapshot(*self._config())
 
-    def _run_probe(self, url: str, key: str, timeout: int) -> tuple[int, bytes]:
+    def _run_probe(self, url: str, key: str, timeout: int) -> tuple[int, bytes, str]:
         # DNS and slow response headers can outlast a socket timeout. Bound the caller's
         # wait and keep stalled probes from accumulating background threads.
         if not self._probe_slots.acquire(blocking=False):
             raise SolveConflictError("Connection probes are busy")
-        result: Future[tuple[int, bytes]] = Future()
+        result: Future[tuple[int, bytes, str]] = Future()
 
         def run() -> None:
             try:
-                result.set_result(self._probe(url, key, timeout))
+                status, body = self._probe(url, key, timeout)
+                result.set_result((status, body, f"HTTP {status}"))
+            except HTTPError as exc:
+                body = b""
+                with suppress(OSError, HTTPException), exc:
+                    if exc.fp is not None and 400 <= exc.code < 500 and exc.code not in (401, 402, 403):
+                        body = exc.read(_PROBE_LIMIT)
+                result.set_result((exc.code, body, f"HTTP {exc.code}: {exc.reason}"))
             except Exception as exc:  # noqa: BLE001 - return probe errors to the waiting handler.
                 result.set_exception(exc)
             finally:
@@ -1851,25 +1927,24 @@ class DesktopStudioService:
         status_code = None
         model_found = None
         ok = False
+        error_code = None
         try:
-            status_code, body = self._run_probe(endpoint, key, timeout)
+            status_code, body, detail = self._run_probe(endpoint, key, timeout)
             ok = 200 <= status_code < 300
             if ok:
                 model_found = _model_found(body, model)
-            detail = f"HTTP {status_code}"
+            else:
+                error_code = classify_error_code(status_code, f"{detail}\n{body[:_PROBE_LIMIT].decode(errors='replace')}")
         except SolveConflictError:
             raise
-        except HTTPError as exc:
-            status_code = exc.code
-            detail = f"HTTP {exc.code}: {exc.reason}"
-            with suppress(OSError):
-                exc.close()
         except Exception as exc:  # noqa: BLE001 - surface probe failures as sanitized results.
             reason = exc.reason if isinstance(exc, URLError) else exc
             detail = "Connection timed out" if isinstance(reason, TimeoutError) else str(reason)
+            error_code = classify_error_code(None, detail)
         return {
             "ok": ok, "status_code": status_code, "latency_ms": int((time.monotonic() - started) * 1000),
             "model": redactor.text(model), "model_found": model_found, "detail": redactor.text(detail)[:1000],
+            **({"error_code": error_code} if not ok else {}),
         }
 
     def check_git(self) -> dict[str, Any]:
@@ -1919,6 +1994,11 @@ class DesktopStudioService:
             llm = cfg.llm
             active_jobs = [job.snapshot(brief=True) for job in reversed(self._active_jobs.values())]
             redactor = _Redactor(self._secrets())
+            history = {
+                "persisted_count": self._history.persisted_count(self._workspace_key),
+                "degraded": self._history.degraded,
+                "degraded_reason": self._history.degraded_reason,
+            }
         return redactor.mapping({
             "version": __version__,
             "restricted": self._restricted,
@@ -1935,6 +2015,7 @@ class DesktopStudioService:
             "active_job_count": len(active_jobs),
             "max_concurrent_jobs": self._max_concurrent_jobs,
             "git": self.check_git(),
+            "history": history,
             "budget": self._budget.summary(
                 daily_limit_usd=cfg.daily_max_cost_usd, monthly_limit_usd=cfg.monthly_max_cost_usd,
             ),
@@ -2015,6 +2096,7 @@ class DesktopStudioService:
                 sibling.overlapping = True
             self._workers[job.id] = worker
             self._active_jobs[job.id] = self._jobs[job.id] = job
+            self._history.upsert_job(self._workspace_key, job.snapshot())
             return job.snapshot()
 
     def _record(self, job: _Job, event: Event) -> Event:
@@ -2037,10 +2119,15 @@ class DesktopStudioService:
             metadata = event.payload.get("metadata", {})
             if metadata.get("finished"):
                 job.summary = job.redactor.text(str(metadata.get("summary", "")))
-        job.events.append(clean.to_dict())
+        entry = clean.to_dict()
+        job.events.append(entry)
         if len(job.events) > _JOB_EVENT_LIMIT:
             del job.events[0]
             job.discarded_events += 1
+        self._history.append_event(
+            self._workspace_key, job.id, job.discarded_events + len(job.events), event.event_type.value, entry,
+            snapshot=job.snapshot(),
+        )
         self._changed.notify_all()
         return clean
 
@@ -2129,8 +2216,9 @@ class DesktopStudioService:
                     runtime.checkpoint(_TASK_CHECKPOINT, as_patch_base=True)
                     checkpoint = True
                 _check_cancelled(job.stop)
+                verification = _project_verification(runtime)
                 tools = build_default_tool_registry(
-                    runtime, enable_verification=with_verification, repo=job.repo.name,
+                    runtime, enable_verification=with_verification and verification is None, repo=job.repo.name,
                     repo_map_query=job.task if with_repomap_tool else None,
                     repo_map_max_tokens=cfg.context.repo_map_max_tokens,
                 )
@@ -2151,18 +2239,33 @@ class DesktopStudioService:
                        else OpenAICompatibleClient(cfg.llm, budget=budget))
                 stream = EventStream()
                 stream.subscribe(record)
-                result = AgentController(
+                controller = AgentController(
                     _CancellableLLM(llm, budget, current_redactor, per_attempt=self._llm_factory is None), runtime,
                     _CancellableTools(tools, job.stop, current_redactor, before_write),
                     event_stream=stream, config=cfg, explorer_mode=explorer_mode,
-                ).run(job.task, run_id=job.id)
+                )
+                if verification is not None:
+                    prompt = re.sub(
+                        r"^3\. Reproduce and verify cleanly:.*$",
+                        f"3. Reproduce and verify in the foreground with tools already available in the workspace. "
+                        f"{verification} Do not install dependencies automatically.",
+                        controller.context.system_prompt, flags=re.MULTILINE,
+                    )
+                    controller.context = ContextManager(prompt, config=cfg.context)
+                result = controller.run(job.task, run_id=job.id)
                 with self._changed:
                     job.patch = job.redactor.text(result.patch)
                 status, summary = result.status, result.summary
         except _SolveCancelled:
             pass  # A cancellation is finalized with the latest worktree diff below.
         except Exception as exc:  # noqa: BLE001 - worker failures are reported in the job.
-            error(str(exc))
+            detail = str(exc)
+            with self._changed:
+                job.error_code = (
+                    "provider_timeout" if isinstance(exc, (TimeoutError, ConnectionError))
+                    else classify_error_code(exc.code if isinstance(exc, HTTPError) else None, detail)
+                )
+            error(detail)
         finally:
             if runtime is not None and (job.stop.is_set() or status == "error"):
                 try:
@@ -2196,6 +2299,13 @@ class DesktopStudioService:
                 job.rollback_reason = None if job.rollback_handle is not None else rollback_reason
                 if job.stop.is_set():
                     status, summary = "cancelled", "Solve cancelled"
+                    job.error_code = None
+                elif status == "budget_exceeded":
+                    job.error_code = "budget_limit_exceeded"
+                elif status == "error" and job.error_code is None:
+                    job.error_code = classify_error_code(None, summary)
+                job.status, job.summary = status, job.redactor.text(summary)
+                job.finished_at = utc_now_iso()
                 clean = self._record(job, Event(job.id, "local", job.steps, EventType.TASK_FINISHED, {
                     "status": status, "summary": summary, "patch_chars": len(job.patch),
                 }))
@@ -2207,35 +2317,57 @@ class DesktopStudioService:
                             logger.close()
                     except OSError as exc:
                         job.errors.append(job.redactor.text(str(exc)))
-                job.status, job.summary = status, job.redactor.text(summary)
-                job.finished_at = utc_now_iso()
+                        self._history.upsert_job(self._workspace_key, job.snapshot())
                 del self._active_jobs[job.id]
                 del self._workers[job.id]
-                self._finished_jobs.append(job.id)
-                if len(self._finished_jobs) > _FINISHED_JOB_LIMIT:
-                    del self._jobs[self._finished_jobs.popleft()]
+                finished = [(job_id, item["created_at"]) for job_id, item in reversed(self._restored_jobs.items())]
+                finished.extend((item.id, item.created_at) for item in self._jobs.values()
+                                if item.finished_at is not None)
+                if len(finished) > _FINISHED_JOB_LIMIT:
+                    oldest, _ = min(finished, key=lambda item: item[1])
+                    self._jobs.pop(oldest, None)
+                    self._restored_jobs.pop(oldest, None)
                 self._changed.notify_all()
 
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._changed:
-            return [job.snapshot(brief=True) for job in reversed(self._jobs.values())]
+            restored = [{key: deepcopy(value) for key, value in job.items() if key != "patch"}
+                        for job in self._restored_jobs.values()]
+            return [job.snapshot(brief=True) for job in reversed(self._jobs.values())] + restored
 
     def get_job(self, job_id: str) -> dict[str, Any]:
         with self._changed:
-            return self._jobs[job_id].snapshot()
+            job = self._jobs.get(job_id)
+            return job.snapshot() if job is not None else deepcopy(self._restored_jobs[job_id])
 
     def cancel_job(self, job_id: str) -> dict[str, Any]:
         with self._changed:
-            job = self._jobs[job_id]
+            job = self._jobs.get(job_id)
+            if job is None:
+                return deepcopy(self._restored_jobs[job_id])
             if job_id in self._active_jobs:
                 job.stop.set()
                 job.status = "cancelling"
+                self._history.upsert_job(self._workspace_key, job.snapshot())
                 self._changed.notify_all()
             return job.snapshot()
 
-    def rollback_job(self, job_id: str) -> dict[str, Any]:
+    def clear_history(self) -> dict[str, int]:
         self._require_trusted_workspace()
         with self._changed:
+            self._changed.wait_for(lambda: not self._rolling_back)
+            cleared = self._history.clear_workspace(self._workspace_key, exclude_job_ids=self._active_jobs)
+            if not self._history.degraded:
+                for job_id in self._jobs.keys() - self._active_jobs.keys():
+                    del self._jobs[job_id]
+                self._restored_jobs.clear()
+            return {"cleared": cleared, "retained_active": len(self._active_jobs)}
+
+    def rollback_job(self, job_id: str) -> dict[str, Any]:
+        with self._changed:
+            if job_id in self._restored_jobs:
+                raise SolveConflictError(ROLLBACK_UNAVAILABLE)
+            self._require_trusted_workspace()
             job = self._jobs[job_id]
             root = job.git_root
             if (self._closing or root is None or job.rollback_handle is None
@@ -2253,14 +2385,17 @@ class DesktopStudioService:
                     with self._changed:
                         job.rollback_status = "unavailable"
                         job.rollback_reason = "Git could not restore the task checkpoint"
+                        self._history.upsert_job(self._workspace_key, job.snapshot())
                     raise SolveConflictError(job.rollback_reason) from None
             with self._changed:
                 job.rollback_handle = None
                 if not restored:
                     job.rollback_status = "unavailable_drifted"
                     job.rollback_reason = "The Git index or worktree changed after the task ended"
+                    self._history.upsert_job(self._workspace_key, job.snapshot())
                     raise SolveConflictError(job.rollback_reason)
                 job.rollback_status = "rolled_back"
+                self._history.upsert_job(self._workspace_key, job.snapshot())
                 return job.snapshot()
         finally:
             with self._changed:
@@ -2270,18 +2405,20 @@ class DesktopStudioService:
     @contextmanager
     def watch_job_stream(self, job_id: str, disconnected: Callable[[], bool]) -> Iterator[None]:
         with self._changed:
-            job = self._jobs[job_id]
-            job.event_streams.add(disconnected)
+            job = self._jobs.get(job_id)
+            if job is not None:
+                job.event_streams.add(disconnected)
         try:
             yield
         finally:
             with self._changed:
-                job.event_streams.discard(disconnected)
-                if not job.event_streams:
-                    for approval in self._approvals.values():
-                        if approval.details["job_id"] == job_id:
-                            approval.decision = "disconnected"
-                self._changed.notify_all()
+                if job is not None:
+                    job.event_streams.discard(disconnected)
+                    if not job.event_streams:
+                        for approval in self._approvals.values():
+                            if approval.details["job_id"] == job_id:
+                                approval.decision = "disconnected"
+                    self._changed.notify_all()
 
     def subscribe_events(
         self, job_id: str, *, after: int = 0, heartbeat: float = 10.0,
@@ -2296,7 +2433,11 @@ class DesktopStudioService:
         if after < 0 or not math.isfinite(heartbeat) or heartbeat <= 0:
             raise ValueError("Event cursor must be nonnegative and heartbeat finite and positive")
         with self._changed:
-            job = self._jobs[job_id]
+            job = self._jobs.get(job_id)
+            if job is None:
+                snapshot = deepcopy(self._restored_jobs[job_id])
+                events = self._history.load_events(self._workspace_key, job_id, after=after)
+                return iter(events), lambda: snapshot
         # An open stream can finish even if the job is evicted from history.
         return self._events(job, after, heartbeat), job.snapshot
 
@@ -2390,6 +2531,7 @@ class DesktopStudioService:
             for job in self._active_jobs.values():
                 job.stop.set()
                 job.status = "cancelling"
+                self._history.upsert_job(self._workspace_key, job.snapshot())
             workers = tuple(self._workers.values())
             self._changed.notify_all()
         self.cancel_terminal()
@@ -2399,3 +2541,4 @@ class DesktopStudioService:
         with self._changed:
             self._changed.wait_for(lambda: not self._rolling_back)
             self._credentials.clear()
+            self._history.close()

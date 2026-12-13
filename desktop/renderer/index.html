@@ -35,10 +35,23 @@
     </nav>
     <section class="recents" aria-labelledby="recents-title">
       <h2 id="recents-title" data-i18n="recentThreads" data-i18n-title="recentScope"></h2>
+      <p id="history-degraded" class="message" role="status" hidden></p>
       <ul id="recent-jobs"><li class="muted" data-i18n="noThreads"></li></ul>
+      <div class="recents-actions">
+        <button id="clear-history" type="button" data-i18n="clearHistory"></button>
+        <div id="clear-history-confirm" class="confirm" role="group" data-i18n-aria="clearHistory" hidden>
+          <p data-i18n="clearHistoryConfirm"></p>
+          <div class="confirm-actions">
+            <button id="clear-history-confirm-button" class="danger" type="button" data-i18n="clearHistoryYes"></button>
+            <button id="clear-history-cancel" type="button" data-i18n="cancelAction"></button>
+          </div>
+        </div>
+        <p id="clear-history-message" class="message" role="status" hidden></p>
+      </div>
     </section>
     <div class="sidebar-footer">
       <button id="gateway" type="button" class="gateway"><span id="gateway-dot" class="dot"></span><span class="workspace-label"><strong id="current-model" data-i18n="noModel"></strong><small id="connection" role="status" data-i18n="connecting"></small></span><svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m10 7 5 5-5 5"/></svg></button>
+      <div class="mode-row"><span data-i18n="uiMode"></span><div class="segmented" role="group" data-i18n-aria="uiMode"><button id="mode-standard" type="button" aria-pressed="true" data-i18n="uiModeStandard"></button><button id="mode-developer" type="button" aria-pressed="false" data-i18n="uiModeDeveloper"></button></div></div>
       <div class="theme-row">
         <span data-i18n="theme"></span>
         <div class="theme-swatches" role="group" data-i18n-aria="theme">
@@ -106,7 +119,7 @@
                 </div>
               </div>
               <div id="events" class="events" role="log" data-i18n-aria="eventLog"></div>
-              <article id="thread-summary" class="thread-summary" hidden><h2 data-i18n="runSummary"></h2><div id="summary-text"></div><pre id="summary-errors" hidden></pre><div class="thread-actions"><button id="rollback-job" type="button" data-i18n="rollbackUndo" disabled></button><p id="rollback-message" class="message" role="status" hidden></p></div></article>
+              <article id="thread-summary" class="thread-summary" hidden><h2 data-i18n="runSummary"></h2><div id="summary-text"></div><div id="summary-notice" class="notice" role="status" hidden></div><pre id="summary-errors" hidden></pre><div class="thread-actions"><button id="rollback-job" type="button" data-i18n="rollbackUndo" disabled></button><p id="rollback-reason" class="muted" hidden></p><p id="rollback-message" class="message" role="status" hidden></p></div></article>
             </div>
           </div>
           <div class="composer-area">
