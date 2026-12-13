@@ -172,7 +172,9 @@ body[data-platform=darwin] .sidebar { padding-top: 40px; }
 .workspace-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .workspace-close { width: 26px; font-size: 16px; line-height: 1; }
 .workspace-count { margin-left: auto; color: var(--workspace-warm); }
+.workspace-status { flex: 0 0 auto; margin-left: auto; font-size: 10px; padding: 1px 6px; }
 #workspace-list .dot[data-tone=warm] { background: var(--workspace-warm); }
+#workspace-list .dot[data-tone=bad] { background: var(--red); }
 .workspace-close:hover, #choose-workspace:hover { background: var(--input); color: var(--text); }
 #workspace-message { margin: 4px 6px 0; font-size: 11px; }
 .gateway { width: 100%; justify-content: flex-start; text-align: left; min-width: 0; }
@@ -294,17 +296,27 @@ body[data-platform=darwin] .sidebar { padding-top: 40px; }
 }
 .git-banner[data-tone=warn] { background: var(--error-soft); border-bottom-color: var(--error-line); }
 .git-banner[data-tone=info] { background: var(--accent-soft); border-bottom-color: var(--accent-line); }
+.git-banner[data-tone=error] { background: var(--error-soft); border-bottom-color: var(--error-line); }
 .git-banner-icon { display: grid; place-items: center; flex: 0 0 auto; margin-top: 1px; }
 .git-banner-icon svg { width: 15px; height: 15px; }
 .git-banner[data-tone=warn] .git-banner-icon { color: var(--red); }
 .git-banner[data-tone=info] .git-banner-icon { color: var(--accent-ink); }
+.git-banner[data-tone=error] .git-banner-icon { color: var(--red); }
 .git-banner-body { display: grid; gap: 1px; min-width: 0; flex: 1; }
 .git-banner-body > * { overflow-wrap: anywhere; }
 #git-banner-title { color: var(--text); font-weight: 650; }
 .git-banner[data-tone=warn] #git-banner-title, #git-banner-error { color: var(--red); }
 .git-banner[data-tone=info] #git-banner-title { color: var(--accent-ink); }
+.git-banner[data-tone=error] #git-banner-title, #recovery-banner-error { color: var(--red); }
 #git-banner-hint { font: 11px/1.5 var(--mono); color: var(--text); }
 .git-banner button { flex: 0 0 auto; min-height: 26px; padding: 2px 9px; font-size: 12px; background: transparent; }
+.git-banner button.primary { background: var(--accent); color: var(--primary-ink); border-color: transparent; font-weight: 700; }
+.git-banner button.primary:hover:not(:disabled) { background: var(--primary-hover); }
+#recovery-banner-title { color: var(--text); font-weight: 650; }
+#recovery-banner-detail { font: 11px/1.5 var(--mono); color: var(--text); }
+#update-banner-title { color: var(--accent-ink); font-weight: 650; }
+#update-banner[data-tone=warn] #update-banner-title { color: var(--red); }
+.banner-actions { display: flex; flex: 0 0 auto; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
 
 .solve-body { position: relative; isolation: isolate; display: flex; min-height: 0; flex: 1; }
 .conversation { display: flex; flex-direction: column; min-width: 0; flex: 1; }
@@ -467,6 +479,8 @@ body[data-platform=darwin] .sidebar { padding-top: 40px; }
 .content > * + * { margin-top: 13px; }
 .card { padding: 15px; background: var(--surface); border: 1px solid var(--line); border-radius: 11px; min-width: 0; }
 .card-heading p { color: var(--muted); font-size: 12px; margin-top: 3px; }
+.update-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; color: var(--muted); }
+.update-row .segmented { margin-left: auto; }
 .form-stack { display: grid; align-content: start; gap: 12px; }
 .field { min-width: 0; display: grid; align-content: start; gap: 5px; }
 .field > span:first-child, .field > label { color: var(--muted); }
@@ -525,6 +539,14 @@ td:first-child { font-family: var(--mono); }
 .modal-header h2 { font-size: 15px; }
 .modal-subtitle { color: var(--muted); font-size: 12px; font-weight: 600; }
 .modal-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+.diagnostics-privacy {
+  display: grid; gap: 4px; padding: 9px 11px; border: 1px solid var(--accent-line);
+  border-radius: 9px; background: var(--accent-soft); color: var(--text); font-size: 12px;
+}
+.diagnostics-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 9px; font-size: 12px; }
+#diagnostics-tabs { flex-wrap: wrap; }
+#diagnostics-tabs button { font-family: var(--mono); }
+#diagnostics-content { max-height: 300px; }
 .approval-facts { display: grid; gap: 6px; margin: 0; }
 .approval-facts > div { display: grid; gap: 2px; }
 .approval-facts dt { color: var(--muted); font-size: 11px; }

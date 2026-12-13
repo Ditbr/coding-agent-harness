@@ -8,6 +8,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import time
 import tomllib
 from contextlib import ExitStack, closing, contextmanager
 from http.client import HTTPConnection
@@ -21,10 +22,12 @@ from urllib.parse import quote, urlencode
 import pytest
 
 from harness.__main__ import build_parser, main
+from harness.config import redact_diagnostic_text
 from harness.context.manager import ContextManager
 from harness.desktop import DesktopStudioService, SolveConflictError, create_desktop_server
 from harness.desktop import server as desktop_http
 from harness.desktop import service as desktop_service
+from harness.desktop.budget import RECONCILIATION_MARKER, BudgetLedger, BudgetReconciliationError
 from harness.events.schema import Observation, TokenUsage, ToolCallRequest
 from harness.events.stream import JsonlTrajectoryLogger
 from harness.llm.client import LLMResponse, MockLLMClient
@@ -2605,3 +2608,152 @@ def test_non_python_workspace_files_and_solve_verification(
         assert code == 202
         assert request(port, f"{JOB_PATH}/{job['job_id']}/events", token=TOKEN)[0] == 200
         assert api(port, f"{JOB_PATH}/{job['job_id']}")[1]["status"] == "finished"
+
+
+def test_diagnostic_redaction_preserves_loopback_and_removes_synthetic_markers():
+    # Synthetic fixtures, including RFC 5737 documentation addresses and example domains.
+    markers = (
+        "synthetic-explicit-credential", "synthetic-bearer-value", "synthetic-header-value",
+        "sk-synthetic-marker", "ghp_synthetic_marker", "gho_synthetic_marker", "AIzaSyntheticMarker",
+        "xoxb-synthetic-marker", "abcdef1234567890" * 3, "synthetic assigned value", "synthetic-token-value",
+        "synthetic-secret-value", "synthetic-password-value", "synthetic-url-user", "synthetic-url-pass",
+        "synthetic-query-value", "192.0.2.42", "fixture-person@example.invalid",
+        "/fixture/synthetic-path", "C:\\Fixture\\synthetic-path", "\\\\fixture-host\\share\\synthetic-path",
+        "/fixture/synthetic path with spaces",
+    )
+    message = "\n".join((
+        markers[0], f"Bearer {markers[1]}", f"X-Harness-Token: {markers[2]}", *markers[3:9],
+        f'key="{markers[9]}" token={markers[10]} secret: {markers[11]} password={markers[12]}',
+        f"https://{markers[13]}:{markers[14]}@example.invalid/v1?test={markers[15]}",
+        markers[16] + ".", *markers[17:21], f'File "{markers[21]}"',
+        "Safe status on 127.0.0.1 and http://127.0.0.1:8000/fixture?token=synthetic-local-query",
+    ))
+    clean = redact_diagnostic_text(message, (markers[0], ""))
+    assert all(marker not in clean for marker in (*markers, "synthetic-local-query"))
+    assert "Safe status on 127.0.0.1 and http://127.0.0.1:8000" in clean
+
+
+def test_diagnostics_requires_loopback_auth_and_returns_only_approved_fields(workspace, tmp_path, monkeypatch):
+    # Synthetic fixtures. The probe and job text must never reach the diagnostic response.
+    marker = "synthetic-diagnostics-payload"
+    monkeypatch.setenv("LLM_API_KEY", KEY)
+    status_text = f"{marker} {KEY} {workspace} https://example.invalid/v1?q={marker}"
+    service = DesktopStudioService(
+        workspace, tmp_path / "runs", settings_path=tmp_path / "settings.json",
+        probe_fn=lambda *args: (429, status_text.encode()),
+    )
+    route = "/api/studio/diagnostics"
+    try:
+        service.update_settings({"harness": {"daily_max_cost_usd": .1}})
+        for _ in range(33):
+            service.record_diagnostic_stage("http", time.monotonic(), 500, ok=False, error_code=marker)
+        with running(service) as port:
+            assert request(port, route, token=TOKEN)[0] == 401
+        with running(service, token=TOKEN) as port:
+            assert request(port, route)[0] == 401
+            assert request(port, route, token=TOKEN, headers={"Host": "example.invalid"})[0] == 403
+            with connection(port) as client:
+                client.putrequest("GET", route, skip_host=True)
+                client.putheader("X-Harness-Token", TOKEN)
+                client.endheaders()
+                assert client.getresponse().status == 400
+            assert api(port, PROBE, "POST", {})[1]["error_code"] == "provider_rate_limited"
+            code, headers, response = request(port, route, token=TOKEN)
+            assert code == 200 and headers["Cache-Control"] == "no-store"
+        diagnostic = json.loads(response)
+        assert diagnostic.keys() == {
+            "schema_version", "app_backend_version", "platform", "python_version", "restricted", "uptime_ms",
+            "git_status", "llm_configured", "history", "budget", "active_job_count", "stage_timings", "recent_errors",
+        }
+        assert diagnostic["history"] == {
+            "schema_version": 1, "persisted_count": 0, "degraded": False, "degraded_reason": None,
+        }
+        assert diagnostic["budget"] == {
+            "daily_limit_configured": True, "monthly_limit_configured": False,
+            "reconciliation_required": False, "unreconciled_count": 0,
+        }
+        assert len(diagnostic["recent_errors"]) == 20
+        assert len(diagnostic["stage_timings"]) == 30
+        assert all(item.keys() == {"timestamp", "error_code", "status_code", "component", "summary"}
+                   for item in diagnostic["recent_errors"])
+        assert all(item.keys() == {"stage", "duration_ms", "status_code", "ok", "timestamp"}
+                   for item in diagnostic["stage_timings"])
+        assert any(item["error_code"] == "provider_rate_limited" for item in diagnostic["recent_errors"])
+        assert not any(value.encode() in response for value in (marker, KEY, TOKEN, str(workspace), "?q="))
+    finally:
+        service.shutdown()
+
+
+@pytest.mark.parametrize("damage", ["future_version", "negative", "broken_record", "corrupt_file", "rollback_marker"])
+def test_budget_reconciliation_detects_damage_without_rewriting_existing_records(tmp_path, damage):
+    path = tmp_path / "budget.sqlite"
+    limits = {"daily_limit_usd": None, "monthly_limit_usd": None}
+    ledger = BudgetLedger(path)
+    ledger.reserve("synthetic-reservation-one", .01, **limits)
+    ledger.reserve("synthetic-reservation-two", .01, **limits)
+    if damage == "corrupt_file":
+        path.write_bytes(b"synthetic invalid SQLite fixture")
+    elif damage == "rollback_marker":
+        path.with_name(RECONCILIATION_MARKER).touch()
+    else:
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute({
+                "future_version": "PRAGMA user_version = 200",
+                "negative": "UPDATE reservations SET reserved_micro_usd = -1",
+                "broken_record": "UPDATE reservations SET month_key = 'invalid', created_at = ''",
+            }[damage])
+    reopened = BudgetLedger(path)
+    summary = reopened.summary(**limits)
+    assert summary["reconciliation_required"] is True
+    assert summary["unreconciled_count"] == (2 if damage in {"negative", "broken_record", "rollback_marker"} else 1)
+    with pytest.raises(BudgetReconciliationError):
+        reopened.reserve("synthetic-blocked", .01, **limits)
+    if damage == "corrupt_file":
+        assert path.read_bytes() == b"synthetic invalid SQLite fixture"
+    else:
+        with closing(sqlite3.connect(path)) as db:
+            assert db.execute("SELECT count(*) FROM reservations").fetchone() == (2,)
+            if damage == "future_version":
+                assert db.execute("PRAGMA user_version").fetchone() == (200,)
+    if damage == "rollback_marker":
+        reopened.settle("synthetic-reservation-one", .02)
+        assert reopened.summary(**limits)["monthly_spent_usd"] == .02
+
+
+def test_reconciliation_marker_blocks_solve_before_provider_io(workspace, tmp_path, monkeypatch):
+    calls = []
+
+    def unexpected_provider(*args, **kwargs):
+        calls.append(True)
+        raise AssertionError("Reconciliation must stop the paid provider request")
+
+    monkeypatch.setattr("urllib.request.build_opener", lambda *args: SimpleNamespace(open=unexpected_provider))
+    service = DesktopStudioService(workspace, tmp_path / "runs", settings_path=tmp_path / "settings.json")
+    (tmp_path / RECONCILIATION_MARKER).touch()
+    try:
+        job = service.start_solve("Synthetic task fixture")
+        list(service.subscribe_events(job["job_id"]))
+        assert service.get_job(job["job_id"])["error_code"] == "budget_reconciliation_required"
+        assert service.diagnostics()["budget"]["reconciliation_required"] is True
+        assert not (tmp_path / "budget.sqlite").exists()
+        assert not calls
+    finally:
+        service.shutdown()
+
+
+def test_legacy_budget_upgrades_without_losing_settled_or_reserved_amounts(tmp_path):
+    path = tmp_path / "budget.sqlite"
+    limits = {"daily_limit_usd": None, "monthly_limit_usd": None}
+    ledger = BudgetLedger(path)
+    ledger.reserve("synthetic-settled-request", .1, **limits)
+    ledger.settle("synthetic-settled-request", .09)
+    ledger.reserve("synthetic-unsettled-request", .2, **limits)
+    # The pre-upgrade schema stored the same columns with SQLite's default user_version.
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA user_version = 0")
+    summary = BudgetLedger(path).summary(**limits)
+    assert summary["daily_spent_usd"] == .09
+    assert summary["monthly_reserved_usd"] == .2
+    assert not summary.get("reconciliation_required", False)
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (1,)

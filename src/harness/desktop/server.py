@@ -10,6 +10,7 @@ import select
 import signal
 import socket
 import sys
+import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,6 +23,7 @@ from harness.dashboard.loader import DashboardStore
 from harness.dashboard.server import _BAD_ESCAPE, _CSP, _check_path, _parameter, _read_index
 from harness.mcp.protocol import MCPProtocolError, parse_json
 
+from .budget import BudgetReconciliationError
 from .service import DesktopStudioService, SolveConflictError, _Redactor, classify_error_code
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
@@ -125,6 +127,9 @@ def create_desktop_server(
     token = auth_token.encode("utf-8") if auth_token else b""
 
     class Handler(BaseHTTPRequestHandler):
+        _response_status: int | None = None
+        _response_error: str | None = None
+
         def setup(self) -> None:
             self.request.settimeout(15)
             super().setup()
@@ -133,6 +138,7 @@ def create_desktop_server(
             pass
 
         def _respond(self, code: int, body: bytes, content_type: str) -> None:
+            self._response_status = code
             self.send_response(code)
             self.send_header("Content-Type", f"{content_type}; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -155,11 +161,12 @@ def create_desktop_server(
         ) -> None:
             self._error(code, self.responses[code][0])
 
-        def _error(self, code: int, message: str) -> None:
+        def _error(self, code: int, message: str, *, error_code: str | None = None) -> None:
             self.close_connection = True
             result = {"error": message}
-            if error_code := classify_error_code(code, message, local_auth=True):
-                result["error_code"] = error_code
+            self._response_error = error_code or classify_error_code(code, message, local_auth=True)
+            if self._response_error:
+                result["error_code"] = self._response_error
             self._json(code, result)
 
         def __getattr__(self, name: str) -> Callable[[], None]:
@@ -218,15 +225,21 @@ def create_desktop_server(
             return payload
 
         def _dispatch(self) -> None:
+            started = time.monotonic()
+            record = False
+            self._response_status = None
+            self._response_error = None
             try:
                 path, query = _target(self.requestline)
-                sensitive = (path in (_CREDENTIALS, _APPROVALS, _HISTORY_CLEAR) or path.startswith(_APPROVALS + "/")
+                sensitive = (path in (_CREDENTIALS, _APPROVALS, _HISTORY_CLEAR, _STUDIO + "diagnostics")
+                             or path.startswith(_APPROVALS + "/")
                              or (path.startswith(_JOBS + "/") and path.endswith("/rollback")))
                 self._check_host(required=sensitive)
                 is_studio = path.startswith(_STUDIO)
                 is_workbench = path.startswith((_FILES, _TERMINAL))
                 if is_studio:
                     self._authenticate(required=sensitive or is_workbench or path in (_SETTINGS, _SETTINGS_TEST))
+                    record = path != _STUDIO + "diagnostics"
                 has_body = self.command == "POST" or (
                     is_workbench and ("Content-Length" in self.headers or "Transfer-Encoding" in self.headers)
                 )
@@ -246,6 +259,8 @@ def create_desktop_server(
                 self._error(exc.status, str(exc))
             except SolveConflictError as exc:
                 self._error(409, str(exc))
+            except BudgetReconciliationError as exc:
+                self._error(409, str(exc), error_code="budget_reconciliation_required")
             except PermissionError as exc:
                 self._error(403, _Redactor(studio._secrets()).text(str(exc)))
             except KeyError:
@@ -257,6 +272,12 @@ def create_desktop_server(
                 self._error(400, _Redactor(studio._secrets()).text(str(exc)))
             except Exception:  # noqa: BLE001 - exclude server internals from HTTP responses.
                 self.send_error(500)
+            finally:
+                if record and self._response_status is not None:
+                    studio.record_diagnostic_stage(
+                        "http", started, self._response_status, ok=self._response_status < 400,
+                        error_code=self._response_error,
+                    )
 
         do_GET = do_HEAD = do_POST = _dispatch
 
@@ -359,6 +380,8 @@ def create_desktop_server(
             if self.command in ("GET", "HEAD"):
                 if path == _STUDIO + "status":
                     self._json(200, studio.status())
+                elif path == _STUDIO + "diagnostics":
+                    self._json(200, studio.diagnostics())
                 elif path == _STUDIO + "git/check":
                     self._json(200, studio.check_git())
                 elif path == _SETTINGS:

@@ -412,11 +412,13 @@ const errorNotices = {
   provider_timeout: { text: "errorTimeout", action: "errorOpenSettings" },
   missing_git: { text: "errorMissingGit", action: "gitRecheck" },
   budget_limit_exceeded: { text: "errorBudgetLimit", action: "errorOpenSettings" },
+  budget_reconciliation_required: { text: "errorBudgetReconciliation", actions: ["errorOpenDiagnostics", "errorOpenSettings"] },
 };
 const errorActions = {
   errorOpenSettings: () => selectTab(byId("tab-settings"), true),
   errorReconnect: () => { void reconnectWorkspace(); },
   gitRecheck: () => { void recheckGit(); },
+  errorOpenDiagnostics: () => { openDiagnostics(); },
 };
 
 // A known code replaces the raw failure text with a plain sentence, a direct
@@ -426,10 +428,10 @@ function errorNoticeNodes(code) {
   const entry = errorNotices[code];
   const nodes = document.createDocumentFragment();
   nodes.append(element("span", t(entry.text), "notice-text"));
-  if (entry.action) {
-    const button = translated("button", entry.action);
+  for (const action of entry.actions ?? (entry.action ? [entry.action] : [])) {
+    const button = translated("button", action);
     button.type = "button";
-    button.addEventListener("click", errorActions[entry.action]);
+    button.addEventListener("click", errorActions[action]);
     nodes.append(button);
   }
   nodes.append(element("small", t("errorCodeLabel", { code }), "notice-code mono"));
@@ -520,6 +522,383 @@ function bindStage4B() {
     workspace.historyArmed = false;
     renderHistoryClear();
   });
+}
+
+let updateState = null;
+let updateBusy = false;
+let updateNoticeKey = null;
+let restartBusy = false;
+let restartFailed = false;
+let diagnosticsPreview = null;
+let diagnosticsFile = null;
+let diagnosticsOpen = false;
+let diagnosticsBusy = false;
+let diagnosticsNote = null;
+
+const updateStatusKeys = {
+  unsupported: "updateStatusUnsupported",
+  idle: "updateStatusIdle",
+  checking: "updateStatusChecking",
+  up_to_date: "updateStatusUpToDate",
+  blocked: "updateStatusBlocked",
+  downloading: "updateStatusDownloading",
+  downloaded: "updateStatusDownloaded",
+  installing: "updateStatusInstalling",
+  error: "updateStatusError",
+};
+const updateBadgeKeys = {
+  unsupported: "updateBadgeUnsupported",
+  idle: "updateBadgeIdle",
+  checking: "updateBadgeChecking",
+  up_to_date: "updateBadgeUpToDate",
+  blocked: "updateBadgeBlocked",
+  downloading: "updateBadgeDownloading",
+  downloaded: "updateBadgeDownloaded",
+  installing: "updateBadgeInstalling",
+  error: "updateBadgeError",
+};
+const updateBlockedKeys = {
+  unsigned_dev: "updateBlockedUnsignedDev",
+  linux_deb_manual: "updateBlockedLinuxDebManual",
+  rollout_paused: "updateBlockedRolloutPaused",
+  outside_rollout: "updateBlockedOutsideRollout",
+  release_changed: "updateBlockedReleaseChanged",
+  active_jobs: "updateBlockedActiveJobs",
+  workspace_unavailable: "updateBlockedWorkspaceUnavailable",
+  workspace_busy: "updateBlockedWorkspaceBusy",
+  draft_confirmation_canceled: "updateBlockedDraftConfirmationCanceled",
+};
+const updateErrorKeys = {
+  signature_invalid: "updateErrorSignatureInvalid",
+  checksum_mismatch: "updateErrorChecksumMismatch",
+  network_error: "updateErrorNetwork",
+  update_failed: "updateErrorFailed",
+};
+const updateMigrationKeys = {
+  signed_repair_required: "updateMigrationSignedRepairRequired",
+  upgrade_backup_preserved: "updateMigrationUpgradeBackupPreserved",
+  rollback_reconciliation_required: "updateMigrationRollbackReconciliation",
+  migration_reconciliation_required: "updateMigrationMigrationReconciliation",
+  upgrade_start_failed: "updateMigrationUpgradeStartFailed",
+};
+
+function enumKey(table, value, fallback) {
+  return typeof value === "string" && Object.hasOwn(table, value) ? table[value] : fallback;
+}
+
+function updateTone(status) {
+  if (["up_to_date", "downloaded"].includes(status)) return "good";
+  if (["checking", "downloading", "installing"].includes(status)) return "warm";
+  if (["error", "blocked"].includes(status)) return "bad";
+  return "";
+}
+
+function rollbackSentence(state) {
+  return typeof state.previousVersion === "string" && state.previousVersion
+    ? t("updateRollbackAvailable", { version: state.previousVersion })
+    : t("updateRollbackAvailableUnknown");
+}
+
+function updateSentences(state) {
+  const parts = [t(enumKey(updateStatusKeys, state.status, "updateStatusIdle"))];
+  if (typeof state.updateVersion === "string" && state.updateVersion) {
+    parts.push(t("updateAvailableVersion", { version: state.updateVersion }));
+  }
+  const blocked = enumKey(updateBlockedKeys, state.blockedReason, null);
+  if (blocked) parts.push(t(blocked));
+  const failed = enumKey(updateErrorKeys, state.errorCode, null);
+  if (failed) parts.push(t(failed));
+  if (state.rolloutPaused === true) parts.push(t("updateRolloutPaused"));
+  else if (Number.isInteger(state.rolloutPercent)) {
+    parts.push(t("updateRolloutPercent", { percent: state.rolloutPercent }));
+  }
+  const migration = enumKey(updateMigrationKeys, state.migrationNotice, null);
+  if (migration) parts.push(t(migration));
+  if (state.rollbackAvailable === true) parts.push(rollbackSentence(state));
+  return parts.join(" ");
+}
+
+function updateAttentionSentences(state) {
+  const parts = [];
+  const migration = enumKey(updateMigrationKeys, state.migrationNotice, null);
+  if (migration) parts.push(t(migration));
+  if (state.rollbackAvailable === true) parts.push(rollbackSentence(state));
+  return parts.join(" ");
+}
+
+function renderVersion() {
+  const version = updateState?.appVersion ?? session?.appVersion;
+  if (version) byId("version").textContent = "v" + version;
+}
+
+function renderUpdateCard() {
+  const state = updateState ?? {};
+  const version = state.appVersion ?? session?.appVersion;
+  byId("update-version").textContent = version ? "v" + version : "";
+  const badge = byId("update-status-badge");
+  badge.textContent = t(enumKey(updateBadgeKeys, state.status, "updateBadgeIdle"));
+  badge.dataset.tone = updateTone(state.status);
+  for (const [id, channel] of [["update-channel-stable", "stable"], ["update-channel-beta", "beta"]]) {
+    byId(id).setAttribute("aria-pressed", String((state.channel ?? "stable") === channel));
+  }
+  byId("update-status-text").textContent = updateSentences(state);
+  const notice = byId("update-notice");
+  notice.hidden = !updateNoticeKey;
+  notice.classList.toggle("error", Boolean(updateNoticeKey));
+  notice.textContent = updateNoticeKey ? t(updateNoticeKey) : "";
+  byId("update-check").disabled = updateBusy || ["checking", "downloading", "installing"].includes(state.status);
+  const ready = state.status === "downloaded";
+  const install = byId("update-install");
+  install.hidden = !ready;
+  install.disabled = !ready || updateBusy;
+  byId("update-install-hint").hidden = !ready;
+}
+
+function renderUpdateBanner() {
+  const state = updateState ?? {};
+  const ready = state.status === "downloaded";
+  const attention = Boolean(enumKey(updateMigrationKeys, state.migrationNotice, null))
+    || state.rollbackAvailable === true;
+  const banner = byId("update-banner");
+  banner.hidden = !(ready || attention);
+  if (banner.hidden) return;
+  banner.dataset.tone = ready ? "info" : "warn";
+  byId("update-banner-title").textContent = t(ready ? "updateReadyTitle" : "updateAttentionTitle");
+  byId("update-banner-text").textContent = ready
+    ? t("updateReadyText", { version: state.updateVersion ?? "" })
+    : updateAttentionSentences(state);
+  const install = byId("update-banner-install");
+  install.hidden = !ready;
+  install.disabled = !ready || updateBusy;
+}
+
+function applyUpdateState(next) {
+  updateState = next && typeof next === "object" ? next : null;
+  renderVersion();
+  renderUpdateCard();
+  renderUpdateBanner();
+}
+
+async function checkForUpdates() {
+  if (updateBusy || !desktop?.checkForUpdates) return;
+  updateBusy = true;
+  updateNoticeKey = null;
+  renderUpdateCard();
+  try {
+    applyUpdateState(await desktop.checkForUpdates());
+  } catch {
+    updateNoticeKey = "updateCheckFailed";
+  } finally {
+    updateBusy = false;
+    renderUpdateCard();
+    renderUpdateBanner();
+  }
+}
+
+async function changeUpdateChannel(channel) {
+  if (updateBusy || !desktop?.setUpdateChannel || updateState?.channel === channel) return;
+  updateBusy = true;
+  updateNoticeKey = null;
+  renderUpdateCard();
+  try {
+    applyUpdateState(await desktop.setUpdateChannel(channel));
+  } catch {
+    updateNoticeKey = "updateChannelFailed";
+  } finally {
+    updateBusy = false;
+    renderUpdateCard();
+    renderUpdateBanner();
+  }
+}
+
+async function installUpdate() {
+  if (updateBusy || !desktop?.installUpdate || updateState?.status !== "downloaded") return;
+  updateBusy = true;
+  updateNoticeKey = null;
+  renderUpdateCard();
+  renderUpdateBanner();
+  try {
+    applyUpdateState(await desktop.installUpdate());
+  } catch {
+    updateNoticeKey = "updateInstallFailed";
+  } finally {
+    updateBusy = false;
+    renderUpdateCard();
+    renderUpdateBanner();
+  }
+}
+
+function activeWorkspaceEntry() {
+  const id = session?.activeWorkspaceId;
+  return (session?.workspaces ?? []).find(entry => entry.id === id) ?? null;
+}
+
+function backendDown(entry) {
+  return entry?.status === "recovering" || entry?.status === "crashed";
+}
+
+function activeBackendStatus() {
+  const status = activeWorkspaceEntry()?.status ?? session?.status;
+  return status === "recovering" || status === "crashed" ? status : null;
+}
+
+function recoveryExitParts(entry) {
+  if (!entry) return [];
+  const parts = [];
+  if (Number.isSafeInteger(entry.lastExitCode)) parts.push(t("exitCode", { code: entry.lastExitCode }));
+  if (typeof entry.lastExitSignal === "string" && entry.lastExitSignal) {
+    parts.push(t("recoveryExitSignal", { signal: entry.lastExitSignal }));
+  }
+  if (entry.lastErrorCode === "backend_exited") parts.push(t("recoveryErrorBackendExited"));
+  else if (entry.lastErrorCode === "backend_restart_failed") parts.push(t("recoveryErrorRestartFailed"));
+  if (Number.isSafeInteger(entry.restartAttempts) && entry.restartAttempts > 0) {
+    parts.push(t("recoveryAttempts", { count: entry.restartAttempts }));
+  }
+  return parts;
+}
+
+function renderRecoveryBanner() {
+  const banner = byId("recovery-banner");
+  const status = activeBackendStatus();
+  banner.hidden = !status;
+  if (!status) return;
+  const crashed = status === "crashed";
+  banner.dataset.tone = crashed ? "error" : "warn";
+  byId("recovery-banner-title").textContent = t(crashed ? "recoveryCrashedTitle" : "recoveryRecoveringTitle");
+  byId("recovery-banner-text").textContent = t(crashed ? "recoveryCrashedText" : "recoveryRecoveringText");
+  const parts = recoveryExitParts(activeWorkspaceEntry());
+  const detail = byId("recovery-banner-detail");
+  detail.hidden = !parts.length;
+  detail.textContent = parts.join(" · ");
+  const failure = byId("recovery-banner-error");
+  failure.hidden = !(crashed && restartFailed);
+  failure.textContent = crashed && restartFailed ? t("recoveryFailed") : "";
+  const restart = byId("recovery-restart");
+  restart.disabled = !crashed || restartBusy;
+  restart.textContent = t(crashed ? (restartBusy ? "recoveryRestarting" : "recoveryRestart") : "recoveryRecoveringAction");
+}
+
+async function restartBackend() {
+  const id = session?.activeWorkspaceId;
+  if (!id || restartBusy || activeBackendStatus() !== "crashed" || !desktop?.restartWorkspace) return;
+  restartBusy = true;
+  restartFailed = false;
+  renderRecoveryBanner();
+  try {
+    applySession(await desktop.restartWorkspace(id));
+  } catch {
+    restartFailed = true;
+  } finally {
+    restartBusy = false;
+    renderRecoveryBanner();
+  }
+}
+
+// Approvals belong to a backend process. Once that process is gone the request
+// can no longer be answered, so the stale entry must not stay on screen.
+function clearStaleApprovals(next) {
+  let down = false;
+  for (const entry of next.workspaces ?? []) {
+    if (!backendDown(entry)) continue;
+    down = true;
+    const state = workspaceStates.get(entry.id);
+    if (state) state.approvals = [];
+  }
+  if (down) renderApproval();
+}
+
+function diagnosticsNoteText(note) {
+  return t(note.key, note.params ?? {});
+}
+
+function renderDiagnostics() {
+  const modal = byId("diagnostics-modal");
+  modal.hidden = !diagnosticsOpen;
+  if (!diagnosticsOpen) return;
+  const preview = diagnosticsPreview;
+  byId("diagnostics-generated").textContent = preview?.generatedAt
+    ? t("diagnosticsGenerated", { time: new Date(preview.generatedAt).toLocaleString(getLang()) }) : "";
+  const offline = byId("diagnostics-offline");
+  offline.hidden = !preview?.offline;
+  offline.textContent = preview?.offline ? t("diagnosticsOfflineBadge") : "";
+  const note = byId("diagnostics-offline-note");
+  note.hidden = !preview?.offline;
+  note.textContent = preview?.offline ? t("diagnosticsOfflineNote") : "";
+  const files = Array.isArray(preview?.files) ? preview.files : [];
+  const selected = files.find(file => file.name === diagnosticsFile) ?? files[0] ?? null;
+  if (selected) diagnosticsFile = selected.name;
+  byId("diagnostics-tabs").replaceChildren(...files.map(file => {
+    const button = element("button", file.name);
+    button.type = "button";
+    button.setAttribute("aria-pressed", String(file.name === diagnosticsFile));
+    button.addEventListener("click", () => {
+      diagnosticsFile = file.name;
+      renderDiagnostics();
+    });
+    return button;
+  }));
+  byId("diagnostics-content").textContent = selected
+    ? selected.content
+    : t(diagnosticsBusy ? "diagnosticsLoading" : "diagnosticsEmpty");
+  const status = byId("diagnostics-message");
+  status.hidden = !diagnosticsNote;
+  status.classList.toggle("error", Boolean(diagnosticsNote?.error));
+  status.textContent = diagnosticsNote ? diagnosticsNoteText(diagnosticsNote) : "";
+  byId("diagnostics-refresh").disabled = diagnosticsBusy;
+  byId("diagnostics-save").disabled = diagnosticsBusy || !preview;
+}
+
+function openDiagnostics() {
+  diagnosticsOpen = true;
+  diagnosticsNote = null;
+  byId("diagnostics-modal").hidden = false;
+  byId("diagnostics-close").focus();
+  void loadDiagnosticsPreview();
+}
+
+function closeDiagnostics() {
+  diagnosticsOpen = false;
+  byId("diagnostics-modal").hidden = true;
+}
+
+async function loadDiagnosticsPreview() {
+  if (diagnosticsBusy || !desktop?.previewDiagnostics) return;
+  diagnosticsBusy = true;
+  diagnosticsNote = null;
+  renderDiagnostics();
+  try {
+    const preview = await desktop.previewDiagnostics();
+    diagnosticsPreview = preview && typeof preview === "object" ? preview : null;
+    diagnosticsFile = null;
+  } catch {
+    diagnosticsPreview = null;
+    diagnosticsNote = { key: "diagnosticsPreviewFailed", error: true };
+  } finally {
+    diagnosticsBusy = false;
+    renderDiagnostics();
+  }
+}
+
+async function saveDiagnostics() {
+  if (diagnosticsBusy || !desktop?.exportDiagnostics) return;
+  diagnosticsBusy = true;
+  diagnosticsNote = { key: "diagnosticsSaving" };
+  renderDiagnostics();
+  try {
+    const result = await desktop.exportDiagnostics();
+    if (result?.saved) {
+      diagnosticsNote = { key: "diagnosticsSaved", params: { fileName: result.fileName ?? "", bytes: result.bytes ?? 0 } };
+    } else if (result?.canceled) {
+      diagnosticsNote = { key: "diagnosticsCanceled" };
+    } else {
+      diagnosticsNote = { key: "diagnosticsSaveFailed", error: true };
+    }
+  } catch {
+    diagnosticsNote = { key: "diagnosticsSaveFailed", error: true };
+  } finally {
+    diagnosticsBusy = false;
+    renderDiagnostics();
+  }
 }
 
 async function api(route, { data, cursor, signal = workspaceRequests.signal, token = session?.token } = {}) {
@@ -1040,10 +1419,10 @@ async function refreshJobs(state = workspace, token = session?.token) {
 }
 
 function refreshAllJobs(skip) {
-  for (const { id, token } of session?.workspaces ?? []) {
-    const state = workspaceStates.get(id);
-    if (state && state !== skip && !state.polling) {
-      state.polling = refreshJobs(state, token).finally(() => { state.polling = null; });
+  for (const entry of session?.workspaces ?? []) {
+    const state = workspaceStates.get(entry.id);
+    if (state && state !== skip && !state.polling && !backendDown(entry)) {
+      state.polling = refreshJobs(state, entry.token).finally(() => { state.polling = null; });
     }
   }
 }
@@ -1585,9 +1964,9 @@ async function refreshApprovals(state = workspace, token = session?.token) {
 }
 
 function refreshAllApprovals() {
-  for (const { id, token } of session?.workspaces ?? []) {
-    const state = workspaceStates.get(id);
-    if (state) void refreshApprovals(state, token);
+  for (const entry of session?.workspaces ?? []) {
+    const state = workspaceStates.get(entry.id);
+    if (state && !backendDown(entry)) void refreshApprovals(state, entry.token);
   }
 }
 
@@ -2144,15 +2523,15 @@ function renderWorkspace() {
     ...entry, count: workspaceStates.get(entry.id).jobs.filter(active).length,
   }));
   byId("shortcut").textContent = t(session?.platform === "darwin" ? "shortcutMac" : "shortcutOther");
-  const key = JSON.stringify([getLang(), session?.activeWorkspaceId, entries.map(({ id, trustWorkspace, count }) =>
-    [id, trustWorkspace, count])]);
+  const key = JSON.stringify([getLang(), session?.activeWorkspaceId, entries.map(({ id, trustWorkspace, count, status }) =>
+    [id, trustWorkspace, count, status])]);
   if (workspaceListKey === key) return;
   workspaceListKey = key;
   const list = byId("workspace-list");
   const focused = list.contains(document.activeElement) ? document.activeElement.dataset : null;
   const rows = [];
   let restoreFocus;
-  for (const { id, workspaceDir, trustWorkspace, count } of entries) {
+  for (const { id, workspaceDir, trustWorkspace, count, status } of entries) {
     const name = workspaceDir.split(/[\\/]/).filter(Boolean).at(-1) ?? workspaceDir;
     const row = element("li");
     const select = element("button", null, "workspace-select");
@@ -2162,12 +2541,17 @@ function renderWorkspace() {
     select.setAttribute("aria-current", String(id === session.activeWorkspaceId));
     select.addEventListener("click", () => workspaceAction(() => desktop.selectWorkspace(id)));
     const dot = element("span", null, "dot");
-    dot.dataset.tone = count ? "warm" : "good";
+    dot.dataset.tone = status === "crashed" ? "bad" : count || status === "recovering" ? "warm" : "good";
     dot.setAttribute("aria-hidden", "true");
     select.append(dot, element("span", name, "workspace-name"));
     if (count) {
       const badge = element("span", String(count), "badge workspace-count");
       badge.setAttribute("aria-label", t("workspaceRunningCount", { count }));
+      select.append(badge);
+    }
+    if (status === "recovering" || status === "crashed") {
+      const badge = element("span", t(status === "crashed" ? "workspaceCrashed" : "workspaceRecovering"), "badge workspace-status");
+      badge.dataset.tone = status === "crashed" ? "bad" : "warm";
       select.append(badge);
     }
     const close = element("button", "×", "workspace-close");
@@ -2197,7 +2581,7 @@ async function refreshWorkspace() {
   editViewControls();
   updateControls();
   openDashboard();
-  if (!session.token) {
+  if (!session.token || activeBackendStatus()) {
     updateGateway();
     return;
   }
@@ -2348,6 +2732,7 @@ function applySession(next) {
     state.requests.abort();
     workspaceStates.delete(id);
   }
+  clearStaleApprovals(next);
   if (changed) {
     workspace = workspaceStates.get(next.activeWorkspaceId) ?? createWorkspaceState();
     resetWorkspaceView();
@@ -2356,6 +2741,8 @@ function applySession(next) {
     void refreshWorkspace();
   } else renderWorkspace();
   renderGitState();
+  renderRecoveryBanner();
+  renderVersion();
   refreshAllJobs(changed ? workspace : undefined);
 }
 
@@ -2371,6 +2758,10 @@ async function workspaceAction(action) {
 
 async function reconnectWorkspace() {
   message("workspace-message");
+  if (activeBackendStatus() === "crashed") {
+    await restartBackend();
+    return;
+  }
   try {
     applySession(await desktop.getSession());
   } catch (error) {
@@ -3304,6 +3695,11 @@ function changeLanguage(lang) {
   renderBudget();
   renderApproval();
   renderOnboarding();
+  renderRecoveryBanner();
+  renderVersion();
+  renderUpdateCard();
+  renderUpdateBanner();
+  renderDiagnostics();
   for (const id of messages.keys()) renderMessage(id);
   translateWorkspaceOutput();
 }
@@ -3424,6 +3820,32 @@ byId("tabs").addEventListener("keydown", event => {
   selectTab(visible[next], true);
 });
 
+byId("recovery-restart").addEventListener("click", () => { void restartBackend(); });
+byId("recovery-diagnostics").addEventListener("click", openDiagnostics);
+byId("update-banner-install").addEventListener("click", () => { void installUpdate(); });
+byId("update-banner-settings").addEventListener("click", () => selectTab(byId("tab-settings"), true));
+byId("update-banner-diagnostics").addEventListener("click", openDiagnostics);
+byId("update-check").addEventListener("click", () => { void checkForUpdates(); });
+byId("update-install").addEventListener("click", () => { void installUpdate(); });
+byId("update-diagnostics").addEventListener("click", openDiagnostics);
+byId("update-channel-stable").addEventListener("click", () => { void changeUpdateChannel("stable"); });
+byId("update-channel-beta").addEventListener("click", () => { void changeUpdateChannel("beta"); });
+byId("diagnostics-refresh").addEventListener("click", () => { void loadDiagnosticsPreview(); });
+byId("diagnostics-save").addEventListener("click", () => { void saveDiagnostics(); });
+for (const id of ["diagnostics-close", "diagnostics-close-top"]) {
+  byId(id).addEventListener("click", closeDiagnostics);
+}
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && diagnosticsOpen) closeDiagnostics();
+});
+
+const unsubscribeSession = desktop?.onSessionChanged?.(applySession);
+const unsubscribeUpdate = desktop?.onUpdateState?.(applyUpdateState);
+window.addEventListener("pagehide", () => {
+  unsubscribeSession?.();
+  unsubscribeUpdate?.();
+}, { once: true });
+
 async function initialize() {
   try {
     applySession(await desktop.getSession());
@@ -3431,11 +3853,18 @@ async function initialize() {
     message("solve-message", "backendUnavailable", { error: true });
     byId("connection").textContent = t("backendUnavailable");
   }
+  try {
+    applyUpdateState(await desktop.getUpdateState());
+  } catch {
+    // The update card keeps its defaults when the bridge cannot answer.
+  }
 }
 
 void initialize();
 setInterval(() => {
   refreshAllJobs();
   refreshAllApprovals();
-  if (activePanel === "solve" && sideTab === "terminal" && !workspace.terminal.run) void refreshTerminalStatus({ quiet: true });
+  if (activePanel === "solve" && sideTab === "terminal" && !workspace.terminal.run && !activeBackendStatus()) {
+    void refreshTerminalStatus({ quiet: true });
+  }
 }, 3000);

@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 from _thread import LockType
-from collections import ChainMap, Counter
+from collections import ChainMap, Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager, suppress
@@ -39,7 +39,14 @@ from weakref import WeakValueDictionary
 from harness import __version__
 from harness.agent.controller import AgentController
 from harness.agent.explorer import READ_TOOLS
-from harness.config import HarnessConfig, LLMConfig, SandboxConfig, parse_api_keys
+from harness.config import (
+    HarnessConfig,
+    LLMConfig,
+    SandboxConfig,
+    parse_api_keys,
+    redact_api_keys,
+    redact_diagnostic_text,
+)
 from harness.context.manager import ContextManager
 from harness.events.schema import Event, EventType, Observation, utc_now_iso
 from harness.events.stream import EventStream, JsonlTrajectoryLogger
@@ -65,7 +72,8 @@ from harness.runtime.search import search_files, workspace_files
 from harness.tools.aci import build_default_tool_registry
 from harness.tools.registry import ToolRegistry, ToolSpec
 
-from .budget import BudgetLedger, micro_usd
+from .budget import RECONCILIATION_MARKER, BudgetLedger, BudgetReconciliationError, micro_usd
+from .history import _VERSION as _HISTORY_VERSION
 from .history import HISTORY_FILES, ROLLBACK_UNAVAILABLE, DesktopHistoryStore, workspace_key
 
 
@@ -77,6 +85,8 @@ def classify_error_code(status_code: int | None, detail: str, *, local_auth: boo
     if local_auth:
         return "workspace_session_expired" if status_code == 401 else None
     detail = detail.casefold()
+    if detail == "budget ledger requires reconciliation":
+        return "budget_reconciliation_required"
     if status_code is None and (match := re.search(r"\bhttp(?: error)?\s+([1-5]\d{2})\b", detail)):
         status_code = int(match[1])
     if status_code in (401, 403):
@@ -119,6 +129,19 @@ _FINISHED_JOB_LIMIT = 50
 _JOB_EVENT_LIMIT = 2000
 _TASK_CHECKPOINT = "desktop-task-start"
 _DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_UPGRADE_FILES = (RECONCILIATION_MARKER, "upgrade-backups")
+_DIAGNOSTIC_ERRORS = {
+    "request_failed": "Studio request failed",
+    "solve_failed": "Solve failed",
+    "provider_error": "Provider connection check failed",
+    "provider_auth_failed": "Provider authentication failed",
+    "provider_quota_exceeded": "Provider quota exceeded",
+    "provider_rate_limited": "Provider rate limited the request",
+    "provider_timeout": "Provider connection timed out",
+    "missing_git": "Git is unavailable",
+    "budget_limit_exceeded": "Budget limit exceeded",
+    "budget_reconciliation_required": "Budget ledger requires reconciliation",
+}
 
 
 def classify_command_risk(command: str) -> tuple[bool, str]:
@@ -431,7 +454,8 @@ class _SolveWorkspaceRuntime(LocalWorkspaceRuntime):
             any(_protected_name(part, dotenv=True) for part in relative.parts)
             or (self._settings_path is not None and (
                 candidate.is_relative_to(self._settings_path)
-                or any(candidate.is_relative_to(self._settings_path.with_name(name)) for name in HISTORY_FILES)
+                or any(candidate.is_relative_to(self._settings_path.with_name(name))
+                       for name in (*HISTORY_FILES, *_UPGRADE_FILES))
             ))
         ):
             raise PermissionError("Path is protected")
@@ -470,7 +494,7 @@ class _SolveWorkspaceRuntime(LocalWorkspaceRuntime):
                 for private in (self._settings_path, *(
                     self._settings_path.with_name(name)
                     for name in ("credentials.enc.json", "budget.sqlite", "budget.sqlite-wal", "budget.sqlite-shm",
-                                 *HISTORY_FILES)
+                                 *HISTORY_FILES, *_UPGRADE_FILES)
                 )):
                     if private.is_relative_to(self.workspace_root):
                         args += (f":(exclude,literal){private.relative_to(self.workspace_root)}",)
@@ -1312,6 +1336,9 @@ class DesktopStudioService:
         self.runs_dir = Path(runs_dir).expanduser().resolve()
         self._llm_factory = llm_factory
         self._changed = Condition()
+        self._started = time.monotonic()
+        self._recent_errors: deque[dict[str, Any]] = deque(maxlen=20)
+        self._stage_timings: deque[dict[str, Any]] = deque(maxlen=30)
         self._jobs: dict[str, _Job] = {}
         self._max_concurrent_jobs = max_concurrent_jobs
         self._active_jobs: dict[str, _Job] = {}
@@ -1338,7 +1365,9 @@ class DesktopStudioService:
         if self._settings_path is not None:
             if self._settings_path.is_relative_to(self.runs_dir):
                 raise ValueError("settings_file must be outside the runs directory")
-            if self._settings_path.name in {"budget.sqlite", "budget.sqlite-shm", "budget.sqlite-wal"}:
+            if self._settings_path.name in {
+                "budget.sqlite", "budget.sqlite-shm", "budget.sqlite-wal", RECONCILIATION_MARKER,
+            }:
                 raise ValueError("settings_file must be separate from the budget ledger")
             if self._settings_path.name in HISTORY_FILES:
                 raise ValueError("settings_file must be separate from Solve history")
@@ -1364,6 +1393,66 @@ class DesktopStudioService:
     def _require_trusted_workspace(self) -> None:
         if self._restricted:
             raise PermissionError("Workspace is in restricted mode; trust the workspace to run code or modify files")
+
+    def record_diagnostic_stage(
+        self, stage: str, started: float, status_code: int | None, *, ok: bool, error_code: str | None = None,
+    ) -> None:
+        if stage not in {"http", "solve", "provider_probe"}:
+            return
+        timestamp = utc_now_iso()
+        with self._changed:
+            self._stage_timings.append({
+                "stage": stage, "duration_ms": int((time.monotonic() - started) * 1000),
+                "status_code": status_code, "ok": ok, "timestamp": timestamp,
+            })
+            if not ok:
+                fallback = {"http": "request_failed", "solve": "solve_failed", "provider_probe": "provider_error"}
+                code = error_code if error_code in _DIAGNOSTIC_ERRORS else fallback[stage]
+                assert code is not None
+                # A provider response, request body or task can contain arbitrary workspace data.
+                # Emit a short message derived from the error code instead of copying that data.
+                summary = redact_diagnostic_text(_Redactor(self._secrets()).text(_DIAGNOSTIC_ERRORS[code]))
+                self._recent_errors.append({
+                    "timestamp": timestamp, "error_code": code, "status_code": status_code,
+                    "component": stage, "summary": summary,
+                })
+
+    def diagnostics(self) -> dict[str, Any]:
+        with self._changed:
+            cfg, _, _ = self._config()
+            keys = tuple(key for key in self._secrets() if key)
+            errors = [
+                {**error, "summary": redact_diagnostic_text(redact_api_keys(error["summary"], keys), keys)}
+                for error in self._recent_errors
+            ]
+            timings = list(self._stage_timings)
+            count = self._history.persisted_count(self._workspace_key)
+            degraded = self._history.degraded
+            active_job_count = len(self._active_jobs)
+        budget = self._budget.summary(
+            daily_limit_usd=cfg.daily_max_cost_usd, monthly_limit_usd=cfg.monthly_max_cost_usd,
+        )
+        return {
+            "schema_version": 1,
+            "app_backend_version": __version__,
+            "platform": sys.platform,
+            "python_version": ".".join(map(str, sys.version_info[:3])),
+            "restricted": self._restricted,
+            "uptime_ms": int((time.monotonic() - self._started) * 1000),
+            "git_status": self.check_git()["status"],
+            "llm_configured": bool(cfg.llm.resolved_api_keys()) or is_loopback_url(cfg.llm.base_url),
+            "history": {"schema_version": _HISTORY_VERSION, "persisted_count": count, "degraded": degraded,
+                        "degraded_reason": "storage_unavailable" if degraded else None},
+            "budget": {
+                "daily_limit_configured": cfg.daily_max_cost_usd is not None,
+                "monthly_limit_configured": cfg.monthly_max_cost_usd is not None,
+                "reconciliation_required": budget.get("reconciliation_required", False),
+                "unreconciled_count": budget.get("unreconciled_count", 0),
+            },
+            "active_job_count": active_job_count,
+            "stage_timings": timings,
+            "recent_errors": errors,
+        }
 
     def _secrets(self) -> tuple[str, ...]:
         with self._changed:
@@ -1508,8 +1597,24 @@ class DesktopStudioService:
             except OSError:
                 raise ValueError("Unable to access workspace path") from None
 
-    @staticmethod
-    def _file_entry(fd: int, name: str, path: str) -> dict[str, Any] | None:
+    def _upgrade_path(self, path: Path, *, include_parent: bool = False) -> bool:
+        if self._settings_path is None:
+            return False
+        for name in _UPGRADE_FILES:
+            private = self._settings_path.with_name(name)
+            if path.is_relative_to(private) or (include_parent and private.is_relative_to(path)):
+                return True
+        return False
+
+    def _file_parts(self, value: str, *, root: bool = False, include_parent: bool = False) -> tuple[str, ...]:
+        parts = _workspace_parts(value, dotenv=True, root=root)
+        if self._upgrade_path(self.repo.joinpath(*parts), include_parent=include_parent):
+            raise ValueError("Path is protected")
+        return parts
+
+    def _file_entry(self, fd: int, name: str, path: str) -> dict[str, Any] | None:
+        if self._upgrade_path(self.repo / path):
+            return None
         try:
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -1524,7 +1629,7 @@ class DesktopStudioService:
                 "size": info.st_size, "mtime": info.st_mtime}
 
     def list_files(self, rel_path: str = "", *, query: str = "") -> dict[str, Any]:
-        parts = _workspace_parts(rel_path, dotenv=True)
+        parts = self._file_parts(rel_path, root=True)
         if not isinstance(query, str):
             raise TypeError("query must be a string")
         entries: list[dict[str, Any]] = []
@@ -1581,7 +1686,7 @@ class DesktopStudioService:
         return matches
 
     def read_file(self, rel_path: str) -> dict[str, Any]:
-        parts = _workspace_parts(rel_path, dotenv=True, root=False)
+        parts = self._file_parts(rel_path)
         name = parts[-1]
         with self._files_lock, self._workspace_directory(parts[:-1]) as parent:
             _workspace_stat(parent, name, allow_directory=False)
@@ -1609,7 +1714,7 @@ class DesktopStudioService:
 
     def write_file(self, rel_path: str, content: str) -> dict[str, Any]:
         self._require_trusted_workspace()
-        parts = _workspace_parts(rel_path, dotenv=True, root=False)
+        parts = self._file_parts(rel_path)
         if not isinstance(content, str):
             raise TypeError("content must be a UTF-8 string")
         try:
@@ -1642,15 +1747,15 @@ class DesktopStudioService:
 
     def create_directory(self, rel_path: str) -> dict[str, Any]:
         self._require_trusted_workspace()
-        parts = _workspace_parts(rel_path, dotenv=True, root=False)
+        parts = self._file_parts(rel_path)
         with self._files_lock, self._workspace_directory(parts, create=True):
             pass
         return _Redactor(self._secrets()).mapping({"path": "/".join(parts)}, redact_keys=False)
 
     def rename_path(self, rel_path: str, new_path: str) -> dict[str, Any]:
         self._require_trusted_workspace()
-        source = _workspace_parts(rel_path, dotenv=True, root=False)
-        destination = _workspace_parts(new_path, dotenv=True, root=False)
+        source = self._file_parts(rel_path, include_parent=True)
+        destination = self._file_parts(new_path)
         with self._files_lock, self._workspace_directory(source[:-1]) as src_fd:
             info = _workspace_stat(src_fd, source[-1])
             if stat.S_ISDIR(info.st_mode):
@@ -1662,7 +1767,7 @@ class DesktopStudioService:
 
     def delete_path(self, rel_path: str) -> dict[str, Any]:
         self._require_trusted_workspace()
-        parts = _workspace_parts(rel_path, dotenv=True, root=False)
+        parts = self._file_parts(rel_path, include_parent=True)
         name = parts[-1]
         with self._files_lock, self._workspace_directory(parts[:-1]) as fd:
             if stat.S_ISDIR(_workspace_stat(fd, name).st_mode):
@@ -1941,6 +2046,7 @@ class DesktopStudioService:
             reason = exc.reason if isinstance(exc, URLError) else exc
             detail = "Connection timed out" if isinstance(reason, TimeoutError) else str(reason)
             error_code = classify_error_code(None, detail)
+        self.record_diagnostic_stage("provider_probe", started, status_code, ok=ok, error_code=error_code)
         return {
             "ok": ok, "status_code": status_code, "latency_ms": int((time.monotonic() - started) * 1000),
             "model": redactor.text(model), "model_found": model_found, "detail": redactor.text(detail)[:1000],
@@ -2136,6 +2242,7 @@ class DesktopStudioService:
         mcp_strict: bool, explorer_mode: str | None, with_repomap_tool: bool,
         with_verification: bool, git_lock: LockType,
     ) -> None:
+        started = time.monotonic()
         status, summary = "error", "Solve failed"
         runtime: _SolveWorkspaceRuntime | None = None
         logger: JsonlTrajectoryLogger | None = None
@@ -2262,7 +2369,8 @@ class DesktopStudioService:
             detail = str(exc)
             with self._changed:
                 job.error_code = (
-                    "provider_timeout" if isinstance(exc, (TimeoutError, ConnectionError))
+                    "budget_reconciliation_required" if isinstance(exc, BudgetReconciliationError)
+                    else "provider_timeout" if isinstance(exc, (TimeoutError, ConnectionError))
                     else classify_error_code(exc.code if isinstance(exc, HTTPError) else None, detail)
                 )
             error(detail)
@@ -2305,6 +2413,9 @@ class DesktopStudioService:
                 elif status == "error" and job.error_code is None:
                     job.error_code = classify_error_code(None, summary)
                 job.status, job.summary = status, job.redactor.text(summary)
+                self.record_diagnostic_stage(
+                    "solve", started, None, ok=status in ("success", "cancelled"), error_code=job.error_code,
+                )
                 job.finished_at = utc_now_iso()
                 clean = self._record(job, Event(job.id, "local", job.steps, EventType.TASK_FINISHED, {
                     "status": status, "summary": summary, "patch_chars": len(job.patch),

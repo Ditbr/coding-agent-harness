@@ -6,6 +6,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 def _unique_api_keys(keys: tuple[str, ...]) -> tuple[str, ...]:
@@ -21,6 +22,42 @@ def redact_api_keys(message: str, keys: tuple[str, ...]) -> str:
         return message
     pattern = "|".join(re.escape(key) for key in sorted(keys, key=len, reverse=True))
     return re.sub(pattern, "[redacted]", message)
+
+
+_DIAGNOSTIC_URL = re.compile(r"\b[a-z][a-z\d+.-]*://[^\s\"'<>]+", re.IGNORECASE)
+_DIAGNOSTIC_PATTERNS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
+    r"\bbearer\s+[^\s,;\"']+",
+    (r"\b[\w-]*(?:key|token|secret|password)[\"']?\s*[:=]\s*"
+     r"(?:\"(?:\\.|[^\"\\\r\n])*\"|'(?:\\.|[^'\\\r\n])*'|[^\s,;]+)"),
+    r"\b(?:sk-|ghp_|gho_|AIza|xox[a-z]*-)[\w-]+\b",
+    r"[a-f0-9]{32,}",
+    r"\?[^\s\"'<>]*",
+    r"\b[\w.!#$%&'*+/=?^`{|}~-]+@[\w.-]+\.[a-z]{2,}\b",
+    r"(?<![\w.])(?!127\.0\.0\.1(?!\w|\.\d))(?:\d{1,3}\.){3}\d{1,3}(?!\w|\.\d)",
+    r'''["'](?:[a-z]:[\\/]|\\\\|/)[^"'\r\n]+["']''',
+    r"(?<!\w)(?:[a-z]:[\\/]|\\\\)[^\s\"'<>]+",
+    r"(?<![:/])/(?!/)[^\s\"'<>]+|(?<!:)//[^\s\"'<>]+",
+))
+
+
+def _diagnostic_url(match: re.Match[str]) -> str:
+    try:
+        url = urlsplit(match[0])
+        if url.hostname in {"127.0.0.1", "::1", "localhost"}:
+            host = "[::1]" if url.hostname == "::1" else url.hostname
+            port = f":{url.port}" if url.port is not None else ""
+            return f"{url.scheme}://{host}{port}"
+    except ValueError:
+        pass
+    return "[redacted]"
+
+
+def redact_diagnostic_text(message: str, keys: tuple[str, ...] = ()) -> str:
+    message = redact_api_keys(message, _unique_api_keys(keys))
+    message = _DIAGNOSTIC_URL.sub(_diagnostic_url, message)
+    for pattern in _DIAGNOSTIC_PATTERNS:
+        message = pattern.sub("[redacted]", message)
+    return message
 
 
 def usd_to_cny_rate() -> float:

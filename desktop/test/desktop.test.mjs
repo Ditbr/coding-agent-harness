@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomBytes, webcrypto } from "node:crypto";
+import { createHash, randomBytes, webcrypto } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { chmod, readFile, readdir, mkdtemp, rm, stat, mkdir, writeFile, realpath, rename, symlink } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -10,12 +10,13 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
-import { crc32, inflateSync } from "node:zlib";
+import { crc32, inflateRawSync, inflateSync } from "node:zlib";
 import { DOMParser } from "@xmldom/xmldom";
 
 const desktopDir = path.resolve(import.meta.dirname, "..");
 const root = path.dirname(desktopDir);
 const windows = process.platform === "win32";
+const requireMain = createRequire(path.join(desktopDir, "main.js"));
 
 function read(relative) {
   return readFile(path.join(desktopDir, relative), "utf8");
@@ -36,11 +37,16 @@ test("package declares the desktop entry points and macOS, Windows, and Linux ta
   });
   assert.deepEqual(Object.keys(manifest.devDependencies).sort(), ["electron", "electron-builder"]);
   assert.deepEqual(lock.packages[""].devDependencies, manifest.devDependencies);
+  assert.deepEqual(lock.packages[""].dependencies, manifest.dependencies);
+  assert.ok(manifest.dependencies["electron-updater"]);
   assert.deepEqual(manifest.build.files, [
-    "main.js", "preload.js", "renderer/**/*", "build/icon.png", "package.json",
+    "main.js", "preload.js", "updater.js", "diagnostics.js", "renderer/**/*", "build/icon.png", "package.json",
   ]);
   assert.deepEqual(manifest.build.extraResources, [{ from: "build/backend", to: "backend" }]);
-  assert.deepEqual(manifest.build.mac.target, ["dir", "dmg"]);
+  assert.deepEqual(manifest.build.mac.target, ["dir", "dmg", "zip"]);
+  assert.deepEqual(manifest.build.publish, [{
+    provider: "github", owner: "Ditbr", repo: "coding-agent-harness", releaseType: "release",
+  }]);
   assert.equal(manifest.build.mac.category, "public.app-category.developer-tools");
   assert.equal(manifest.build.mac.icon, "build/icon.png");
   assert.deepEqual(manifest.build.win.target, ["nsis"]);
@@ -138,6 +144,10 @@ test("renderer uses a restrictive CSP and the preload exposes only approved IPC"
   assert.match(preload, /process\.isMainFrame && location\.href === "harness-studio:\/\/workbench\/index\.html"/);
   assert.match(preload, /ipcRenderer\.on\("harness:browser-state", receive\)/);
   assert.match(preload, /ipcRenderer\.removeListener\("harness:browser-state", receive\)/);
+  for (const channel of ["session-changed", "update-state"]) {
+    assert.ok(preload.includes(`ipcRenderer.on("harness:${channel}", receive)`));
+    assert.ok(preload.includes(`ipcRenderer.removeListener("harness:${channel}", receive)`));
+  }
   assert.match(main, /event\.sender !== window\.webContents/);
   assert.match(main, /event\.senderFrame !== window\.webContents\.mainFrame \|\| event\.senderFrame\.url !== studioUrl/);
   assert.match(preload, /contextBridge\.exposeInMainWorld\("harnessDesktop"/);
@@ -145,6 +155,8 @@ test("renderer uses a restrictive CSP and the preload exposes only approved IPC"
   assert.deepEqual(exposed, [
     "harness:get-session", "harness:pick-directory", "harness:pick-file",
     "harness:copy-text", "harness:set-workspace", "harness:select-workspace", "harness:close-workspace",
+    "harness:restart-workspace", "harness:get-update-state", "harness:check-updates", "harness:set-update-channel",
+    "harness:install-update", "harness:preview-diagnostics", "harness:export-diagnostics",
     "harness:get-credentials-status", "harness:save-credentials", "harness:clear-credentials", "harness:browser",
   ]);
 });
@@ -1308,7 +1320,7 @@ test("Solve controls and Dashboard preferences sync offline", async t => {
 
 test("workspace trust controls launcher choice, dotenv loading, and duplicate opens", async () => {
   const main = await read("main.js");
-  const require = createRequire(import.meta.url);
+  const require = requireMain;
   const workspace = "/fixture/workspace";
   const other = "/fixture/other";
   const dev = "/fixture/dev";
@@ -1517,7 +1529,7 @@ test("packaged launchers must come from the bundled backend directory", async ()
   const app = Object.assign(new EventEmitter(), {
     isPackaged: true, whenReady: () => new Promise(() => {}), getPath: () => path.join(fixture, "user-data"),
   });
-  const require = createRequire(import.meta.url);
+  const require = requireMain;
   const { findExecutable, setWorkspace, initializeWorkspace } = runInNewContext(await read("main.js") +
     "\n({ findExecutable, setWorkspace, initializeWorkspace });", {
     __dirname: desktopDir,
@@ -1580,7 +1592,7 @@ test("Studio proxy allows only declared APIs and serves translations alongside t
   assert.ok(literal);
   const route = runInNewContext(literal);
   const id = "ab".repeat(16);
-  for (const allowed of ["status", "git/check", "settings", "settings/test", "solve/start", "solve/history/clear", "solve/jobs", "solve/jobs/" + id,
+  for (const allowed of ["status", "diagnostics", "git/check", "settings", "settings/test", "solve/start", "solve/history/clear", "solve/jobs", "solve/jobs/" + id,
     "solve/jobs/" + id + "/events", "solve/jobs/" + id + "/cancel", "mcp/discover", "mcp/config-example", "pool/status", "pool/gc",
     "solve/jobs/" + id + "/rollback", "approvals", "approvals/" + id + "/decision",
     "files/list", "files/read", "files/write", "files/mkdir", "files/rename", "files/delete",
@@ -1949,16 +1961,26 @@ test("real workspace pool routes tokens, shares settings, and stops backend proc
     isPackaged: false, getPath: () => appData, whenReady: () => new Promise(() => {}),
     commandLine: { hasSwitch: () => true },
   });
-  const require = createRequire(import.meta.url);
+  const require = requireMain;
   const executable = windows ? path.join(root, ".venv", "Scripts", "coding-harness.exe")
     : path.join(root, ".venv", "bin", "coding-harness");
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
     !/^(?:LLM_|HARNESS_|SANDBOX_|DOCKER_CONTEXT$)/i.test(name)));
+  const sessionEvents = [];
+  const dialogResults = [];
+  const ipc = new Map();
+  const contents = { isDestroyed: () => false, mainFrame: { url: "harness-studio://workbench/index.html" },
+    send: (channel, value) => { if (channel === "harness:session-changed") sessionEvents.push(value); } };
+  const desktopWindow = { isDestroyed: () => false, webContents: contents };
   const pool = runInNewContext(await read("main.js") +
-    "\n({ setWorkspace, selectWorkspace, closeWorkspace, proxyStudio, workspaces, credentialsOperation });", {
+    "\n({ setWorkspace, selectWorkspace, closeWorkspace, proxyStudio, workspaces, credentialsOperation, " +
+    "currentSession, prepareUpdateInstall, initializeUpdater, registerIpc, useWindow(value) { window = value; } });", {
     __dirname: desktopDir, setTimeout, clearTimeout, Buffer, Request, Response, URL, AbortSignal,
     process: { platform: process.platform, env: { ...env, HARNESS_BIN: executable }, kill: process.kill, on() {} },
-    require: name => name === "electron" ? { app, protocol: { registerSchemesAsPrivileged() {} } } : require(name),
+    require: name => name === "electron" ? {
+      app, protocol: { registerSchemesAsPrivileged() {} }, ipcMain: { handle: (channel, callback) => ipc.set(channel, callback) },
+      dialog: { showSaveDialog: async () => dialogResults.shift() },
+    } : require(name),
   });
   const studio = "harness-studio://workbench";
   const request = (route, token, { origin = studio, data } = {}) => {
@@ -1968,6 +1990,12 @@ test("real workspace pool routes tokens, shares settings, and stops backend proc
     return pool.proxyStudio(Object.assign(req, { initiatorOrigin: origin }), url);
   };
   const group = child => windows ? child.pid : -child.pid;
+  const activeInstance = () => pool.workspaces.get(pool.currentSession().activeWorkspaceId);
+  const waitFor = async predicate => {
+    const deadline = Date.now() + 4000;
+    while (!predicate() && Date.now() < deadline) await delay(20);
+    assert.ok(predicate(), "Expected workspace lifecycle state");
+  };
   const quit = () => app.emit("before-quit", { preventDefault() {} });
   const waitForBoth = Promise.withResolvers();
   const gatewayReplies = [];
@@ -1986,6 +2014,20 @@ test("real workspace pool routes tokens, shares settings, and stops backend proc
     }));
     await mkdir(appData);
     await writeFile(path.join(appData, "settings.json"), JSON.stringify({ trustedWorkspaces: await Promise.all(directories.map(dir => realpath(dir))) }));
+    await pool.initializeUpdater();
+    pool.registerIpc();
+    pool.useWindow(desktopWindow);
+    const invoke = (channel, value) => ipc.get("harness:" + channel)({ sender: contents, senderFrame: contents.mainFrame }, value);
+    for (const channel of ["restart-workspace", "get-update-state", "check-updates", "set-update-channel", "install-update", "preview-diagnostics", "export-diagnostics"]) {
+      const handler = ipc.get("harness:" + channel);
+      assert.throws(() => handler({ sender: contents, senderFrame: { url: contents.mainFrame.url } }), /请求来源无效/);
+      const canonicalUrl = contents.mainFrame.url;
+      contents.mainFrame.url = "https://fixture.invalid/";
+      assert.throws(() => handler({ sender: contents, senderFrame: contents.mainFrame }), /请求来源无效/);
+      contents.mainFrame.url = canonicalUrl;
+    }
+    assert.equal((await invoke("get-update-state")).blockedReason, "unsigned_dev");
+    assert.equal((await invoke("set-update-channel", "beta")).channel, "beta");
     const alpha = await pool.setWorkspace(directories[0], true);
     const beta = await pool.setWorkspace(directories[1], true);
     assert.notEqual(alpha.token, beta.token);
@@ -2036,6 +2078,11 @@ test("real workspace pool routes tokens, shares settings, and stops backend proc
     assert.equal((await request("solve/jobs/" + alphaJob.job_id, beta.token)).status, 404);
     const alphaChild = pool.workspaces.get(alpha.activeWorkspaceId).child;
     const betaChild = pool.workspaces.get(beta.activeWorkspaceId).child;
+    pool.useWindow(undefined);
+    assert.equal((await pool.prepareUpdateInstall({ from: "1.3.0", to: "1.4.0" })).blockedReason, "active_jobs");
+    pool.useWindow(desktopWindow);
+    assert.equal(groupExists(group(alphaChild)), true);
+    assert.equal(groupExists(group(betaChild)), true);
     gatewayReplies.forEach(response => {
       response.writeHead(200, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ choices: [{ index: 0, message: { role: "assistant", content: "Fixture response" }, finish_reason: "stop" }] }));
@@ -2054,9 +2101,68 @@ test("real workspace pool routes tokens, shares settings, and stops backend proc
     for (const session of [reopened, beta]) {
       assert.equal((await (await request("settings", session.token)).json()).llm.api_key_configured, false);
     }
+    const crash = instance => {
+      process.kill(windows ? instance.backendPid : group(instance.child), "SIGKILL");
+    };
+    crash(activeInstance());
+    await waitFor(() => sessionEvents.some(event => event.status === "recovering"));
+    assert.equal((await (await request("status", reopened.token)).json()).error_code, "workspace_session_expired");
+    assert.equal((await request("status", beta.token)).status, 200);
+    await waitFor(() => pool.currentSession().status === "running");
+    const recovered = pool.currentSession();
+    assert.equal(recovered.activeWorkspaceId, reopened.activeWorkspaceId);
+    assert.notEqual(recovered.token, reopened.token);
+    assert.match(recovered.token, /^[a-f0-9]{64}$/);
+    assert.equal(groupExists(group(reopenedChild)), false);
+    assert.equal(recovered.workspaces.find(item => item.id === recovered.activeWorkspaceId).restartAttempts, 1);
+    assert.equal((await request("status", recovered.token)).status, 200);
+
+    const replacement = activeInstance();
+    crash(replacement);
+    await waitFor(() => pool.currentSession().status === "crashed");
+    const crashed = pool.currentSession();
+    assert.equal(crashed.canRestart, true);
+    assert.equal(crashed.token, null);
+    assert.equal(crashed.apiBaseUrl, null);
+    assert.equal(crashed.workspaces.find(item => item.id === crashed.activeWorkspaceId).lastErrorCode, "backend_exited");
+    assert.equal((await request("status", recovered.token)).status, 401);
+    assert.equal((await request("status", beta.token)).status, 200);
+    const preview = await invoke("preview-diagnostics");
+    assert.equal(preview.offline, true);
+    assert.equal(JSON.parse(preview.files.find(file => file.name === "workspaces.json").content)[1].status, "crashed");
+    dialogResults.push({ canceled: true }, { canceled: false, filePath: path.join(temporary, "diagnostics") });
+    assert.equal((await invoke("export-diagnostics")).canceled, true);
+    const savedZip = await invoke("export-diagnostics");
+    assert.equal(savedZip.fileName, "diagnostics.zip");
+    const bytes = await readFile(path.join(temporary, savedZip.fileName));
+    assert.equal(bytes.length, savedZip.bytes);
+    assert.deepEqual([...readDiagnosticsZip(bytes)], [...preview.files].map(file => [file.name, file.content]));
+    assert.equal(activeInstance(), replacement);
+    const restarted = await invoke("restart-workspace", crashed.activeWorkspaceId);
+    assert.equal(restarted.status, "running");
+    assert.equal(restarted.activeWorkspaceId, crashed.activeWorkspaceId);
+    assert.equal(restarted.workspaces.find(item => item.id === restarted.activeWorkspaceId).restartAttempts, 0);
+    assert.notEqual(restarted.token, recovered.token);
+    assert.equal(pool.workspaces.get(beta.activeWorkspaceId).child, betaChild);
+    assert.equal(gatewayReplies.length, 2, "A recovery must never replay a paid request");
+
+    pool.useWindow(undefined);
+    const prepared = await pool.prepareUpdateInstall({ from: "1.3.0", to: "1.4.0" });
+    assert.equal(typeof prepared.recover, "function");
+    const settings = JSON.parse(await readFile(path.join(appData, "settings.json"), "utf8"));
+    assert.equal(settings.updateChannel, "beta");
+    assert.ok(settings.rolloutBucket >= 0 && settings.rolloutBucket < 100);
+    assert.equal(settings.pendingUpgrade.to, "1.4.0");
+    const backup = path.join(appData, "upgrade-backups", settings.pendingUpgrade.backup);
+    for (const file of ["history.sqlite", "budget.sqlite"]) assert.ok((await stat(path.join(backup, file))).size > 0);
+    assert.equal(groupExists(group(betaChild)), false);
+    await prepared.recover();
+    assert.equal(pool.currentSession().status, "running");
+    assert.equal(JSON.parse(await readFile(path.join(appData, "settings.json"))).pendingUpgrade, null);
+    const finalChildren = [...pool.workspaces.values()].map(instance => instance.child);
     quit();
     await stopped;
-    for (const child of [betaChild, reopenedChild]) {
+    for (const child of finalChildren) {
       assert.equal(groupExists(child.pid), false);
       assert.equal(groupExists(group(child)), false);
     }
@@ -2077,7 +2183,7 @@ test("safeStorage migration verifies persisted ciphertext before removing legacy
     base_url: "https://EXAMPLE.invalid:443/v1/", model: "fixture-model",
     api_key: "synthetic-migration-primary", api_keys: ["synthetic-migration-secondary"],
   }, harness: { max_steps: 3 } };
-  const require = createRequire(import.meta.url);
+  const require = requireMain;
   const source = await read("main.js") + "\n({ credentialsOperation, loadCredentials, migrateCredentials });";
   const ciphertext = new Map();
   let available = true;
@@ -3135,4 +3241,298 @@ test("Stage 4B interface modes, plain-language errors and restored history work 
     await delay(0);
     assert.equal(requests.length, 0);
   });
+});
+
+function readDiagnosticsZip(bytes) {
+  const files = new Map();
+  const end = bytes.length - 22;
+  assert.equal(bytes.readUInt32LE(end), 0x06054b50);
+  const count = bytes.readUInt16LE(end + 10);
+  let central = bytes.readUInt32LE(end + 16);
+  assert.equal(central + bytes.readUInt32LE(end + 12), end);
+  for (let index = 0; index < count; index++) {
+    assert.equal(bytes.readUInt32LE(central), 0x02014b50);
+    const nameLength = bytes.readUInt16LE(central + 28);
+    const name = bytes.subarray(central + 46, central + 46 + nameLength).toString();
+    const local = bytes.readUInt32LE(central + 42);
+    assert.equal(bytes.readUInt32LE(local), 0x04034b50);
+    assert.equal(bytes.subarray(local + 30, local + 30 + nameLength).toString(), name);
+    const method = bytes.readUInt16LE(local + 8);
+    const dataOffset = local + 30 + nameLength + bytes.readUInt16LE(local + 28);
+    const compressed = bytes.subarray(dataOffset, dataOffset + bytes.readUInt32LE(central + 20));
+    assert.ok([0, 8].includes(method));
+    const data = method === 8 ? inflateRawSync(compressed) : compressed;
+    assert.equal(data.length, bytes.readUInt32LE(central + 24));
+    assert.equal(crc32(data), bytes.readUInt32LE(central + 16));
+    files.set(name, data.toString());
+    central += 46 + nameLength + bytes.readUInt16LE(central + 30) + bytes.readUInt16LE(central + 32);
+  }
+  assert.equal(central, end);
+  return files;
+}
+
+function fixtureRelease(version, policy = {}) {
+  const sha512 = createHash("sha512").update("synthetic update fixture").digest("base64");
+  return { isUpdateAvailable: true, updateInfo: { version, files: [{ url: "fixture-update.zip", sha512 }], ...policy } };
+}
+
+function updateFixture({ channel = "stable", bucket = 4, fromVersion = "1.3.0", initial = fixtureRelease("1.4.0"),
+  prepareInstall = async () => ({ recover: async () => {} }) } = {}) {
+  const { createUpdater } = requireMain("./updater.js");
+  const calls = [];
+  let release = initial;
+  let checkError;
+  let downloadError;
+  let verifyError;
+  let installError;
+  const controller = createUpdater({
+    adapter: {
+      async check(selected) { calls.push(["check", selected]); if (checkError) throw checkError; return release; },
+      async download(info) { calls.push(["download", info.version]); if (downloadError) throw downloadError; return "fixture-file"; },
+      async verify() { calls.push(["verify"]); if (verifyError) throw verifyError; },
+      install(onError) { calls.push(["install"]); if (installError) onError(installError); },
+    },
+    appVersion: fromVersion, preferences: { updateChannel: channel, rolloutBucket: bucket },
+    persistChannel: async value => calls.push(["channel", value]), publish() {},
+    prepareInstall: async versions => { calls.push(["prepare", versions]); return prepareInstall(versions); },
+  });
+  return { controller, calls, release: value => { release = value; }, checkError: value => { checkError = value; },
+    downloadError: value => { downloadError = value; }, verifyError: value => { verifyError = value; },
+    installError: value => { installError = value; } };
+}
+
+test("updater isolates stable and beta and evaluates every rollout threshold and pause", async () => {
+  const { unsupportedReason, updatePreferences } = requireMain("./updater.js");
+  assert.equal(unsupportedReason({ isPackaged: false, platform: "linux" }), "unsigned_dev");
+  assert.equal(unsupportedReason({ isPackaged: true, platform: "linux" }), "linux_deb_manual");
+  assert.equal(unsupportedReason({ isPackaged: true, platform: "linux", appImage: "fixture.AppImage" }), null);
+  const settings = updatePreferences({});
+  assert.equal(settings.updateChannel, "stable");
+  assert.ok(Number.isInteger(settings.rolloutBucket) && settings.rolloutBucket >= 0 && settings.rolloutBucket < 100);
+  assert.deepEqual(updatePreferences(settings), settings);
+  const beta = fixtureRelease("1.4.0-beta.1");
+  const fixture = updateFixture({ initial: beta });
+  assert.equal((await fixture.controller.check()).status, "up_to_date");
+  assert.deepEqual(fixture.calls, [["check", "stable"]]);
+  await fixture.controller.setChannel("beta");
+  assert.equal((await fixture.controller.check()).updateVersion, "1.4.0-beta.1");
+  assert.deepEqual(fixture.calls.slice(1), [["channel", "beta"], ["check", "beta"], ["download", "1.4.0-beta.1"]]);
+  fixture.release(fixtureRelease("1.4.0-alpha.2"));
+  assert.equal((await fixture.controller.check()).status, "up_to_date");
+  fixture.release(fixtureRelease("1.4.0"));
+  assert.equal((await fixture.controller.check()).status, "downloaded");
+  fixture.release(fixtureRelease("1.2.0"));
+  assert.equal((await fixture.controller.check()).status, "up_to_date");
+  for (const [bucket, percent, eligible] of [[4, 5, true], [5, 5, false], [24, 25, true], [25, 25, false], [99, 100, true]]) {
+    const initial = fixtureRelease("1.4.0", { releaseNotes: `rolloutPercent: ${percent}` });
+    const rollout = updateFixture({ bucket, initial });
+    const state = await rollout.controller.check();
+    assert.equal(state.rolloutPercent, percent);
+    assert.equal(state.status, eligible ? "downloaded" : "blocked");
+    assert.equal(rollout.calls.some(([action]) => action === "download"), eligible);
+  }
+  for (const policy of [{ rolloutPercent: 0 }, { rolloutPercent: 100, rolloutPaused: true },
+    { releaseNotes: 'rolloutPercent: 25\n"rolloutPaused": true' }]) {
+    const paused = updateFixture({ bucket: 0, initial: fixtureRelease("1.4.0", policy) });
+    assert.equal((await paused.controller.check()).blockedReason, "rollout_paused");
+    assert.equal(paused.calls.length, 1);
+  }
+  const cached = updateFixture();
+  await cached.controller.check();
+  cached.release(fixtureRelease("1.4.0", { rolloutPaused: true }));
+  assert.equal((await cached.controller.install()).blockedReason, "rollout_paused");
+  assert.ok(!cached.calls.some(([action]) => ["prepare", "install"].includes(action)));
+});
+
+test("updater retries network errors, refuses integrity failures and protects upgrade and rollback state", async () => {
+  const fixture = updateFixture();
+  fixture.checkError(new Error("net::ERR_INTERNET_DISCONNECTED"));
+  assert.equal((await fixture.controller.check()).errorCode, "network_error");
+  fixture.checkError(null);
+  fixture.downloadError(new Error("ECONNRESET"));
+  assert.equal((await fixture.controller.check()).errorCode, "network_error");
+  fixture.downloadError(null);
+  assert.equal((await fixture.controller.check()).status, "downloaded");
+  const installed = await fixture.controller.install();
+  assert.equal(installed.status, "installing");
+  assert.equal(installed.rollbackAvailable, true);
+  assert.equal(installed.previousVersion, "1.3.0");
+  assert.equal(installed.migrationNotice, "upgrade_backup_preserved");
+  assert.deepEqual(fixture.calls.slice(-5), [["check", "stable"], ["verify"],
+    ["prepare", { from: "1.3.0", to: "1.4.0" }], ["verify"], ["install"]]);
+
+  const next = updateFixture({ fromVersion: "1.4.0" });
+  next.controller.setRecovery({ previousVersion: "1.3.0", rollbackAvailable: true,
+    migrationNotice: "migration_reconciliation_required" });
+  next.release(fixtureRelease("1.3.0"));
+  assert.equal((await next.controller.check()).status, "up_to_date");
+  next.release(fixtureRelease("1.4.1"));
+  assert.equal((await next.controller.check()).status, "downloaded");
+  assert.equal(next.controller.getState().migrationNotice, "migration_reconciliation_required");
+  const blocked = updateFixture({ prepareInstall: async () => ({ blockedReason: "active_jobs" }) });
+  await blocked.controller.check();
+  assert.equal((await blocked.controller.install()).blockedReason, "active_jobs");
+  assert.ok(!blocked.calls.some(([action]) => action === "install"));
+  const counterfeit = updateFixture();
+  counterfeit.downloadError(new Error("ERR_UPDATER_INVALID_SIGNATURE"));
+  assert.equal((await counterfeit.controller.check()).errorCode, "signature_invalid");
+  counterfeit.downloadError(null);
+  assert.equal((await counterfeit.controller.check()).errorCode, "signature_invalid");
+  assert.equal(counterfeit.calls.filter(([action]) => action === "download").length, 1);
+  counterfeit.release(fixtureRelease("1.4.1"));
+  assert.equal((await counterfeit.controller.check()).status, "downloaded");
+  counterfeit.verifyError(new Error("checksum_mismatch"));
+  assert.equal((await counterfeit.controller.install()).errorCode, "checksum_mismatch");
+  assert.ok(!counterfeit.calls.some(([action]) => ["prepare", "install"].includes(action)));
+});
+
+test("Electron update adapter rejects altered bytes and waits for native signature verification", async () => {
+  const { createElectronAdapter } = requireMain("./updater.js");
+  const directory = await mkdtemp(path.join(tmpdir(), "harness-update-fixture-"));
+  const file = path.join(directory, "fixture-update.zip");
+  const info = fixtureRelease("1.4.0").updateInfo;
+  try {
+    const electron = new EventEmitter();
+    const native = new EventEmitter();
+    // Synthetic fixture artifact and signer responses. No real installers or signing identities are used.
+    Object.assign(electron, { checkForUpdates: async () => ({ isUpdateAvailable: true, updateInfo: info }),
+      downloadUpdate: async () => { electron.emit("update-downloaded", { downloadedFile: file }); return []; },
+      configOnDisk: { value: Promise.resolve({ publisherName: ["Synthetic Publisher"] }) },
+      verifySignature: async () => null,
+    });
+    native.checkForUpdates = () => native.emit("error", new Error("Application code signature invalid"));
+    const mac = createElectronAdapter(electron, { nativeUpdater: native, platform: "darwin" });
+    await mac.check("stable");
+    assert.equal(electron.allowPrerelease, false);
+    assert.equal(electron.autoDownload, false);
+    assert.equal(electron.autoInstallOnAppQuit, false);
+    await mac.check("beta");
+    assert.equal(electron.allowPrerelease, true);
+    assert.equal(electron.allowDowngrade, false);
+    await writeFile(file, "synthetic tampered fixture");
+    await assert.rejects(mac.download(info), /checksum_mismatch/);
+    await writeFile(file, "synthetic update fixture");
+    await assert.rejects(mac.download(info), /signature invalid/);
+    native.checkForUpdates = () => native.emit("update-downloaded");
+    assert.equal(await mac.download(info), file);
+    electron.verifySignature = async () => "Synthetic untrusted publisher";
+    const win = createElectronAdapter(electron, { platform: "win32" });
+    await assert.rejects(win.download(info), /signature_invalid/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("diagnostic ZIP exposes only enumerated offline data and strips every synthetic marker", async () => {
+  const { diagnosticRedactor, makePreview, writeDiagnostics } = requireMain("./diagnostics.js");
+  // Synthetic fixtures. Addresses come from the IPv4 and IPv6 documentation ranges.
+  const markers = ["synthetic-history-token", "b7".repeat(32), "synthetic-memory-credential", "/fixture/user-data",
+    "/fixture/workspace", "sk-synthetic-unknown", "ghp_synthetic_unknown", "gho_synthetic_unknown", "AIzaSyntheticTest",
+    "xoxb-synthetic-unknown", "synthetic-bearer-value", "synthetic-header-value", "synthetic-assignment-value",
+    "fixture-person@example.invalid", "192.0.2.55", "2001:db8::1", "synthetic-query-value", "synthetic-user",
+    "synthetic-password", "C:\\Fixture\\synthetic-private", "\\\\synthetic-share\\dir", "synthetic task diff source trace"];
+  const message = [...markers.slice(0, 10), `Bearer ${markers[10]}`, `X-Harness-Token: ${markers[11]}`,
+    `password='${markers[12]}'`, markers[13], `${markers[14]}.`, `[${markers[15]}]`,
+    `https://${markers[17]}:${markers[18]}@example.invalid/models?query=${markers[16]}`, ...markers.slice(19, 21),
+    "127.0.0.1", "http://127.0.0.1:8000/v1?x=synthetic-loopback-query"].join("\n");
+  const redact = diagnosticRedactor(markers.slice(0, 5));
+  const clean = redact(message);
+  assert.ok(markers.slice(0, 21).every(marker => !clean.includes(marker)));
+  assert.ok(!clean.includes("synthetic-loopback-query"));
+  assert.match(clean, /127\.0\.0\.1\nhttp:\/\/127\.0\.0\.1:8000/);
+  assert.ok(!redact(encodeURIComponent(markers[3])).includes(encodeURIComponent(markers[3])));
+  const allMarkers = [...markers, message];
+  const timing = { stage: "backend_recovery", duration_ms: 42, status_code: 200, ok: true,
+    timestamp: "2026-12-13T01:00:00.000Z", leaked: message };
+  const workspace = { status: "running", token: markers[1], workspaceDir: markers[4],
+    diagnostics: { schema_version: 1, app_backend_version: "1.3.0", platform: "linux", python_version: "3.12.0",
+      source: message, diff: message, history: { degraded: true, degraded_reason: message },
+      recent_errors: [{ component: "http", error_code: "request_failed", summary: message },
+        { component: "http", error_code: "request_failed", summary: "Studio request failed" }] } };
+  const preview = makePreview({ appVersion: "1.3.0", platform: "linux",
+    update: { status: "error", channel: "stable", errorCode: "network_error", updateVersion: message, raw: message },
+    workspaces: [workspace, { ...workspace, status: "crashed", lastExitCode: 1, lastExitSignal: "SIGKILL",
+      lastErrorCode: message }, { ...workspace, status: "recovering", lastExitSignal: message }],
+    stageTimings: [timing, { ...timing, stage: message }], secrets: markers.slice(0, 5),
+  });
+  const directory = await mkdtemp(path.join(tmpdir(), "harness-diagnostic-fixture-"));
+  try {
+    const output = path.join(directory, preview.suggestedFileName);
+    const size = await writeDiagnostics(output, preview.files);
+    const bytes = await readFile(output);
+    assert.equal(size, bytes.length);
+    assert.deepEqual(await readdir(directory), [preview.suggestedFileName]);
+    if (!windows) assert.equal((await stat(output)).mode & 0o777, 0o600);
+    const files = readDiagnosticsZip(bytes);
+    assert.deepEqual([...files.keys()], ["manifest.json", "summary.json", "workspaces.json"]);
+    const hits = [...files.values()].flatMap(content => allMarkers.filter(marker => content.includes(marker)));
+    assert.equal(hits.length, 0);
+    const rows = JSON.parse(files.get("workspaces.json"));
+    assert.deepEqual(rows[0].backend.recent_errors.map(error => error.summary), ["[redacted]", "Studio request failed"]);
+    assert.deepEqual(rows[1], { status: "crashed", offline: true, lastExitCode: 1, lastExitSignal: "SIGKILL", lastErrorCode: null });
+    assert.deepEqual(rows[2], { status: "recovering", offline: true, lastExitCode: null, lastExitSignal: null, lastErrorCode: null });
+    assert.equal(JSON.parse(files.get("manifest.json")).offline, true);
+    assert.equal(JSON.parse(files.get("summary.json")).stageTimings.length, 1);
+    const offline = makePreview({ appVersion: "1.3.0", platform: "linux", update: {}, workspaces: [], stageTimings: [], secrets: [] });
+    assert.equal(offline.offline, true);
+    assert.deepEqual(JSON.parse(offline.files[2].content), []);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("packaged startup preserves upgrade backups and marks a failed migration or offline rollback for reconciliation", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "harness-rollback-fixture-"));
+  const settingsFile = path.join(directory, "settings.json");
+  const marker = path.join(directory, "budget.sqlite.reconciliation-required");
+  const backup = "synthetic-upgrade-backup";
+  const rawBudget = path.join(directory, "budget.sqlite");
+  const backupBudget = path.join(directory, "upgrade-backups", backup, "budget.sqlite");
+  const app = Object.assign(new EventEmitter(), {
+    isPackaged: true, getVersion: () => "1.4.0", getPath: () => directory, whenReady: () => new Promise(() => {}),
+  });
+  const source = await read("main.js");
+  const load = response => {
+    const main = runInNewContext(source + `
+      ({ initializeUpdater, checkUpdateStartup, state: () => updateController.getState(),
+        backend(value) { workspaces.set("fixture", {}); studioStatus = async () => value; } });`, {
+      __dirname: desktopDir, process: { platform: "linux", env: {}, on() {} },
+      require: name => name === "electron" ? { app, protocol: { registerSchemesAsPrivileged() {} } } : requireMain(name),
+    });
+    main.backend(response);
+    return main;
+  };
+  try {
+    // Synthetic fixture bytes represent records created before and after the upgrade.
+    await mkdir(path.dirname(backupBudget), { recursive: true });
+    await writeFile(backupBudget, "synthetic pre-upgrade ledger");
+    await writeFile(rawBudget, "synthetic ledger with newer spending records");
+    const pendingUpgrade = { from: "1.3.0", to: "1.4.0", backup };
+    await writeFile(settingsFile, JSON.stringify({ lastInstalledVersion: "1.3.0", pendingUpgrade }));
+    const unhealthy = load({ active_job_count: 0, history: { degraded: true } });
+    await unhealthy.initializeUpdater();
+    await unhealthy.checkUpdateStartup();
+    assert.equal(unhealthy.state().migrationNotice, "migration_reconciliation_required");
+    assert.equal(unhealthy.state().rollbackAvailable, true);
+    assert.equal(JSON.parse(await readFile(marker, "utf8")).required, true);
+    assert.deepEqual(JSON.parse(await readFile(settingsFile, "utf8")).pendingUpgrade, pendingUpgrade);
+    await rm(marker);
+    const healthy = load({ active_job_count: 0, history: { degraded: false } });
+    await healthy.initializeUpdater();
+    await healthy.checkUpdateStartup();
+    const state = JSON.parse(await readFile(settingsFile, "utf8"));
+    assert.equal(state.lastInstalledVersion, "1.4.0");
+    assert.equal(state.pendingUpgrade, null);
+    assert.equal(state.previousVersion, "1.3.0");
+    app.getVersion = () => "1.3.0";
+    const rolledBack = load({ active_job_count: 0 });
+    await rolledBack.initializeUpdater();
+    assert.equal(rolledBack.state().migrationNotice, "rollback_reconciliation_required");
+    assert.equal(rolledBack.state().previousVersion, "1.4.0");
+    assert.equal(JSON.parse(await readFile(marker, "utf8")).required, true);
+    assert.equal(await readFile(backupBudget, "utf8"), "synthetic pre-upgrade ledger");
+    assert.equal(await readFile(rawBudget, "utf8"), "synthetic ledger with newer spending records");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });

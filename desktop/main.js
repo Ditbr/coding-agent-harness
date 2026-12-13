@@ -1,15 +1,20 @@
 "use strict";
 
-const { app, BrowserWindow, WebContentsView, clipboard, dialog, ipcMain, protocol, safeStorage, session } = require("electron");
+const { app, autoUpdater: nativeUpdater, BrowserWindow, WebContentsView, clipboard, dialog, ipcMain, protocol, safeStorage, session } = require("electron");
 const { execFile, spawn } = require("node:child_process");
 const crypto = require("node:crypto");
 const { constants } = require("node:fs");
 const fs = require("node:fs/promises");
 const http = require("node:http");
+const os = require("node:os");
 const path = require("node:path");
 const { Readable } = require("node:stream");
+const { setInterval: interval, clearInterval: clearMonitor } = require("node:timers");
 const { setTimeout: delay } = require("node:timers/promises");
 const { parseEnv } = require("node:util");
+const semver = require("semver");
+const { createElectronAdapter, createUpdater, unsupportedReason, updatePreferences } = require("./updater.js");
+const { makePreview, writeDiagnostics } = require("./diagnostics.js");
 
 const scheme = "harness-studio";
 const studioOrigin = scheme + "://workbench";
@@ -24,7 +29,7 @@ const files = new Map([
   ["/i18n.js", "text/javascript; charset=utf-8"],
   ["/app.js", "text/javascript; charset=utf-8"],
 ]);
-const studioRoute = /^\/api\/studio\/(?:status|git\/check|settings(?:\/test)?|approvals(?:\/[a-f0-9]{32}\/decision)?|solve\/(?:start|history\/clear|jobs(?:\/[a-f0-9]{32}(?:\/(?:events|cancel|rollback))?)?)|files\/(?:list|read|write|mkdir|rename|delete)|terminal\/(?:status|exec|cancel)|mcp\/(?:discover|config-example)|pool\/(?:status|gc))$/;
+const studioRoute = /^\/api\/studio\/(?:status|diagnostics|git\/check|settings(?:\/test)?|approvals(?:\/[a-f0-9]{32}\/decision)?|solve\/(?:start|history\/clear|jobs(?:\/[a-f0-9]{32}(?:\/(?:events|cancel|rollback))?)?)|files\/(?:list|read|write|mkdir|rename|delete)|terminal\/(?:status|exec|cancel)|mcp\/(?:discover|config-example)|pool\/(?:status|gc))$/;
 protocol.registerSchemesAsPrivileged([{
   scheme,
   privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
@@ -32,6 +37,9 @@ protocol.registerSchemesAsPrivileged([{
 
 let window;
 const MAX_WORKSPACES = 6;
+const AUTO_RESTART_MAX = 1;
+const BACKEND_STABLE_MS = 60_000;
+const appVersion = app.getVersion?.() ?? require("./package.json").version;
 const workspaces = new Map();
 const previews = new Map();
 const closingWorkspaces = new Set();
@@ -57,6 +65,26 @@ let changingWorkspace = false;
 let quitting = false;
 let shutdownComplete = false;
 const launched = new Set();
+const studioWrites = new Set();
+const stageTimings = [];
+let processMonitor;
+let processSample;
+let installingUpdate = false;
+let updateController;
+let diagnosticsPreview;
+let workspaceStartupComplete = false;
+const reconciliationMarker = "budget.sqlite.reconciliation-required";
+
+function stageTiming(stage, started, statusCode, ok) {
+  stageTimings.push({ stage, duration_ms: Math.max(0, Date.now() - started), status_code: statusCode,
+    ok, timestamp: new Date().toISOString() });
+  if (stageTimings.length > 30) stageTimings.shift();
+}
+
+function sendMain(channel, value) {
+  const contents = window?.webContents;
+  if (contents && !contents.isDestroyed() && contents.mainFrame?.url === studioUrl) contents.send(channel, value);
+}
 
 function settingsFile() {
   return path.join(app.getPath("userData"), "settings.json");
@@ -93,18 +121,21 @@ async function writePrivateJson(file, value) {
       await handle.close();
     }
     await fs.rename(temp, file);
-    if (!windows) {
-      const directory = await fs.open(path.dirname(file), "r");
-      try {
-        await directory.sync().catch(error => {
-          if (!["EINVAL", "ENOTSUP"].includes(error.code)) throw error;
-        });
-      } finally {
-        await directory.close();
-      }
-    }
+    await syncDirectory(path.dirname(file));
   } finally {
     await fs.unlink(temp).catch(() => {});
+  }
+}
+
+async function syncDirectory(directory) {
+  if (windows) return;
+  const handle = await fs.open(directory, "r");
+  try {
+    await handle.sync().catch(error => {
+      if (!["EINVAL", "ENOTSUP"].includes(error.code)) throw error;
+    });
+  } finally {
+    await handle.close();
   }
 }
 
@@ -270,6 +301,7 @@ async function syncCredentials(instance) {
 
 async function syncActiveCredentials() {
   const results = await Promise.all([...workspaces.values()].map(async instance => {
+    if (instance.status !== "running") return true;
     try {
       await syncCredentials(instance);
       return true;
@@ -282,7 +314,7 @@ async function syncActiveCredentials() {
 
 function credentialsOperation(action, payload = {}) {
   return withBackendSettings(async () => {
-    if (quitting) throw new Error(credentialsError);
+    if (quitting || installingUpdate) throw new Error(credentialsError);
     try {
       const active = workspaces.get(activeWorkspaceId);
       const { config, url: savedUrl } = await migrateCredentials(active?.envBaseUrl ?? defaultLlmBaseUrl);
@@ -330,7 +362,15 @@ function persistWorkspaces(selectedId = activeWorkspaceId) {
     executable: workspaceSettings.executable,
     trustedWorkspaces: [...workspaceSettings.trustedWorkspaces],
   };
-  const write = settingsWrites.then(() => saveWorkspaceSettings(snapshot));
+  return persistDesktopSettings(snapshot);
+}
+
+function persistDesktopSettings(patch, { durable = false } = {}) {
+  const write = settingsWrites.then(async () => {
+    const settings = { ...await readSettings(), ...patch };
+    if (durable) await writePrivateJson(settingsFile(), settings);
+    else await saveWorkspaceSettings(settings);
+  });
   settingsWrites = write.catch(() => {});
   return write;
 }
@@ -503,7 +543,8 @@ function handshake(child) {
   });
 }
 
-async function launchBackend(workspaceDir, executable, { trustWorkspace }) {
+async function launchBackend(workspaceDir, executable, { trustWorkspace, verify = false }) {
+  const started = Date.now();
   const token = crypto.randomBytes(32).toString("hex");
   const loadWorkspaceDotenv = trustWorkspace && !app.commandLine.hasSwitch("no-workspace-dotenv");
   const env = await backendEnvironment(workspaceDir, token, { trustWorkspace: loadWorkspaceDotenv });
@@ -522,7 +563,7 @@ async function launchBackend(workspaceDir, executable, { trustWorkspace }) {
   for (const key of Object.keys(env)) {
     if (/^LLM_API_KEYS?$/i.test(key)) delete env[key];
   }
-  if (quitting) throw new Error("工作台正在退出。");
+  if (quitting || installingUpdate) throw new Error("工作台正在退出。");
   const child = spawn(executable, [
     "desktop", "serve", "--host", "127.0.0.1", "--port", "0",
     "--runs-dir", path.join(workspaceDir, "runs"), "--repo", workspaceDir,
@@ -533,13 +574,32 @@ async function launchBackend(workspaceDir, executable, { trustWorkspace }) {
   ], { cwd: workspaceDir, env, detached: true, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
   const instance = {
     child, token, workspaceDir, executable, trustWorkspace, envBaseUrl, envCredentials, modelBaseUrl,
-    id: workspaceId(workspaceDir),
+    id: workspaceId(workspaceDir), status: "running", restartAttempts: 0,
+    lastExitCode: null, lastExitSignal: null, lastErrorCode: null,
   };
   launched.add(instance);
   child.on("error", () => {});
   child.stdin?.on("error", () => {});
   child.stdout.on("error", () => {});
-  instance.exited = new Promise(resolve => child.once("close", resolve));
+  instance.exited = new Promise(resolve => child.once("close", (code, signal) => resolve({ code, signal })));
+  let exitHandled = false;
+  const exited = (code, signal) => {
+    if (exitHandled || detachedBackendRunning(instance)) return;
+    exitHandled = true;
+    void backendExited(instance, code, signal).catch(() => {});
+  };
+  child.once("exit", exited);
+  void instance.exited.then(({ code, signal }) => {
+    if (instance.stopping || !detachedBackendRunning(instance)) {
+      exited(code, signal);
+      return;
+    }
+    instance.detachedMonitor = interval(() => {
+      if (detachedBackendRunning(instance)) return;
+      clearMonitor(instance.detachedMonitor);
+      exited(null, null);
+    }, 250).unref();
+  });
   try {
     const ready = await handshake(child);
     instance.apiBaseUrl = ready.url;
@@ -549,16 +609,85 @@ async function launchBackend(workspaceDir, executable, { trustWorkspace }) {
     } catch {
       throw new Error(credentialsError);
     }
-    void instance.exited.then(() => {
-      if (instance.stopping || detachedBackendRunning(instance)) return;
-      if (!quitting && workspaces.get(instance.id) === instance) void closeWorkspace(instance.id).catch(() => {});
-      else void stopBackend(instance).catch(() => {});
-    });
+    if (verify) await studioStatus(instance);
+    if (exitHandled) throw new Error("Harness 后端已退出。 / Harness backend exited.");
+    instance.runningSince = Date.now();
+    if (!windows) trackBackendChildren(instance);
+    stageTiming("backend_start", started, verify ? 200 : null, true);
     return instance;
   } catch (error) {
+    stageTiming("backend_start", started, null, false);
     await stopBackend(instance);
     throw error;
   }
+}
+
+async function backendExited(instance, code, signal) {
+  const { id } = instance;
+  if (instance.stopping || closingWorkspaces.has(id) || quitting) return;
+  if (workspaces.get(id) !== instance) {
+    await stopBackend(instance);
+    return;
+  }
+  instance.token = null;
+  instance.apiBaseUrl = null;
+  instance.status = "recovering";
+  instance.lastExitCode = code ?? instance.child.exitCode ?? null;
+  instance.lastExitSignal = signal ?? instance.child.signalCode ?? null;
+  instance.lastErrorCode = "backend_exited";
+  if (Date.now() - instance.runningSince >= BACKEND_STABLE_MS) instance.restartAttempts = 0;
+  sendMain("harness:session-changed", currentSession());
+  await recoverWorkspace(instance, false);
+}
+
+function recoverWorkspace(instance, manual) {
+  if (instance.recovery) return instance.recovery;
+  const { id } = instance;
+  const started = Date.now();
+  const stillOpen = () => workspaces.get(id) === instance && !closingWorkspaces.has(id) && !quitting;
+  instance.recovery = Promise.resolve().then(async () => {
+    try {
+      await stopBackend(instance);
+      if (!stillOpen() || (!manual && (instance.restartAttempts >= AUTO_RESTART_MAX || installingUpdate))) return;
+      instance.restartAttempts++;
+      const next = await withBackendSettings(() => stillOpen() && !installingUpdate
+        ? launchBackend(instance.workspaceDir, instance.executable, { trustWorkspace: instance.trustWorkspace, verify: true })
+        : null);
+      if (!next) return;
+      if (!stillOpen()) {
+        await stopBackend(next);
+        return;
+      }
+      Object.assign(next, {
+        restartAttempts: manual ? 0 : instance.restartAttempts,
+        lastExitCode: instance.lastExitCode, lastExitSignal: instance.lastExitSignal,
+        lastErrorCode: instance.lastErrorCode,
+      });
+      workspaces.set(id, next);
+      stageTiming("backend_recovery", started, 200, true);
+      sendMain("harness:session-changed", currentSession());
+    } catch {
+      instance.lastErrorCode = "backend_restart_failed";
+    } finally {
+      if (stillOpen()) {
+        instance.status = "crashed";
+        stageTiming("backend_recovery", started, null, false);
+        sendMain("harness:session-changed", currentSession());
+      }
+      instance.recovery = undefined;
+    }
+  }).then(currentSession);
+  return instance.recovery;
+}
+
+function restartWorkspace(id) {
+  const instance = workspaces.get(id);
+  if (!instance || quitting || installingUpdate) throw new Error("工作区不可重启。 / Workspace cannot be restarted.");
+  if (instance.status === "recovering") return instance.recovery ?? currentSession();
+  if (instance.status !== "crashed") return currentSession();
+  instance.status = "recovering";
+  sendMain("harness:session-changed", currentSession());
+  return recoverWorkspace(instance, true);
 }
 
 function runProcessCommand(command, args, options = {}) {
@@ -568,10 +697,13 @@ function runProcessCommand(command, args, options = {}) {
   });
 }
 
-async function descendants(pid) {
+async function processRows() {
   const output = await runProcessCommand("ps", ["-ax", "-o", "pid=,ppid=,pgid="], { timeout: 2000 });
-  const rows = output.trim().split("\n").filter(Boolean)
+  return output.trim().split("\n").filter(Boolean)
     .map(line => line.trim().split(/\s+/).map(Number));
+}
+
+function descendantGroups(pid, rows) {
   const tree = new Set([pid]);
   for (let size = 0; size !== tree.size;) {
     size = tree.size;
@@ -584,6 +716,28 @@ async function descendants(pid) {
     .map(([child]) => -child);
 }
 
+async function descendants(pid) {
+  return descendantGroups(pid, await processRows());
+}
+
+function trackBackendChildren(instance) {
+  instance.trackedGroups = new Set();
+  if (processMonitor) return;
+  processMonitor = interval(() => {
+    if (processSample) return;
+    const backends = [...launched].filter(peer => peer.trackedGroups && !peer.stopping);
+    if (!backends.length) return;
+    processSample = processRows().then(rows => {
+      for (const peer of backends) {
+        for (const group of peer.trackedGroups) {
+          if (!signalGroup(group, 0)) peer.trackedGroups.delete(group);
+        }
+        for (const group of descendantGroups(peer.child.pid, rows)) peer.trackedGroups.add(group);
+      }
+    }).catch(() => {}).finally(() => { processSample = undefined; });
+  }, 500).unref();
+}
+
 function signalGroup(group, signal) {
   try {
     process.kill(group, signal);
@@ -593,9 +747,16 @@ function signalGroup(group, signal) {
   }
 }
 
-async function stopPosix(child) {
+async function stopPosix(child, { graceful = false, exited, trackedGroups }) {
   const group = -child.pid;
-  const separateGroups = await descendants(child.pid);
+  const separateGroups = [...new Set([...trackedGroups, ...await descendants(child.pid)])];
+  if (graceful) {
+    const result = await Promise.race([exited, delay(12_000, null, { ref: false })]);
+    if (result?.code !== 0 || [group, ...separateGroups].some(id => signalGroup(id, 0))) {
+      throw new Error("Harness backend did not shut down cleanly");
+    }
+    return;
+  }
   const deadline = Date.now() + 2000;
   for (const id of [group, ...separateGroups]) signalGroup(id, "SIGTERM");
   do {
@@ -604,6 +765,11 @@ async function stopPosix(child) {
   } while (Date.now() < deadline);
   const remaining = new Set([group, ...separateGroups, ...await descendants(child.pid)]);
   for (const id of remaining) signalGroup(id, "SIGKILL");
+  const killDeadline = Date.now() + 2000;
+  while ([...remaining].some(id => signalGroup(id, 0))) {
+    if (Date.now() >= killDeadline) throw new Error("Harness backend process group is still present");
+    await delay(40);
+  }
 }
 
 function detachedBackendRunning({ child, backendPid }) {
@@ -626,19 +792,32 @@ async function stopWindows(child, backendPid) {
   if ((await waitForExit()).length) throw new Error("无法停止 Harness 后端。 / Could not stop the Harness backend.");
 }
 
-function stopBackend(instance) {
+function stopBackend(instance, { graceful = false } = {}) {
   if (!instance) return Promise.resolve();
   if (instance.stopping) return instance.stopping;
   instance.stopping = (async () => {
     const { child, backendPid, exited } = instance;
+    clearMonitor(instance.detachedMonitor);
     child.stdin?.end();
     if (windows) {
-      await stopWindows(child, backendPid);
+      if (graceful) {
+        const result = await Promise.race([exited, delay(12_000, null, { ref: false })]);
+        const deadline = Date.now() + 12_000;
+        while (detachedBackendRunning(instance) && Date.now() < deadline) await delay(40);
+        if (result?.code !== 0 || detachedBackendRunning(instance)) throw new Error("Harness backend did not shut down cleanly");
+      } else {
+        await stopWindows(child, backendPid);
+      }
     } else {
-      if (child.pid) await stopPosix(child);
+      await processSample;
+      if (child.pid) await stopPosix(child, { graceful, exited, trackedGroups: instance.trackedGroups ?? [] });
       await exited;
     }
     launched.delete(instance);
+    if (!launched.size && processMonitor) {
+      clearMonitor(processMonitor);
+      processMonitor = undefined;
+    }
   })().catch(error => {
     instance.stopping = undefined;
     throw error;
@@ -659,8 +838,15 @@ function currentSession() {
     platform: process.platform,
     activeWorkspaceId,
     trustWorkspace: active?.trustWorkspace ?? false,
-    workspaces: [...workspaces.values()].map(({ id, workspaceDir, apiBaseUrl, token, trustWorkspace }) =>
-      ({ id, workspaceDir, apiBaseUrl, token, trustWorkspace })),
+    appVersion,
+    status: active?.status ?? "idle",
+    canRestart: active?.status === "crashed",
+    workspaces: [...workspaces.values()].map(instance => {
+      const { id, workspaceDir, apiBaseUrl, token, trustWorkspace, status, restartAttempts,
+        lastExitCode, lastExitSignal, lastErrorCode } = instance;
+      return { id, workspaceDir, apiBaseUrl, token, trustWorkspace, status, restartAttempts,
+        lastExitCode, lastExitSignal, lastErrorCode, canRestart: status === "crashed" };
+    }),
   };
 }
 
@@ -673,7 +859,7 @@ function activateWorkspace(id) {
 
 async function selectWorkspace(id, persist = true) {
   if (workspaceCommit) await workspaceCommit;
-  if (quitting || !workspaces.has(id)) throw new Error("工作区未打开。");
+  if (quitting || installingUpdate || !workspaces.has(id)) throw new Error("工作区未打开。");
   activateWorkspace(id);
   if (persist) await persistWorkspaces();
   return currentSession();
@@ -682,11 +868,11 @@ async function selectWorkspace(id, persist = true) {
 async function closeWorkspace(id) {
   if (workspaceCommit) await workspaceCommit;
   const instance = workspaces.get(id);
-  if (!instance || quitting) return currentSession();
+  if (!instance || quitting || installingUpdate) return currentSession();
   closingWorkspaces.add(id);
   workspaces.delete(id);
   if (activeWorkspaceId === id) activateWorkspace(workspaces.keys().next().value ?? null);
-  const cleanup = Promise.allSettled([stopBackend(instance), destroyPreview(id)]).finally(() => {
+  const cleanup = Promise.allSettled([stopBackend(instance), instance.recovery, destroyPreview(id)]).finally(() => {
     closingWorkspaces.delete(id);
     workspaceCleanups.delete(id);
   });
@@ -746,7 +932,9 @@ async function loadWorkspaceSettings() {
 }
 
 async function setWorkspace(directory, persist) {
-  if (changingWorkspace || quitting) throw new Error("工作区正在打开或退出。 / A workspace is opening or the app is quitting.");
+  if (changingWorkspace || quitting || installingUpdate) {
+    throw new Error("工作区正在打开或退出。 / A workspace is opening or the app is quitting.");
+  }
   changingWorkspace = true;
   let next;
   try {
@@ -807,6 +995,7 @@ async function setWorkspace(directory, persist) {
         resolve();
       }
     });
+    if (workspaceStartupComplete) await checkUpdateStartup();
     return currentSession();
   } catch (error) {
     if (next && workspaces.get(next.id) !== next) await stopBackend(next);
@@ -904,7 +1093,7 @@ async function proxyStudio(request, url) {
   if (token && /^[a-f0-9]{64}$/.test(token)) {
     const candidate = Buffer.from(token, "hex");
     for (const workspace of workspaces.values()) {
-      if (crypto.timingSafeEqual(candidate, Buffer.from(workspace.token, "hex"))) instance = workspace;
+      if (workspace.token && crypto.timingSafeEqual(candidate, Buffer.from(workspace.token, "hex"))) instance = workspace;
     }
   }
   if (!instance) {
@@ -912,6 +1101,21 @@ async function proxyStudio(request, url) {
   }
   if (request.initiatorOrigin !== studioOrigin) return localError(403, "请求来源无效。");
   if (quitting) return localError(503, "Harness 后端未连接。");
+  if (url.pathname === "/api/studio/diagnostics" && request.method !== "GET") {
+    return localError(405, "不支持此请求方法。");
+  }
+  if (request.method !== "POST") return proxyWorkspace(instance, request, url, token);
+  if (installingUpdate) return localError(503, "正在安装更新。 / Installing an update.");
+  const write = proxyWorkspace(instance, request, url, token);
+  studioWrites.add(write);
+  try {
+    return await write;
+  } finally {
+    studioWrites.delete(write);
+  }
+}
+
+async function proxyWorkspace(instance, request, url, token) {
   const headers = { "X-Harness-Token": token };
   const cursor = request.headers.get("Last-Event-ID");
   if (cursor !== null) headers["Last-Event-ID"] = cursor;
@@ -928,7 +1132,9 @@ async function proxyStudio(request, url) {
 
   if (request.method === "POST" && url.pathname === "/api/studio/settings") {
     return withBackendSettings(async () => {
-      if (workspaces.get(instance.id) !== instance || quitting) return localError(401, "工作台会话已失效。");
+      if (instance.token !== token || workspaces.get(instance.id) !== instance || quitting) {
+        return localError(401, "工作台会话已失效。");
+      }
       const signal = AbortSignal.timeout(10_000);
       const response = await forwardStudio(instance, url, request.method, headers, body, signal);
       if (!response.ok) return response;
@@ -948,7 +1154,8 @@ async function proxyStudio(request, url) {
       }
       instance.modelBaseUrl = nextUrl;
       // Each backend caches its overrides. Apply the same validated update to every live instance.
-      const failures = await Promise.all([...workspaces.values()].filter(peer => peer !== instance).map(async peer => {
+      const failures = await Promise.all([...workspaces.values()].filter(peer =>
+        peer !== instance && peer.status === "running").map(async peer => {
         let ok = false;
         try {
           const updated = await forwardStudio(peer, url, "POST", { ...headers, "X-Harness-Token": peer.token }, body, signal);
@@ -972,6 +1179,7 @@ async function proxyStudio(request, url) {
       return response;
     });
   }
+  if (instance.token !== token) return localError(401, "工作台会话已失效。");
   return forwardStudio(instance, url, request.method, headers, body, request.signal);
 }
 
@@ -1000,6 +1208,246 @@ function forwardStudio(instance, url, method, headers, body, signal) {
     upstream.once("error", () => resolve(localError(502, "无法连接 Harness 后端。")));
     upstream.end(body);
   });
+}
+
+async function backendJson(instance, route, timeout) {
+  if (!instance.apiBaseUrl || !instance.token) throw new Error("Harness backend unavailable");
+  const response = await forwardStudio(instance, new URL(studioOrigin + "/api/studio/" + route), "GET",
+    { "X-Harness-Token": instance.token }, undefined, AbortSignal.timeout(timeout));
+  if (response.status !== 200 || !response.headers.get("Content-Type")?.startsWith("application/json")) {
+    await response.body?.cancel();
+    throw new Error("Invalid Harness backend response");
+  }
+  const limit = route === "diagnostics" ? 64 * 1024 : 2 * 1024 * 1024;
+  const reader = response.body.getReader();
+  const chunks = [];
+  let bytes = 0;
+  try {
+    for (let next; !(next = await reader.read()).done;) {
+      bytes += next.value.byteLength;
+      if (bytes > limit) throw new Error("Invalid Harness backend response size");
+      chunks.push(next.value);
+    }
+    return JSON.parse(Buffer.concat(chunks, bytes).toString("utf8"));
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+async function studioStatus(instance) {
+  const status = await backendJson(instance, "status", 3000);
+  if (!Number.isSafeInteger(status?.active_job_count) || status.active_job_count < 0) {
+    throw new Error("Invalid Harness backend status");
+  }
+  return status;
+}
+
+async function previewDiagnostics() {
+  const instances = [...workspaces.values()];
+  const secrets = [app.getPath("userData"), os.homedir()];
+  for (const entry of [...memoryCredentials.values(), ...instances.map(instance => instance.envCredentials)]) {
+    if (entry) secrets.push(entry.api_key, ...entry.api_keys);
+  }
+  for (const instance of instances) secrets.push(instance.workspaceDir, instance.token);
+  const rows = await Promise.all(instances.map(async instance => {
+    const diagnostics = instance.status === "running" ? await backendJson(instance, "diagnostics", 1500).catch(() => null) : null;
+    const { status, lastExitCode, lastExitSignal, lastErrorCode } = instance;
+    return { status, lastExitCode, lastExitSignal, lastErrorCode, diagnostics };
+  }));
+  diagnosticsPreview = makePreview({ appVersion, platform: process.platform, update: updateController.getState(),
+    workspaces: rows, stageTimings, secrets });
+  return diagnosticsPreview;
+}
+
+async function exportDiagnostics() {
+  const preview = diagnosticsPreview ?? await previewDiagnostics();
+  const result = await dialog.showSaveDialog(window, {
+    defaultPath: preview.suggestedFileName,
+    filters: [{ name: "ZIP", extensions: ["zip"] }],
+  });
+  if (result.canceled || !result.filePath) return { saved: false, canceled: true, fileName: null, bytes: 0 };
+  const output = /\.zip$/i.test(result.filePath) ? result.filePath : result.filePath + ".zip";
+  const bytes = await writeDiagnostics(output, preview.files).catch(() => {
+    throw new Error("无法保存诊断包。 / Could not save the diagnostics ZIP.");
+  });
+  return { saved: true, canceled: false, fileName: path.basename(output), bytes };
+}
+
+async function backupUpgradeData() {
+  const directory = app.getPath("userData");
+  const root = path.join(directory, "upgrade-backups");
+  await fs.mkdir(root, { recursive: true, mode: 0o700 });
+  const temporary = await fs.mkdtemp(path.join(root, ".pending-"));
+  const name = `${appVersion}-${crypto.randomUUID()}`;
+  const sources = ["history.sqlite", "history.sqlite-wal", "history.sqlite.bak",
+    "budget.sqlite", "budget.sqlite-wal", reconciliationMarker].map(file => ({
+    source: path.join(directory, file), file, mode: 0o600, required: false,
+  }));
+  // AppImage updates replace the running artifact. Keep a runnable copy for offline rollback.
+  if (app.isPackaged && process.platform === "linux" && process.env.APPIMAGE) {
+    sources.push({ source: process.env.APPIMAGE, file: "previous.AppImage", mode: 0o700, required: true });
+  }
+  try {
+    // All backends have exited. Copy any remaining WAL with its database as one snapshot.
+    for (const { source, file, mode, required } of sources) {
+      const info = await fs.lstat(source).catch(error => {
+        if (error.code === "ENOENT" && !required) return null;
+        throw error;
+      });
+      if (!info) continue;
+      if (!info.isFile() || info.nlink !== 1) throw new Error("Invalid upgrade backup source");
+      const target = path.join(temporary, file);
+      await fs.copyFile(source, target, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+      await fs.chmod(target, mode);
+      const handle = await fs.open(target, "r+");
+      try { await handle.sync(); } finally { await handle.close(); }
+    }
+    await syncDirectory(temporary);
+    await fs.rename(temporary, path.join(root, name));
+    await syncDirectory(root);
+    return name;
+  } finally {
+    await fs.rm(temporary, { recursive: true, force: true });
+  }
+}
+
+async function prepareUpdateInstall({ from, to }) {
+  if (quitting || installingUpdate || changingWorkspace || workspaceCleanups.size) return { blockedReason: "workspace_busy" };
+  installingUpdate = true;
+  const stopped = [];
+  let pendingSaved = false;
+  let released = false;
+  const recover = async () => {
+    if (released) return;
+    released = true;
+    try {
+      if (pendingSaved) await persistDesktopSettings({ pendingUpgrade: null }, { durable: true });
+    } finally {
+      installingUpdate = false;
+      if (!quitting) await Promise.all(stopped.map(instance => recoverWorkspace(instance, true)));
+    }
+  };
+  try {
+    await Promise.all([settingsWrites, backendSettings, ...studioWrites]);
+    if (quitting || [...workspaces.values()].some(instance => instance.status === "recovering")) {
+      await recover();
+      return { blockedReason: "workspace_busy" };
+    }
+    const instances = [...workspaces.values()].filter(instance => instance.status === "running");
+    const statuses = await Promise.allSettled(instances.map(studioStatus));
+    if (statuses.some(result => result.status === "fulfilled" && result.value.active_job_count !== 0)) {
+      await recover();
+      return { blockedReason: "active_jobs" };
+    }
+    if (window && !quitting && statuses.every(result => result.status === "fulfilled")) {
+      const { response } = await dialog.showMessageBox(window, {
+        type: "question", title: "安装更新 / Install update",
+        message: "请先保存草稿。 / Save your drafts before installing the update.",
+        buttons: ["取消 / Cancel", "安装并重启 / Install and restart"], defaultId: 0, cancelId: 0, noLink: true,
+      });
+      if (response !== 1) {
+        await recover();
+        return { blockedReason: "draft_confirmation_canceled" };
+      }
+    }
+    if (quitting || statuses.some(result => result.status === "rejected") ||
+        instances.some(instance => instance.status !== "running" || instance.stopping)) {
+      await recover();
+      return { blockedReason: "workspace_unavailable" };
+    }
+    for (const instance of instances) {
+      stopped.push(instance);
+      instance.status = "recovering";
+      instance.token = instance.apiBaseUrl = null;
+    }
+    const results = await Promise.allSettled([...launched].map(instance => stopBackend(instance, { graceful: true })));
+    if (results.some(result => result.status === "rejected") || quitting) throw new Error("Update shutdown failed");
+    const backup = await backupUpgradeData();
+    if (quitting) throw new Error("Update shutdown interrupted");
+    await persistDesktopSettings({ pendingUpgrade: { from, to, backup }, lastInstalledVersion: from }, { durable: true });
+    pendingSaved = true;
+    return { recover };
+  } catch (error) {
+    await recover();
+    throw error;
+  }
+}
+
+async function requireReconciliation() {
+  await writePrivateJson(path.join(app.getPath("userData"), reconciliationMarker), { required: true });
+}
+
+async function initializeUpdater() {
+  const saved = await readSettings();
+  const preferences = updatePreferences(saved);
+  const unsupported = unsupportedReason({ isPackaged: app.isPackaged, platform: process.platform, appImage: process.env.APPIMAGE });
+  const adapter = unsupported ? null : createElectronAdapter(require("electron-updater").autoUpdater,
+    { nativeUpdater, platform: process.platform });
+  updateController = createUpdater({ adapter, appVersion, preferences, unsupported,
+    persistChannel: updateChannel => persistDesktopSettings({ updateChannel }),
+    publish: state => sendMain("harness:update-state", state), prepareInstall: prepareUpdateInstall,
+  });
+  await persistDesktopSettings(preferences);
+  if (!app.isPackaged) return;
+  const pending = saved.pendingUpgrade;
+  const last = saved.lastInstalledVersion;
+  if (semver.valid(last) && semver.lt(appVersion, last)) {
+    await requireReconciliation();
+    updateController.setRecovery({ previousVersion: last, rollbackAvailable: true,
+      migrationNotice: "rollback_reconciliation_required" });
+    updateController.rejectRelease(last);
+    await persistDesktopSettings({ lastInstalledVersion: appVersion, previousVersion: last,
+      pendingUpgrade: null, rollbackFromVersion: last }, { durable: true });
+  } else if (semver.valid(pending?.from) && semver.valid(pending?.to)) {
+    updateController.setRecovery({ previousVersion: pending.from, rollbackAvailable: true,
+      migrationNotice: appVersion === pending.from ? "upgrade_start_failed" : "upgrade_backup_preserved" });
+    if (appVersion === pending.from) {
+      updateController.rejectRelease(pending.to);
+      if (pending.startupFailed !== true) {
+        await requireReconciliation();
+        await persistDesktopSettings({ pendingUpgrade: { ...pending, startupFailed: true } }, { durable: true });
+      }
+    }
+  } else if (semver.valid(saved.previousVersion)) {
+    updateController.setRecovery({ previousVersion: saved.previousVersion, rollbackAvailable: true });
+    if (semver.valid(saved.rollbackFromVersion)) {
+      updateController.rejectRelease(saved.rollbackFromVersion);
+      try {
+        await fs.lstat(path.join(app.getPath("userData"), reconciliationMarker));
+        updateController.setRecovery({ migrationNotice: "rollback_reconciliation_required" });
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    }
+  }
+}
+
+async function checkUpdateStartup() {
+  if (!app.isPackaged || !updateController) return;
+  const saved = await readSettings();
+  const pending = saved.pendingUpgrade;
+  if (!semver.valid(pending?.to) || semver.lt(appVersion, pending.to)) {
+    if (saved.lastInstalledVersion == null || (semver.valid(saved.lastInstalledVersion) &&
+        semver.gt(appVersion, saved.lastInstalledVersion))) await persistDesktopSettings({ lastInstalledVersion: appVersion });
+    return;
+  }
+  const instances = [...workspaces.values()];
+  const statuses = await Promise.allSettled(instances.map(studioStatus));
+  if (!instances.length && !saved.openWorkspaces?.length && await bundledBackendExecutable()) return;
+  const historyUnavailable = statuses.some(result => result.status === "fulfilled" &&
+    (result.value.history?.degraded || result.value.budget?.reconciliation_required));
+  const expected = Array.isArray(saved.openWorkspaces) ? new Set(saved.openWorkspaces.slice(0, MAX_WORKSPACES)).size : 0;
+  if (historyUnavailable) {
+    await requireReconciliation();
+    updateController.setRecovery({ migrationNotice: "migration_reconciliation_required" });
+  } else if (!instances.length || instances.length < expected || statuses.some(result => result.status === "rejected")) {
+    await requireReconciliation();
+    updateController.setRecovery({ migrationNotice: "upgrade_start_failed" });
+  } else {
+    await persistDesktopSettings({ pendingUpgrade: null, lastInstalledVersion: appVersion,
+      previousVersion: pending.from, rollbackFromVersion: null }, { durable: true });
+  }
 }
 
 async function handleStudioRequest(request) {
@@ -1272,6 +1720,16 @@ function registerIpc() {
     "set-workspace": directory => setWorkspace(directory, true),
     "select-workspace": id => selectWorkspace(id),
     "close-workspace": id => closeWorkspace(id),
+    "restart-workspace": id => restartWorkspace(id),
+    "get-update-state": () => updateController.getState(),
+    "check-updates": () => updateController.check(),
+    "set-update-channel": async channel => {
+      await updateController.setChannel(channel);
+      return updateController.check();
+    },
+    "install-update": () => updateController.install(),
+    "preview-diagnostics": () => previewDiagnostics(),
+    "export-diagnostics": () => exportDiagnostics(),
     "get-credentials-status": payload => credentialsOperation("status", payload),
     "save-credentials": payload => credentialsOperation("save", payload),
     "clear-credentials": payload => credentialsOperation("clear", payload),
@@ -1292,9 +1750,18 @@ app.whenReady().then(async () => {
   protocol.handle(scheme, handleStudioRequest);
   session.defaultSession.setPermissionCheckHandler(() => false);
   session.defaultSession.setPermissionRequestHandler((_contents, _permission, reply) => reply(false));
+  await initializeUpdater();
   registerIpc();
   await initializeWorkspace();
-  if (!quitting) await createWindow();
+  await checkUpdateStartup();
+  workspaceStartupComplete = true;
+  if (!quitting) {
+    await createWindow();
+    if (updateController.getState().status !== "unsupported") {
+      void updateController.check();
+      interval(() => { if (!quitting) void updateController.check(); }, 6 * 60 * 60 * 1000).unref();
+    }
+  }
 }).catch(() => {
   dialog.showErrorBox("无法打开工作台", "请重新启动 Coding Agent Harness。");
   app.quit();

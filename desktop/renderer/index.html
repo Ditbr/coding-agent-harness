@@ -13,7 +13,7 @@
   <aside class="sidebar">
     <div class="brand drag">
       <span class="brand-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H5a1 1 0 0 0-1 1v4m11-5h4a1 1 0 0 1 1 1v4M4 15v4a1 1 0 0 0 1 1h4m11-5v4a1 1 0 0 1-1 1h-4M9 9l3 3-3 3m5 0h2"/></svg></span>
-      <strong>Coding Harness</strong><span class="version">v1.3</span>
+      <strong>Coding Harness</strong><span id="version" class="version">v1.3</span>
     </div>
     <button id="new-thread" type="button" class="new-thread">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span data-i18n="newThread"></span>
@@ -91,6 +91,31 @@
           <span id="git-banner-error" hidden></span>
         </div>
         <button id="git-banner-recheck" type="button" data-i18n="gitRecheck"></button>
+      </div>
+      <div id="recovery-banner" class="git-banner recovery-banner" role="group" data-i18n-aria="recoveryNotice" hidden>
+        <span class="git-banner-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 8.5v4.5m0 3.5h.01M10.3 4.3 2.8 17.3a2 2 0 0 0 1.7 3h15a2 2 0 0 0 1.7-3L13.7 4.3a2 2 0 0 0-3.4 0Z"/></svg></span>
+        <div class="git-banner-body" role="status">
+          <strong id="recovery-banner-title"></strong>
+          <span id="recovery-banner-text"></span>
+          <code id="recovery-banner-detail" class="mono" hidden></code>
+          <span id="recovery-banner-error" hidden></span>
+        </div>
+        <div class="banner-actions">
+          <button id="recovery-restart" class="primary" type="button" data-i18n="recoveryRestart"></button>
+          <button id="recovery-diagnostics" type="button" data-i18n="recoveryDiagnostics"></button>
+        </div>
+      </div>
+      <div id="update-banner" class="git-banner update-banner" role="group" data-i18n-aria="updateNotice" hidden>
+        <span class="git-banner-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 4v11m0 0-4-4m4 4 4-4M5 19h14"/></svg></span>
+        <div class="git-banner-body" role="status">
+          <strong id="update-banner-title"></strong>
+          <span id="update-banner-text"></span>
+        </div>
+        <div class="banner-actions">
+          <button id="update-banner-install" class="primary" type="button" data-i18n="updateInstallRestart"></button>
+          <button id="update-banner-settings" type="button" data-i18n="updateOpenSettings"></button>
+          <button id="update-banner-diagnostics" type="button" data-i18n="updateViewDiagnostics"></button>
+        </div>
       </div>
       <div class="solve-body">
         <div class="conversation">
@@ -308,6 +333,29 @@
             <button type="button" data-theme-choice="paper" aria-pressed="false"><span class="theme-preview" aria-hidden="true"></span><span data-i18n="themePaper"></span></button>
           </div>
         </section>
+        <section class="card form-stack" aria-labelledby="updates-title">
+          <div class="card-heading"><h2 id="updates-title" data-i18n="updatesAndDiagnostics"></h2><p data-i18n="updatesHelp"></p></div>
+          <div class="update-row">
+            <span data-i18n="updateCurrentVersion"></span>
+            <span id="update-version" class="badge mono"></span>
+            <span id="update-status-badge" class="badge"></span>
+          </div>
+          <div class="update-row">
+            <span data-i18n="updateChannel"></span>
+            <div class="segmented" role="group" data-i18n-aria="updateChannel">
+              <button id="update-channel-stable" type="button" aria-pressed="true" data-i18n="updateChannelStable"></button>
+              <button id="update-channel-beta" type="button" aria-pressed="false" data-i18n="updateChannelBeta"></button>
+            </div>
+          </div>
+          <p id="update-status-text" class="message" role="status"></p>
+          <p id="update-notice" class="message" role="status" hidden></p>
+          <div class="field-actions">
+            <button id="update-check" type="button" data-i18n="updateCheck"></button>
+            <button id="update-install" class="primary" type="button" data-i18n="updateInstallRestart" hidden></button>
+            <button id="update-diagnostics" type="button" data-i18n="diagnosticsPreviewExport"></button>
+          </div>
+          <p id="update-install-hint" class="muted" data-i18n="updateInstallHint" hidden></p>
+        </section>
         <p class="settings-storage" data-i18n="storageHelp"></p>
         <form id="settings-form" class="form-stack" autocomplete="off">
           <fieldset id="settings-fields" class="form-stack" disabled>
@@ -404,6 +452,29 @@
       <div class="modal-actions">
         <button id="onboarding-back" type="button" data-i18n="onboardingBack" hidden></button>
         <button id="onboarding-next" class="primary" type="button" data-i18n="onboardingNext"></button>
+      </div>
+    </div>
+  </div>
+
+  <div id="diagnostics-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="diagnostics-title" hidden>
+    <div class="modal-card wide">
+      <div class="modal-header"><h2 id="diagnostics-title" data-i18n="diagnosticsTitle"></h2><button id="diagnostics-close-top" type="button" data-i18n="diagnosticsClose"></button></div>
+      <div class="diagnostics-privacy" role="note">
+        <p data-i18n="diagnosticsPrivacyCollect"></p>
+        <p data-i18n="diagnosticsPrivacyNever"></p>
+      </div>
+      <div class="diagnostics-meta">
+        <span id="diagnostics-generated" class="muted"></span>
+        <span id="diagnostics-offline" class="badge" data-tone="warm" hidden></span>
+      </div>
+      <p id="diagnostics-offline-note" class="message" hidden></p>
+      <div id="diagnostics-tabs" class="segmented" role="group" data-i18n-aria="diagnosticsFiles"></div>
+      <pre id="diagnostics-content" class="details mono" tabindex="0"></pre>
+      <p id="diagnostics-message" class="message" role="status" hidden></p>
+      <div class="modal-actions">
+        <button id="diagnostics-refresh" type="button" data-i18n="diagnosticsRefresh"></button>
+        <button id="diagnostics-save" class="primary" type="button" data-i18n="diagnosticsSave"></button>
+        <button id="diagnostics-close" type="button" data-i18n="diagnosticsClose"></button>
       </div>
     </div>
   </div>
