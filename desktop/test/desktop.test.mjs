@@ -11,6 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { crc32, inflateSync } from "node:zlib";
+import { DOMParser } from "@xmldom/xmldom";
 
 const desktopDir = path.resolve(import.meta.dirname, "..");
 const root = path.dirname(desktopDir);
@@ -43,7 +44,44 @@ test("package declares the desktop entry points and macOS, Windows, and Linux ta
   assert.equal(manifest.build.mac.category, "public.app-category.developer-tools");
   assert.equal(manifest.build.mac.icon, "build/icon.png");
   assert.deepEqual(manifest.build.win.target, ["nsis"]);
-  assert.deepEqual(manifest.build.linux.target, ["AppImage"]);
+  assert.equal(manifest.build.win.icon, "build/icon.png");
+});
+
+test("macOS signing applies only the required Hardened Runtime entitlements", async () => {
+  const { build: { mac } } = JSON.parse(await read("package.json"));
+  assert.equal(mac.hardenedRuntime, true);
+  assert.equal(mac.gatekeeperAssess, false);
+  assert.equal(mac.forceCodeSigning, true);
+  assert.equal(mac.entitlements, "build/entitlements.mac.plist");
+  assert.equal(mac.entitlementsInherit, mac.entitlements);
+
+  const parser = new DOMParser({ errorHandler: message => assert.fail(message) });
+  const document = parser.parseFromString(await read(mac.entitlements), "application/xml");
+  assert.equal(document.doctype?.name, "plist");
+  const plist = document.documentElement;
+  assert.equal(plist.tagName, "plist");
+  assert.equal(plist.getAttribute("version"), "1.0");
+  const elements = node => Array.from(node.childNodes).filter(child => child.nodeType === 1);
+  const [dict, ...extra] = elements(plist);
+  assert.equal(extra.length, 0);
+  assert.equal(dict.tagName, "dict");
+  assert.deepEqual(elements(dict).map(node => [node.tagName, node.textContent]), [
+    ["key", "com.apple.security.cs.allow-jit"], ["true", ""],
+    ["key", "com.apple.security.cs.allow-unsigned-executable-memory"], ["true", ""],
+    ["key", "com.apple.security.cs.disable-library-validation"], ["true", ""],
+  ]);
+});
+
+test("Linux packages have Debian metadata and NSIS allows choosing the install directory", async () => {
+  const { build, description, homepage } = JSON.parse(await read("package.json"));
+  assert.ok(description.trim());
+  assert.equal(new URL(homepage).protocol, "https:");
+  assert.deepEqual(build.linux.target, ["AppImage", "deb"]);
+  assert.equal(build.linux.icon, "build/icon.png");
+  assert.equal(build.linux.category, "Development");
+  assert.equal(build.linux.maintainer, "Coding Agent Harness Maintainers <noreply@codingharness.dev>");
+  assert.equal(build.win.forceCodeSigning, true);
+  assert.deepEqual(build.nsis, { oneClick: false, allowToChangeInstallationDirectory: true });
 });
 
 test("application icon is a complete 1024×1024 PNG with valid chunk checksums", async () => {

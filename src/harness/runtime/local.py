@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import stat
 import subprocess
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 
 from harness.config import SandboxConfig
@@ -15,8 +17,88 @@ from harness.runtime.base import CommandResult, SandboxRuntime, SearchResult, tr
 from harness.runtime.search import search_files, workspace_files
 
 
-def _open_without_symlinks(path: Path) -> int:
-    flags = os.O_RDONLY | os.O_NONBLOCK
+def _resolve_shell_argv(command: str, *, pipefail: bool, login: bool = True) -> list[str]:
+    bash_options = ["-o", "pipefail"] if pipefail else []
+    if os.name == "posix":
+        return ["bash", *bash_options, "-lc" if login else "-c", command]
+    if bash := shutil.which("bash"):
+        return [bash, *bash_options, "-c", command]
+    if powershell := shutil.which("pwsh") or shutil.which("powershell"):
+        return [powershell, "-NoProfile", "-NonInteractive", "-Command", command]
+    return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", command]
+
+
+def _taskkill_process_tree(pid: int, *, force: bool) -> None:
+    subprocess.run(
+        ["taskkill.exe", "/PID", str(pid), "/T", *(["/F"] if force else [])],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        timeout=5, check=True,
+    )
+
+
+def _terminate_process_tree(process: subprocess.Popen[str] | subprocess.Popen[bytes]) -> None:
+    if os.name == "posix":
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        return
+    try:
+        _taskkill_process_tree(process.pid, force=True)
+    except (OSError, subprocess.SubprocessError):
+        with suppress(ProcessLookupError):
+            process.kill()
+
+
+def _resolve_without_reparse_points(path: Path, root: Path) -> Path:
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError as exc:
+        raise PermissionError("Path escapes workspace root") from exc
+    isjunction = getattr(os.path, "isjunction", None)
+    candidate = root
+    for part in ("", *parts):
+        if part == "..":
+            candidate = candidate.parent
+            if not candidate.is_relative_to(root):
+                raise PermissionError("Path escapes workspace root")
+        else:
+            candidate /= part
+        if isjunction is not None and isjunction(candidate):
+            raise PermissionError("Directory junctions are not allowed in workspace paths")
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or (
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise PermissionError("Symbolic links and reparse points are not allowed in workspace paths")
+    try:
+        resolved = candidate.resolve()
+        resolved.relative_to(root)
+    except (RuntimeError, ValueError) as exc:
+        raise PermissionError("Path escapes workspace root") from exc
+    return resolved
+
+
+def _supports_nofollow_open() -> bool:
+    return hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd
+
+
+def _open_without_symlinks(path: Path, *, root: Path | None = None) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if not _supports_nofollow_open():
+        root = root if root is not None else Path(path.anchor)
+        resolved = _resolve_without_reparse_points(path, root)
+        fd = os.open(resolved, flags | getattr(os, "O_BINARY", 0))
+        try:
+            # Reject a substituted path before the caller can read from the descriptor.
+            current = _resolve_without_reparse_points(path, root)
+            if not os.path.samestat(os.fstat(fd), current.stat()):
+                raise PermissionError("Workspace path changed while opening it")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
     if hasattr(os, "O_NOFOLLOW_ANY"):
         return os.open(path, flags | os.O_NOFOLLOW_ANY)
 
@@ -53,8 +135,10 @@ class LocalWorkspaceRuntime(SandboxRuntime):
 
     def _resolve_safe(self, rel_path: str) -> Path:
         relative = Path(rel_path)
-        if relative.is_absolute():
+        if relative.anchor or (os.name != "posix" and any(":" in part for part in relative.parts)):
             raise PermissionError(f"Expected a workspace-relative path: {rel_path}")
+        if os.name != "posix":
+            return _resolve_without_reparse_points(self.workspace_root / relative, self.workspace_root)
         try:
             candidate = (self.workspace_root / relative).resolve()
             candidate.relative_to(self.workspace_root)
@@ -67,21 +151,19 @@ class LocalWorkspaceRuntime(SandboxRuntime):
         start_ts = time.monotonic()
         timed_out = False
         with subprocess.Popen(
-            ["bash", *(["-o", "pipefail"] if self.config.pipefail else []), "-lc", command],
+            _resolve_shell_argv(command, pipefail=self.config.pipefail),
             cwd=self.workspace_root,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            start_new_session=True,
+            start_new_session=os.name == "posix",
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name != "posix" else 0,
         ) as proc:
             try:
                 stdout, stderr = proc.communicate(timeout=effective_timeout)
                 exit_code = proc.returncode
             except BaseException as exc:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                _terminate_process_tree(proc)
                 proc.wait()
                 if not isinstance(exc, subprocess.TimeoutExpired):
                     raise
@@ -110,6 +192,8 @@ class LocalWorkspaceRuntime(SandboxRuntime):
 
     def read_file(self, rel_path: str) -> str:
         target = self._resolve_safe(rel_path)
+        if os.name != "posix":
+            return self._read_regular_file(self.workspace_root / rel_path)
         if not target.is_file():
             raise FileNotFoundError(rel_path)
         return target.read_text(encoding="utf-8")
@@ -141,13 +225,18 @@ class LocalWorkspaceRuntime(SandboxRuntime):
 
     def _read_search_file(self, rel_path: str) -> str:
         try:
-            fd = _open_without_symlinks(self.workspace_root / rel_path)
+            return self._read_regular_file(self.workspace_root / rel_path)
         except OSError:
+            if not _supports_nofollow_open():
+                raise
             # Resolve links through the same containment check as ordinary reads.
             return self.read_file(rel_path)
+
+    def _read_regular_file(self, path: Path) -> str:
+        fd = _open_without_symlinks(path, root=self.workspace_root)
         with os.fdopen(fd, encoding="utf-8") as file:
             if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-                raise FileNotFoundError(rel_path)
+                raise FileNotFoundError(path.name)
             return file.read()
 
     def _git(self, *args: str, index: Path | None = None, stdin: bytes = b"", required: bool = True) -> str:

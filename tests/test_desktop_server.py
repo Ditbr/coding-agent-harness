@@ -1920,6 +1920,15 @@ def terminal_sandbox(studio):
     return studio
 
 
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_terminal_argv_requires_an_os_sandbox(tmp_path, monkeypatch, platform):
+    monkeypatch.setattr(desktop_service.sys, "platform", platform)
+    monkeypatch.setattr(desktop_service.Path, "is_file", lambda _path: False)
+    monkeypatch.setattr(desktop_service.shutil, "which", lambda *_args, **_kwargs: None)
+    with pytest.raises(ValueError, match="Terminal workspace sandbox is unavailable"):
+        desktop_service._terminal_argv(tmp_path, tmp_path, "echo fixture")
+
+
 def test_terminal_cwd_and_result(terminal_sandbox, workspace, tmp_path, monkeypatch):
     studio = terminal_sandbox
     monkeypatch.setenv("LLM_API_KEY", KEY)

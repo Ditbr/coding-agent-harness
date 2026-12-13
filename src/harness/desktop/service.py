@@ -53,7 +53,12 @@ from harness.mcp.config import MCPServerConfig, render_client_config, render_cod
 from harness.mcp.protocol import parse_json
 from harness.runtime.base import CommandResult, SearchResult, truncate_head_tail
 from harness.runtime.health import TunnelHealthMonitor, ZombieReaper
-from harness.runtime.local import LocalWorkspaceRuntime
+from harness.runtime.local import (
+    LocalWorkspaceRuntime,
+    _resolve_shell_argv,
+    _taskkill_process_tree,
+    _terminate_process_tree,
+)
 from harness.runtime.search import search_files, workspace_files
 from harness.tools.aci import build_default_tool_registry
 from harness.tools.registry import ToolRegistry, ToolSpec
@@ -259,6 +264,8 @@ _MAC_TERMINAL_PROFILE = """
 
 
 def _terminal_argv(repo: Path, directory: Path, command: str) -> list[str]:
+    if os.name != "posix":
+        raise ValueError("Terminal workspace sandbox is unavailable")
     shell = ["/bin/sh", "-c", command]
     if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
         # Recheck the physical cwd after spawn, before evaluating the user's command.
@@ -298,6 +305,14 @@ def _standalone_cd(command: str) -> str | None:
 
 
 def _stop_process_group(process: subprocess.Popen[bytes]) -> None:
+    if os.name != "posix":
+        try:
+            _taskkill_process_tree(process.pid, force=False)
+            process.wait(timeout=0.25)
+        except (OSError, subprocess.SubprocessError):
+            _terminate_process_tree(process)
+            process.wait()
+        return
     try:
         os.killpg(process.pid, signal.SIGTERM)
         deadline = time.monotonic() + 0.25
@@ -432,9 +447,11 @@ class _SolveWorkspaceRuntime(LocalWorkspaceRuntime):
         timed_out = False
         _check_cancelled(self._stop)
         with subprocess.Popen(
-            ["bash", *(["-o", "pipefail"] if self.config.pipefail else []), "-c", command],
+            _resolve_shell_argv(command, pipefail=self.config.pipefail, login=False),
             cwd=self.workspace_root, env=environment, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=os.name == "posix",
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name != "posix" else 0,
         ) as process:
             try:
                 while True:
@@ -448,17 +465,19 @@ class _SolveWorkspaceRuntime(LocalWorkspaceRuntime):
                             raise
                 exit_code = process.returncode
             except BaseException as exc:
-                if os.name == "posix":
-                    with suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGKILL)
-                else:
-                    process.kill()
+                _terminate_process_tree(process)
                 process.wait()
                 if not isinstance(exc, subprocess.TimeoutExpired):
                     raise
                 timed_out = True
-                stdout = (exc.stdout or b"").decode("utf-8", errors="replace")
-                stderr = (exc.stderr or b"").decode("utf-8", errors="replace")
+                timeout_stdout = exc.stdout or ""
+                timeout_stderr = exc.stderr or ""
+                if isinstance(timeout_stdout, bytes):
+                    timeout_stdout = timeout_stdout.decode("utf-8", errors="replace")
+                if isinstance(timeout_stderr, bytes):
+                    timeout_stderr = timeout_stderr.decode("utf-8", errors="replace")
+                stdout = timeout_stdout
+                stderr = timeout_stderr
                 stderr = f"{stderr}\nCommand timed out after {effective_timeout}s.".strip()
                 exit_code = 124
 
@@ -1612,6 +1631,8 @@ class DesktopStudioService:
             raise ValueError("command must be a non-empty string")
         if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 300:
             raise ValueError("timeout_seconds must be an integer from 1 to 300")
+        if os.name != "posix":
+            raise ValueError("Terminal workspace sandbox is unavailable")
         cd = _standalone_cd(command)
         started = time.monotonic()
         with self._changed:
