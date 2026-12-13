@@ -1,70 +1,83 @@
-# 独立桌面工作台 v1.3.0
+# 独立桌面工作台
 
-Coding Agent Harness 桌面应用使用 Electron 提供图形界面，并自动启动所选工作区的 Python 后端。安装 `.app`、NSIS 安装包或 AppImage 后，工作区仍需有可用的 `coding-harness` CLI。
+Coding Agent Harness 的正式桌面包内置 Electron 与对应系统、架构的 Harness 后端。安装后，应用启动并管理内嵌后端，打开陌生目录时可先进入受限浏览。使用 Git 差异和撤销请预装 Git，运行模型任务需准备兼容的模型服务。 [三分钟上手 / Three-minute quickstart](quickstart-3min.md)
 
-## 安装与首次启动
+## 下载与验签
 
-需要 Python 3.11 或更高版本。若工作区已安装 Harness，可直接打开应用。若需安装，先在 Harness 源码根目录创建虚拟环境：
+在 [GitHub Releases](https://github.com/Ditbr/coding-agent-harness/releases) 选择已有公开资产的版本。页面上的 **Pre-release** 是 Public Beta，**Latest** 是稳定渠道。查看该版本的更新说明，下载匹配架构的安装器和同一发行的 `SHA256SUMS.txt`。下表中的 `<版本>` 为文件名中的版本号，例如 `1.3.0`，公测带 `-beta.N`。
+
+| 系统 | 架构 | 安装资产 | 平台校验 |
+| --- | --- | --- | --- |
+| macOS | Apple Silicon arm64 | `Coding-Agent-Harness-<版本>-arm64.dmg` | Developer ID 签名与 Apple 公证票据 |
+| macOS | Intel x64 | `Coding-Agent-Harness-<版本>-x64.dmg` | Developer ID 签名与 Apple 公证票据 |
+| Windows | x64 | `Coding-Agent-Harness-<版本>-x64.exe` | NSIS 安装器 Authenticode 签名与时间戳 |
+| Linux | x64 | `Coding-Agent-Harness-<版本>-x86_64.AppImage` 或 `Coding-Agent-Harness-<版本>-amd64.deb` | 同版 SHA-256 清单；不可变发行也可用 GitHub 发行证明校验 |
+
+清单逐项列出原生安装包、更新 ZIP、区块映射、更新清单和 `THIRD_PARTY_NOTICES.txt` 的摘要。只下载单个包时，计算该文件的摘要并与清单中**同名条目**逐字核对。下载完整资产时，在其目录运行支持逐项验证的命令。确认校验通过后再安装。
+
+**macOS** 使用所下载的架构文件名。装载磁盘映像并将应用拖到“应用程序”后，校验应用签名及 Gatekeeper 评估。 `xcrun stapler` 需要 Xcode 命令行工具。
+
+```bash
+dmg='Coding-Agent-Harness-1.3.0-arm64.dmg'
+shasum -a 256 "$dmg"
+codesign --verify --strict --verbose=2 "$dmg"
+xcrun stapler validate "$dmg"
+codesign --verify --deep --strict --verbose=2 '/Applications/Coding Agent Harness.app'
+spctl --assess --type execute --verbose=2 '/Applications/Coding Agent Harness.app'
+```
+
+完整目录使用 `shasum -a 256 -c SHA256SUMS.txt`。官方更新用的 macOS ZIP 也带各自架构名。
+
+**Windows PowerShell** 核对签名状态为 `Valid`，并与发行说明中的发布者一致。
+
+```powershell
+$installer = '.\Coding-Agent-Harness-1.3.0-x64.exe'
+Get-FileHash -Algorithm SHA256 -Path $installer
+Get-AuthenticodeSignature -FilePath $installer |
+  Format-List Status, SignerCertificate, TimeStamperCertificate
+```
+
+**Linux** 用同版清单验证后运行 AppImage 或用 Debian 系包管理器安装。
+
+```bash
+sha256sum Coding-Agent-Harness-1.3.0-x86_64.AppImage
+sha256sum Coding-Agent-Harness-1.3.0-amd64.deb
+sha256sum -c SHA256SUMS.txt   # 下载完整资产时
+```
+
+AppImage 可用 `chmod +x` 赋予执行权限；Debian 系发行版可用 `sudo apt install ./Coding-Agent-Harness-1.3.0-amd64.deb`。下载不可变发行资产时，还可用 `gh release verify-asset <标签> <文件> --repo Ditbr/coding-agent-harness` 验证发行证明。 [GitHub 发行证明](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases)
+
+## 首次启动与日常使用
+
+在「快速开始」配置模型与预算、测试连接，再选一个目录。信任你管理的仓库后，可用 Git 差异、任务修改与撤销。受限模式保留文件浏览。打包版使用安装目录内的后端。内嵌后端异常时，可用同版本已验签安装包修复。左下角可实时切换 `中文` / `EN`。
+
+| 工作台 | 使用方式 |
+| --- | --- |
+| Solve Studio | 输入任务，检查审批提示，查看实时事件、费用和 Git Diff。任务结束且工作区无后续漂移时，可一键撤销该任务的修改。 |
+| Dashboard | 浏览当前工作区 `runs/` 中已有的归档、汇总、对比和轨迹。 |
+| MCP Hub | 选择可信的 `.mcp.json`，查看外部工具，或生成客户端配置。 |
+| Sandbox Pool | 源码环境已安装 Docker extra 并配置 Docker 时，可查看受管容器和健康状态，预览及执行回收。 |
+
+在 Settings 可测试网关的 `/models`，调整模型、预算、采样和执行参数。系统安全存储可用时，密钥加密保存；否则仅在本次应用会话内使用。可信目录可读取工作区 `.env`，启动环境中的同名变量优先。后端在回环动态端口监听，并用每次启动生成的会话令牌保护工作台 API。
+
+## 历史恢复与回退
+
+安装更新前结束运行中的任务并保存草稿。应用会在先行关闭后端后保存历史、预算等本地数据至用户数据目录的 `upgrade-backups/`。如果升级失败，先退出应用，将当前用户数据与升级备份分别拷贝保全，保留数据库及其附带的 WAL 文件。
+
+从 [历史发行与恢复包入口](https://github.com/Ditbr/coding-agent-harness/releases) 打开上一已签核的公开发行页，选择同系统、同架构的安装包，按该发行页的同版清单与平台签名验证后再安装。历史发行列表只列出已发布的版本。通过 AppImage 更新时本机升级备份也可能包含 `previous.AppImage`。检查历史、预算对账提示、工作区和 Git 状态，再恢复工作。遇到预算对账或迁移错误时可先使用受限浏览，保全备份并在需要时查看本地诊断预览。
+
+在「应用更新与诊断」可切换稳定与公测渠道、查看更新状态、预览诊断包并按需保存。更新安装需要确认。Debian 包从发行页手动更新。 [隐私政策 / Privacy Policy](privacy-policy.md) · [第三方声明](../THIRD_PARTY_NOTICES.txt) · [发布签核与异常处理](release-signoff-template.md)
+
+## 源码开发
+
+开发环境需要 Python 3.11+ 和 Node.js 22.12+，命令从仓库根目录执行。
 
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -e .
-```
-
-在 Windows PowerShell 中使用 `py -3 -m venv .venv` 和 `.\.venv\Scripts\python.exe -m pip install -e .`。
-
-打包版首次启动时，在目录选择器中选择信任的工作区。应用优先使用 `HARNESS_BIN` 指定的 CLI，其次查找工作区内的 `.venv/bin/coding-harness`（Windows 为 `.venv\Scripts\coding-harness.exe`）和启动环境的 `PATH`，也可沿用已保存的 CLI 路径。CLI 安装在其他位置时，从终端设置 `HARNESS_BIN` 为其绝对路径后启动应用。设置 `HARNESS_REPO` 可预选工作区。界面中可通过 Solve Studio 的「选择目录」和「切换工作区」更换目录，成功后应用会记住工作区。
-
-可在 Settings 中配置模型服务。应用也会读取工作区根目录下的 `.env`，将 `LLM_BASE_URL`、`LLM_API_KEY` 和 `LLM_MODEL` 等配置作为默认值。请将 `.env` 保留在版本控制之外。
-
-## 工作台布局与语言
-
-v1.3.0 采用融合 Codex App 与 Claude Code 风格的暗色布局。左侧边栏提供工作区导航和近期会话，中央以可折叠的 ReAct 对话流展示任务、工具调用与运行结果，右侧可折叠的彩色 Git Diff 抽屉标记增删行。底部悬浮 Composer 用于输入任务、选择模型和调整本次运行选项。
-
-点击左侧边栏底部的 `中文` 或 `EN`，可实时切换界面语言。
-
-## 四个工作台
-
-| Tab | 使用方式 |
-| --- | --- |
-| Solve Studio | 选择仓库、输入任务，按需开启 RepoMap、Preflight Explorer、Verification Gate 或自动压缩。运行期间可查看实时事件、步数、Prompt Cache、费用和 Git Diff，也可停止任务。 |
-| Dashboard | 浏览当前工作区 `runs/` 中的归档，在 Overview、Compare 和 Replay 中查看汇总、对比和轨迹。 |
-| MCP Hub | 选择可信的 `.mcp.json` 后发现工具与参数，或生成只读、可写的 JSON 或 Codex TOML 客户端配置。 |
-| Sandbox Pool | 使用当前 Docker 配置刷新受管容器和健康状态。设置 `max-age`，先用 Dry-run 预览回收目标，再按需执行 GC。 |
-
-## Settings 模型与配置中心
-
-- **LLM 网关与密钥。** 设置网关地址、默认模型、API Key 和多密钥池。已保存的 API Key 仅显示脱敏提示，多密钥池仅显示已配置的数量。
-- **采样、计费与运行默认值。** 调整模型采样参数、人民币计费费率，以及 Harness、Context 和 Sandbox 的默认参数。
-- **测试与保存。** 点击「测试连接」请求网关的 `/models`，检查连通性及所选模型是否出现在列表中。「保存配置」将覆盖项原子写入应用用户数据目录下独立的 `harness-config.json`，在 macOS 和 Linux 上文件权限为 `0600`。「恢复默认」清除已保存的覆盖项并重新使用环境和内置默认值。保存和重置均不会改写仓库文件或 `.env`。
-- **单次 Solve 模型覆盖。** 在 Composer 的模型下拉菜单中选择其他模型，仅覆盖当次 Solve。选择「默认」会使用当前配置的模型。
-
-## 开发与打包
-
-准备 Node.js 22.12 或更高版本，并先按上文安装 Python CLI。从仓库根目录运行：
-
-```bash
 npm --prefix desktop ci
 npm --prefix desktop start
 npm --prefix desktop test
-npm --prefix desktop run dist
 ```
 
-开发版默认使用源码仓库作为工作区。运行桌面测试前，请在仓库根目录的 `.venv` 中安装 CLI。单独调试后端可运行 `coding-harness desktop serve --repo . --print-ready-json`，服务会输出回环地址、端口和 PID。手动启动时可通过环境变量 `HARNESS_DESKTOP_TOKEN` 启用 API 鉴权。
-
-在目标系统上执行 `npm --prefix desktop run dist`，在 `desktop/dist/` 查找产物：
-
-| 系统 | 产物 |
-| --- | --- |
-| macOS | Apple Silicon 的磁盘映像为 `Coding Agent Harness-1.3.0-arm64.dmg`，应用包位于 `desktop/dist/mac-arm64/`。 |
-| Windows | NSIS `.exe` 安装包。 |
-| Linux | `.AppImage`，赋予执行权限后可直接运行。 |
-
-macOS 本机验证可使用 `CSC_IDENTITY_AUTO_DISCOVERY=false npm --prefix desktop run dist` 跳过开发者证书自动发现。对外分发前应配置 macOS 签名与公证。
-
-## 安全边界
-
-- **回环服务与令牌。** Electron 在 `127.0.0.1` 的动态端口启动 `coding-harness desktop serve`，校验后端返回的握手信息。每次启动生成新的随机会话令牌，工作台 API 通过 `X-Harness-Token` 鉴权。
-- **工作区环境。** 主进程以数据形式解析 `.env`，将合规变量传给后端子进程。启动环境中的同名变量优先，`PATH`、运行时注入类变量和桌面会话令牌等受保护。工作区设置只保存目录和 CLI 路径。
-- **渲染进程隔离。** 工作台启用 `contextIsolation`、`sandbox` 和 `webSecurity`，并关闭 Node.js 集成。预加载桥与主进程 IPC 都校验 `harness-studio://workbench/index.html` 主帧。工作台 API 由该协议经主进程转发，Dashboard 在独立的回环 HTTP 沙箱 iframe 中运行。
-- **退出回收。** 正常关闭应用时，主进程等待后端退出。macOS 和 Linux 按进程组发送 `SIGTERM` 并对超时残留升级到 `SIGKILL`，Windows 使用 `taskkill /T` 回收进程树，必要时强制结束。
+Windows 将 `.venv/bin/python` 换成 `.\.venv\Scripts\python.exe`。开发版按 `HARNESS_BIN`、已保存的启动器、`PATH` 和可信目录的虚拟环境定位 CLI。用 `coding-harness desktop serve --repo . --print-ready-json` 可单独调试后端。可选的 Docker SDK 与 RepoMap 依赖用 Python extras 在源码环境安装。 [依赖配置](../pyproject.toml)

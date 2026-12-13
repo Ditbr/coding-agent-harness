@@ -1,0 +1,391 @@
+name: Desktop release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: "3.12"
+  NODE_VERSION: "24"
+  PYINSTALLER_VERSION: "6.22.3"
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.version.outputs.commit }}
+      version: ${{ steps.version.outputs.version }}
+      channel: ${{ steps.version.outputs.channel }}
+      update-channel: ${{ steps.version.outputs.update-channel }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Verify protected tag and version
+        id: version
+        run: |
+          test "$GITHUB_REF_PROTECTED" = true
+          version=$(python scripts/verify_release_bundle.py check-tag \
+            --tag "$GITHUB_REF_NAME" --package-json desktop/package.json)
+          jq -r '"version=\(.version)\nchannel=\(.channel)\nprerelease=\(.prerelease)\nupdate-channel=\(if .prerelease then "beta" else "latest" end)"' \
+            <<< "$version" >> "$GITHUB_OUTPUT"
+          printf 'commit=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Run Python release gates
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -e ".[dev,repomap]" PyYAML==6.0.4
+          .venv/bin/ruff check src tests scripts
+          .venv/bin/mypy src/harness scripts/verify_release_bundle.py scripts/generate_release_checksums.py scripts/build_desktop_backend.py
+          .venv/bin/pytest -q tests/test_desktop_server.py tests/test_desktop_history.py tests/test_release_workflow.py
+      - name: Run desktop tests
+        run: npm --prefix desktop ci && npm --prefix desktop test
+
+  build-matrix:
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: macos-arm64, runner: macos-15, arch: arm64, runner-arch: ARM64 }
+          - { target: macos-x64, runner: macos-15-intel, arch: x64, runner-arch: X64 }
+          - { target: windows-x64, runner: windows-2025, arch: x64, runner-arch: X64 }
+          - { target: linux-x64, runner: ubuntu-22.04, arch: x64, runner-arch: X64 }
+    env:
+      RELEASE_ARCH: ${{ matrix.arch }}
+      EXPECTED_RUNNER_ARCH: ${{ matrix.runner-arch }}
+      RELEASE_TARGET: ${{ matrix.target }}
+      RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}
+      RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+      UPDATE_CHANNEL: ${{ needs.verify.outputs.update-channel }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: ${{ matrix.arch }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          architecture: ${{ matrix.arch }}
+      - name: Freeze and verify the native backend
+        shell: bash
+        run: |
+          test "$RUNNER_ARCH" = "$EXPECTED_RUNNER_ARCH"
+          test "$(node -p 'process.arch')" = "$RELEASE_ARCH"
+          python -m venv "$RUNNER_TEMP/freeze"
+          frozen_python="$RUNNER_TEMP/freeze/bin/python"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            frozen_python="$RUNNER_TEMP/freeze/Scripts/python.exe"
+          fi
+          "$frozen_python" -m pip install "PyInstaller==$PYINSTALLER_VERSION" .
+          "$frozen_python" scripts/build_desktop_backend.py
+          "$frozen_python" scripts/build_desktop_backend.py --verify-only
+          python -c 'import json, os; from pathlib import Path; assert json.loads(Path("desktop/build/backend/manifest.json").read_text())["arch"] == os.environ["RELEASE_ARCH"]'
+          backend=desktop/build/backend/coding-harness
+          if [[ "$RUNNER_OS" == Windows ]]; then backend+=.exe; fi
+          "$backend" --help > /dev/null
+      - name: Install locked desktop dependencies
+        run: npm --prefix desktop ci
+
+      - name: Sign and notarize macOS app and disk image
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          NOTARY_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          : "${CSC_LINK:?}" "${CSC_KEY_PASSWORD:?}" "${NOTARY_KEY_BASE64:?}"
+          : "${APPLE_API_KEY_ID:?}" "${APPLE_API_ISSUER:?}"
+          scratch=$(mktemp -d "$RUNNER_TEMP/notary.XXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+          export APPLE_API_KEY="$scratch/AuthKey.p8"
+          (umask 077 && printf '%s' "$NOTARY_KEY_BASE64" | base64 -D > "$APPLE_API_KEY")
+          unset NOTARY_KEY_BASE64
+          if ! npm --prefix desktop run dist -- --mac dmg zip "--$RELEASE_ARCH" --publish never \
+              "-c.publish.channel=$UPDATE_CHANNEL" > "$scratch/builder.log" 2>&1; then
+            echo "::error::macOS packaging, signing or app notarization failed."
+            exit 1
+          fi
+          dmg="desktop/dist/Coding-Agent-Harness-$RELEASE_VERSION-$RELEASE_ARCH.dmg"
+          if ! xcrun notarytool submit "$dmg" --wait --output-format json \
+              --key "$APPLE_API_KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" \
+              > "$scratch/notary.json" 2> "$scratch/notary.log" ||
+              ! jq -e '.status == "Accepted"' "$scratch/notary.json" > /dev/null; then
+            echo "::error::Apple did not accept the disk image for notarization."
+            exit 1
+          fi
+          xcrun stapler staple "$dmg"
+
+      - name: Verify macOS signatures, architectures and stapled tickets
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          stem="desktop/dist/Coding-Agent-Harness-$RELEASE_VERSION-$RELEASE_ARCH"
+          scratch=$(mktemp -d "$RUNNER_TEMP/mac-verification.XXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+          ditto -x -k "$stem.zip" "$scratch"
+          app="$scratch/Coding Agent Harness.app"
+          resources="$app/Contents/Resources"
+          machine="$RELEASE_ARCH"
+          if [[ "$machine" == x64 ]]; then machine=x86_64; fi
+          for binary in "$app/Contents/MacOS/Coding Agent Harness" "$resources/backend/coding-harness"; do
+            test "$(lipo -archs "$binary")" = "$machine"
+            codesign --verify --strict -R 'anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$binary"
+          done
+          codesign --verify --deep --strict "$app"
+          spctl --assess --type execute "$app"
+          xcrun stapler validate "$app"
+          codesign --verify --strict -R 'anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$stem.dmg"
+          xcrun stapler validate "$stem.dmg"
+          cmp "$resources/THIRD_PARTY_NOTICES.txt" THIRD_PARTY_NOTICES.txt
+          cmp "$resources/PRIVACY_POLICY.md" docs/privacy-policy.md
+          python scripts/verify_release_bundle.py stage-target --target "$RELEASE_TARGET" \
+            --tag "$GITHUB_REF_NAME" --commit "$RELEASE_COMMIT" --dist-dir desktop/dist \
+            --out-dir candidate --signed --notarized --verified
+
+      - name: Sign Windows application, backend and NSIS installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          SIGNING_ENDPOINT: ${{ vars.WINDOWS_SIGNING_ENDPOINT }}
+          SIGNING_ACCOUNT: ${{ vars.WINDOWS_SIGNING_ACCOUNT }}
+          SIGNING_PROFILE: ${{ vars.WINDOWS_SIGNING_PROFILE }}
+          SIGNING_PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
+        run: |
+          foreach ($name in @('AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET',
+              'SIGNING_ENDPOINT', 'SIGNING_ACCOUNT', 'SIGNING_PROFILE', 'SIGNING_PUBLISHER')) {
+            if (-not [Environment]::GetEnvironmentVariable($name)) { throw "Missing $name" }
+          }
+          $log = Join-Path $env:RUNNER_TEMP 'windows-builder.log'
+          try {
+            npm --prefix desktop run dist -- --win nsis --x64 --publish never `
+              "-c.publish.channel=$env:UPDATE_CHANNEL" `
+              "-c.win.azureSignOptions.endpoint=$env:SIGNING_ENDPOINT" `
+              "-c.win.azureSignOptions.codeSigningAccountName=$env:SIGNING_ACCOUNT" `
+              "-c.win.azureSignOptions.certificateProfileName=$env:SIGNING_PROFILE" `
+              "-c.win.azureSignOptions.publisherName=$env:SIGNING_PUBLISHER" *> $log
+            if ($LASTEXITCODE -ne 0) { throw 'Windows packaging or Authenticode signing failed.' }
+          } finally {
+            Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Verify Windows Authenticode signatures
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          SIGNING_PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
+        run: |
+          $installer = "desktop/dist/Coding-Agent-Harness-$env:RELEASE_VERSION-x64.exe"
+          $resources = 'desktop/dist/win-unpacked/resources'
+          $binaries = @($installer, 'desktop/dist/win-unpacked/Coding Agent Harness.exe',
+              "$resources/backend/coding-harness.exe")
+          foreach ($file in $binaries) {
+            $signature = Get-AuthenticodeSignature -FilePath $file
+            if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate -or
+                $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -ne $env:SIGNING_PUBLISHER) {
+              throw "Invalid publisher, signature or timestamp for $file"
+            }
+          }
+          foreach ($pair in @(
+            @{source = 'THIRD_PARTY_NOTICES.txt'; packaged = "$resources/THIRD_PARTY_NOTICES.txt"},
+            @{source = 'docs/privacy-policy.md'; packaged = "$resources/PRIVACY_POLICY.md"}
+          )) {
+            if ((Get-FileHash $pair.source).Hash -ne (Get-FileHash $pair.packaged).Hash) {
+              throw 'Packaged legal resource differs from source.'
+            }
+          }
+          python scripts/verify_release_bundle.py stage-target --target $env:RELEASE_TARGET `
+            --tag $env:GITHUB_REF_NAME --commit $env:RELEASE_COMMIT --dist-dir desktop/dist `
+            --out-dir candidate --signed --verified
+
+      - name: Build and verify Linux x64 packages
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          npm --prefix desktop run dist -- --linux AppImage deb --x64 --publish never \
+            "-c.publish.channel=$UPDATE_CHANNEL"
+          prefix="$PWD/desktop/dist/Coding-Agent-Harness-$RELEASE_VERSION"
+          deb="$prefix-amd64.deb"
+          appimage="$prefix-x86_64.AppImage"
+          test "$(dpkg-deb -f "$deb" Architecture)" = amd64
+          scratch=$(mktemp -d "$RUNNER_TEMP/linux-verification.XXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+          dpkg-deb -x "$deb" "$scratch/deb"
+          (cd "$scratch" && "$appimage" --appimage-extract > /dev/null)
+          for package in "$scratch/deb" "$scratch/squashfs-root"; do
+            backend=$(find "$package" -type f -path '*/resources/backend/coding-harness' -print)
+            test -x "$backend"
+            cmp "$backend" desktop/build/backend/coding-harness
+            resources=$(dirname "$(dirname "$backend")")
+            cmp "$resources/THIRD_PARTY_NOTICES.txt" THIRD_PARTY_NOTICES.txt
+            cmp "$resources/PRIVACY_POLICY.md" docs/privacy-policy.md
+          done
+          python scripts/verify_release_bundle.py stage-target --target "$RELEASE_TARGET" \
+            --tag "$GITHUB_REF_NAME" --commit "$RELEASE_COMMIT" --dist-dir desktop/dist \
+            --out-dir candidate --verified
+
+      - name: Upload allowlisted native assets and verification evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-${{ matrix.target }}-${{ github.run_attempt }}
+          path: candidate/
+          if-no-files-found: error
+          compression-level: 0
+
+  assemble-draft:
+    needs: [verify, build-matrix]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      draft-id: ${{ steps.draft.outputs.id }}
+      draft-url: ${{ steps.draft.outputs.url }}
+      record-artifact-id: ${{ steps.seal.outputs.artifact-id }}
+    env:
+      RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}
+      PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+      CHANNEL: ${{ needs.verify.outputs.channel }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: candidate-*-${{ github.run_attempt }}
+          path: native-artifacts
+          merge-multiple: false
+      - name: Assemble and verify the release bundle
+        run: |
+          mkdir staging
+          for target in macos-arm64 macos-x64 windows-x64 linux-x64; do
+            mv "native-artifacts/candidate-$target-$GITHUB_RUN_ATTEMPT" "staging/$target"
+          done
+          python scripts/verify_release_bundle.py assemble --staging-root staging --out-dir bundle \
+            --tag "$GITHUB_REF_NAME" --commit "$RELEASE_COMMIT" --run-id "$GITHUB_RUN_ID" \
+            --run-number "$GITHUB_RUN_NUMBER" --notices THIRD_PARTY_NOTICES.txt
+      - name: Seal the release record for the approval job
+        id: seal
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-record-${{ github.run_attempt }}
+          path: bundle/RELEASE_RECORD.json
+          if-no-files-found: error
+      - name: Create a draft and upload verified assets
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNING_PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$RELEASE_COMMIT"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --prerelease="$PRERELEASE" --title "Coding Agent Harness $GITHUB_REF_NAME" \
+            --notes "Windows Authenticode publisher is $SIGNING_PUBLISHER." --generate-notes
+          release=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json databaseId,isDraft,url)
+          id=$(jq -er 'select(.isDraft == true) | .databaseId' <<< "$release")
+          url=$(jq -er '.url' <<< "$release")
+          for asset in bundle/*; do
+            gh api --method POST "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=${asset##*/}" \
+              -H 'Content-Type: application/octet-stream' --input "$asset" --silent
+          done
+          record_sha256=$(sha256sum bundle/RELEASE_RECORD.json | cut -d ' ' -f 1)
+          printf 'id=%s\nurl=%s\n' "$id" "$url" >> "$GITHUB_OUTPUT"
+          {
+            printf '### %s release candidate\n\n[Download draft assets](%s)\n\n' "$CHANNEL" "$url"
+            printf 'After QA sign-off, use this exact environment review comment.\n\n'
+            printf '`Release record SHA-256: %s`\n' "$record_sha256"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish-release:
+    needs: [verify, assemble-draft]
+    runs-on: ubuntu-latest
+    environment:
+      name: release-approval
+      url: ${{ needs.assemble-draft.outputs.draft-url }}
+    permissions:
+      contents: write
+      actions: read
+    env:
+      RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}
+      PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+      DRAFT_ID: ${{ needs.assemble-draft.outputs.draft-id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.assemble-draft.outputs.record-artifact-id }}
+          path: sealed
+      - name: Check approval, reverify the uploaded bytes, and publish the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          endpoint="repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID"
+          gh api "$endpoint" > draft.json
+          jq -e --arg tag "$GITHUB_REF_NAME" --argjson beta "$PRERELEASE" \
+            '.draft == true and .tag_name == $tag and .prerelease == $beta' draft.json > /dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" > reviews.json
+
+          mkdir draft-assets
+          jq -er '.assets[] | [.id, .name] | @tsv' draft.json > assets.tsv
+          while IFS=$'\t' read -r id name; do
+            [[ "$id" =~ ^[0-9]+$ && "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+            test ! -e "draft-assets/$name"
+            gh api "repos/$GITHUB_REPOSITORY/releases/assets/$id" \
+              -H 'Accept: application/octet-stream' > "draft-assets/$name"
+          done < assets.tsv
+          python scripts/verify_release_bundle.py verify-publish --tag "$GITHUB_REF_NAME" \
+            --commit "$RELEASE_COMMIT" --run-id "$GITHUB_RUN_ID" --bundle-dir draft-assets \
+            --record sealed/RELEASE_RECORD.json --reviews reviews.json > approval.json
+
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$RELEASE_COMMIT"
+          # Detect draft edits made while assets were downloading.
+          gh api "$endpoint" > current-draft.json
+          snapshot='[.draft,.tag_name,.prerelease,.body,
+            (.assets | map({id,name,state,size,digest,updated_at}) | sort_by(.id))]'
+          cmp <(jq -Sc "$snapshot" draft.json) <(jq -Sc "$snapshot" current-draft.json)
+          latest=true
+          if [[ "$PRERELEASE" == true ]]; then latest=false; fi
+          jq -n --arg latest "$latest" --slurpfile draft draft.json --slurpfile receipt approval.json '
+            {draft: false, make_latest: $latest,
+             body: (($draft[0].body // "") + "\n\nApproved by " + $receipt[0].approval.approved_by
+                + " for release record SHA-256 `" + $receipt[0].record_sha256 + "`.")}' \
+            | gh api --method PATCH "$endpoint" --input - --jq .html_url

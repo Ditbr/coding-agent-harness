@@ -27,7 +27,8 @@ test("package declares the desktop entry points and macOS, Windows, and Linux ta
   const lock = JSON.parse(await read("package-lock.json"));
   assert.equal(manifest.name, "coding-agent-harness-desktop");
   assert.equal(manifest.productName, "Coding Agent Harness");
-  assert.equal(manifest.version, "1.3.0");
+  assert.ok(requireMain("semver").valid(manifest.version));
+  assert.equal(lock.packages[""].version, manifest.version);
   assert.equal(manifest.main, "main.js");
   assert.deepEqual(manifest.scripts, {
     start: "electron .",
@@ -42,7 +43,16 @@ test("package declares the desktop entry points and macOS, Windows, and Linux ta
   assert.deepEqual(manifest.build.files, [
     "main.js", "preload.js", "updater.js", "diagnostics.js", "renderer/**/*", "build/icon.png", "package.json",
   ]);
-  assert.deepEqual(manifest.build.extraResources, [{ from: "build/backend", to: "backend" }]);
+  assert.deepEqual(manifest.build.extraResources, [
+    { from: "build/backend", to: "backend" },
+    { from: "../THIRD_PARTY_NOTICES.txt", to: "THIRD_PARTY_NOTICES.txt" },
+    { from: "../docs/privacy-policy.md", to: "PRIVACY_POLICY.md" },
+  ]);
+  for (const { from } of manifest.build.extraResources.slice(1)) {
+    assert.ok((await read(from)).trim(), `${from} must contain the bundled notice`);
+  }
+  assert.equal(manifest.build.artifactName, "Coding-Agent-Harness-${version}-${arch}.${ext}");
+  assert.deepEqual(manifest.build.dmg, { sign: true, writeUpdateInfo: false });
   assert.deepEqual(manifest.build.mac.target, ["dir", "dmg", "zip"]);
   assert.deepEqual(manifest.build.publish, [{
     provider: "github", owner: "Ditbr", repo: "coding-agent-harness", releaseType: "release",

@@ -18,7 +18,12 @@
   },
   "build": {
     "appId": "dev.codingharness.desktop",
-    "extraResources": [{ "from": "build/backend", "to": "backend" }],
+    "extraResources": [
+      { "from": "build/backend", "to": "backend" },
+      { "from": "../THIRD_PARTY_NOTICES.txt", "to": "THIRD_PARTY_NOTICES.txt" },
+      { "from": "../docs/privacy-policy.md", "to": "PRIVACY_POLICY.md" }
+    ],
+    "artifactName": "Coding-Agent-Harness-${version}-${arch}.${ext}",
     "publish": [{ "provider": "github", "owner": "Ditbr", "repo": "coding-agent-harness", "releaseType": "release" }],
     "files": [
       "main.js",
@@ -38,6 +43,10 @@
       "entitlements": "build/entitlements.mac.plist",
       "entitlementsInherit": "build/entitlements.mac.plist",
       "forceCodeSigning": true
+    },
+    "dmg": {
+      "sign": true,
+      "writeUpdateInfo": false
     },
     "win": {
       "target": ["nsis"],
