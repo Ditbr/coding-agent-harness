@@ -2348,7 +2348,7 @@ class DesktopStudioService:
         executable = shutil.which("git")
         result: dict[str, Any] = {
             "installed": executable is not None, "version": None, "is_repo": None,
-            "status": "restricted", "message": "",
+            "status": "restricted", "message": "", "branch": None,
         }
         if self._restricted:
             return result
@@ -2364,13 +2364,31 @@ class DesktopStudioService:
                 [executable, "--version"], env=env, stdin=subprocess.DEVNULL,
                 capture_output=True, encoding="utf-8", errors="replace", timeout=5, check=True,
             )
-            result["version"] = _Redactor(self._secrets()).text(version.stdout.strip()) or None
+            redactor = _Redactor(self._secrets())
+            result["version"] = redactor.text(version.stdout.strip()) or None
             probe = subprocess.run(
                 [executable, "-C", str(self.repo), "rev-parse", "--is-inside-work-tree"],
                 env=env, stdin=subprocess.DEVNULL, capture_output=True,
                 encoding="utf-8", errors="replace", timeout=5, check=False,
             )
             if probe.returncode == 0 and probe.stdout.strip() == "true":
+                git = [executable, "-C", str(self.repo)]
+                with suppress(OSError, subprocess.SubprocessError):
+                    symbolic = subprocess.run(
+                        [*git, "symbolic-ref", "--quiet", "--short", "HEAD"],
+                        env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                        encoding="utf-8", errors="replace", timeout=5, check=False,
+                    )
+                    branch = symbolic.stdout if symbolic.returncode == 0 else ""
+                    if not branch.strip():
+                        head = subprocess.run(
+                            [*git, "rev-parse", "--short", "HEAD"],
+                            env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                            encoding="utf-8", errors="replace", timeout=5, check=False,
+                        )
+                        sha = head.stdout.strip()
+                        branch = f"HEAD@{sha}" if head.returncode == 0 and sha else ""
+                    result["branch"] = redactor.text(branch).strip() or None
                 return {**result, "status": "ready", "is_repo": True}
             if probe.returncode == 0 or "not a git repository" in probe.stderr.lower():
                 return {**result, "status": "not_a_repo", "is_repo": False,

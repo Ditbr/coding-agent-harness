@@ -285,6 +285,61 @@ def test_token_auth_status_and_browser_boundaries(studio, workspace, monkeypatch
         assert api(port, PROBE, "POST", {})[0] == 401
 
 
+@pytest.mark.parametrize("unborn", [False, True])
+def test_git_probe_reports_current_branch(studio, unborn):
+    git = ["git", "-C", str(studio.repo)]
+    branch = "fixture-current"
+    if unborn:
+        subprocess.run([*git, "symbolic-ref", "HEAD", f"refs/heads/{branch}"], check=True)
+    else:
+        subprocess.run([*git, "checkout", "-qb", branch], check=True)
+
+    result = studio.check_git()
+    assert result["status"] == "ready" and result["is_repo"] is True
+    assert result["branch"] == branch
+
+
+def test_git_probe_reports_detached_head(studio):
+    git = ["git", "-C", str(studio.repo)]
+    subprocess.run([*git, "checkout", "--quiet", "--detach"], check=True)
+    sha = subprocess.check_output([*git, "rev-parse", "--short", "HEAD"], text=True).strip()
+
+    result = studio.check_git()
+    assert result["status"] == "ready" and result["is_repo"] is True
+    assert result["branch"] == f"HEAD@{sha}"
+
+
+def test_git_probe_redacts_branch(studio, monkeypatch):
+    monkeypatch.setenv("LLM_API_KEY", KEY)
+    subprocess.run(["git", "-C", str(studio.repo), "checkout", "-qb", f"fixture-{KEY}"], check=True)
+
+    assert studio.check_git()["branch"] == "fixture-[redacted]"
+
+
+@pytest.mark.parametrize("branch_commands", [("symbolic-ref",), ("symbolic-ref", "rev-parse")])
+def test_git_probe_keeps_ready_status_when_branch_lookup_times_out(studio, monkeypatch, branch_commands):
+    run = subprocess.run
+    calls = []
+
+    def run_with_timeout(args, **kwargs):
+        calls.append((args, kwargs))
+        if args[-1] == "HEAD":
+            if args[3] == branch_commands[-1]:
+                raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+            return subprocess.CompletedProcess(args, 0, " \n", "")
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(desktop_service.subprocess, "run", run_with_timeout)
+    result = studio.check_git()
+    assert result["status"] == "ready" and result["is_repo"] is True
+    assert result["branch"] is None and result["message"] == ""
+    assert tuple(args[3] for args, _ in calls[2:]) == branch_commands
+    env = calls[0][1]["env"]
+    assert env["GIT_TERMINAL_PROMPT"] == "0" and env["LC_ALL"] == "C"
+    for _, kwargs in calls[2:]:
+        assert kwargs["env"] is env and kwargs["stdin"] == subprocess.DEVNULL and kwargs["timeout"] == 5
+
+
 def test_git_probe_never_executes_in_restricted_mode_and_reports_missing_git(workspace, tmp_path, monkeypatch):
     restricted = DesktopStudioService(workspace, tmp_path / "runs", restricted=True)
     trusted = DesktopStudioService(workspace, tmp_path / "runs")
@@ -295,13 +350,15 @@ def test_git_probe_never_executes_in_restricted_mode_and_reports_missing_git(wor
     monkeypatch.setattr(desktop_service.subprocess, "run", unexpected)
     monkeypatch.setattr(desktop_service.shutil, "which", lambda _: "/fixture/bin/git")
     with running(restricted, token=TOKEN) as port:
-        expected = {"installed": True, "version": None, "is_repo": None, "status": "restricted", "message": ""}
+        expected = {
+            "installed": True, "version": None, "is_repo": None, "status": "restricted", "message": "", "branch": None,
+        }
         assert api(port, GIT_CHECK) == (200, expected)
         assert api(port, "/api/studio/status")[1]["git"] == expected
     monkeypatch.setattr(desktop_service.shutil, "which", lambda _: None)
     git = trusted.check_git()
     assert git["status"] == "missing_git" and git["installed"] is False
-    assert git["version"] is None and git["is_repo"] is None
+    assert git["version"] is None and git["is_repo"] is None and git["branch"] is None
 
 
 @pytest.mark.parametrize(("probe_error", "status", "is_repo"), [
@@ -332,6 +389,7 @@ def test_trusted_git_probe_handles_errors_without_leaking_output(studio, monkeyp
     assert calls == [[executable, "--version"], [executable, "-C", str(studio.repo), "rev-parse", "--is-inside-work-tree"]]
     assert git["installed"] is True and git["version"] == "git version 2.50.0"
     assert git["status"] == status and git["is_repo"] is is_repo
+    assert git["branch"] is None
     assert TOKEN not in git["message"] and str(studio.repo) not in git["message"]
 
 

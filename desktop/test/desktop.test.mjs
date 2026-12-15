@@ -3415,10 +3415,9 @@ test("Stage 4B interface modes, plain-language errors and restored history work 
   });
 });
 
-async function stage5Renderer(sources, session, handlers = {}, respond = () => null) {
+async function stage5Renderer(sources, session, handlers = {}, respond = () => null, storage = new Map()) {
   const nodes = new Map();
   const elements = [];
-  const storage = new Map();
   const afterEvents = () => new Promise(setImmediate);
   const ipc = new EventEmitter();
   const calls = [];
@@ -3459,6 +3458,7 @@ async function stage5Renderer(sources, session, handlers = {}, respond = () => n
     set id(id) { nodes.set(id, this); }
     setAttribute(name, value) {
       this.attributes.set(name, String(value));
+      if (name === "class") this.className = String(value);
       if (name.startsWith("data-")) {
         const key = name.slice(5).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
         this.dataset[key] = String(value);
@@ -3467,19 +3467,31 @@ async function stage5Renderer(sources, session, handlers = {}, respond = () => n
     getAttribute(name) { return this.attributes.get(name) ?? null; }
     removeAttribute(name) { this.attributes.delete(name); }
     append(...children) {
-      for (const node of children) this.children.push(...(node.tag === "#fragment" ? node.children : [node]));
+      for (const node of children) {
+        const added = node.tag === "#fragment" ? node.children : [node];
+        for (const child of added) child.parentNode = this;
+        this.children.push(...added);
+      }
     }
     replaceChildren(...children) { this.text = ""; this.children = []; this.append(...children); }
+    remove() {
+      if (!this.parentNode) return;
+      this.parentNode.children = this.parentNode.children.filter(child => child !== this);
+      this.parentNode = null;
+    }
     before() {}
     contains(node) { return node === this || this.children.some(child => child.contains(node)); }
     matches(selector) {
-      return /^\[[-\w]+\]$/.test(selector) && this.attributes.has(selector.slice(1, -1));
+      if (selector.startsWith(".")) return (this.className ?? "").split(/\s+/).includes(selector.slice(1));
+      if (/^\[[-\w]+\]$/.test(selector)) return this.attributes.has(selector.slice(1, -1));
+      return this.tag === selector;
     }
     querySelectorAll(selector) {
       return this.children.flatMap(node => [...(node.matches(selector) ? [node] : []), ...node.querySelectorAll(selector)]);
     }
     querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
     focus() { document.activeElement = this; }
+    setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
     click() { if (!this.disabled) this.dispatchEvent(new Event("click")); }
     reset() {
       for (const id of ["task", "thinking", "explorer", "max-steps", "max-cost", "solve-mcp"]) nodes.get(id).value = "";
@@ -3522,7 +3534,7 @@ async function stage5Renderer(sources, session, handlers = {}, respond = () => n
   const context = {
     window, document, navigator: { language: "zh-CN" },
     localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
-    AbortController, URL, URLSearchParams, clearTimeout, setTimeout,
+    AbortController, TextDecoderStream, URL, URLSearchParams, clearTimeout, setTimeout,
     setInterval(callback, period) { intervals.push({ callback, period }); },
     ResizeObserver: class { observe() {} disconnect() {} },
     fetch: async (route, { method, headers, body }) => {
@@ -3965,6 +3977,575 @@ test("Stage 5 renderer recovery, updates and diagnostics work offline through th
     emitUpdate({ status: "up_to_date" });
     assert.equal(byId("recovery-banner").hidden, false);
     assert.equal(byId("update-status-badge").textContent, dictionaries["zh-CN"].updateBadgeError);
+  });
+});
+
+test("Desktop workbench chrome and interactions work offline", async t => {
+  const [markup, i18n, app, preload] = await Promise.all([
+    read("renderer/index.html"), read("renderer/i18n.js"), read("renderer/app.js"), read("preload.js"),
+  ]);
+  const alpha = stage5Workspace("alpha", "running", { workspaceDir: "fixtures/demo-repo" });
+  const macSession = (...workspaces) => ({ ...stage5Session(workspaces), platform: "darwin" });
+  const settings = {
+    llm: { model: "fixture-model", api_key_configured: true },
+    harness: {}, sandbox: {}, context: {}, model_presets: [],
+  };
+  const json = payload => ({ ok: true, json: async () => payload });
+  const open = ({ session = macSession(alpha), respond, storage } = {}) =>
+    stage5Renderer({ markup, i18n, app, preload }, session, {}, request =>
+      respond?.(request) ?? (request.route === "/api/studio/settings" ? json(settings) : null), storage);
+  const key = (target, value, modifiers = {}) => {
+    const event = Object.assign(new Event("keydown", { cancelable: true }), { key: value, ...modifiers });
+    target.dispatchEvent(event);
+    return event;
+  };
+  const enterText = (input, value, caret = value.length) => {
+    input.value = value;
+    input.setSelectionRange(caret, caret);
+    input.dispatchEvent(new Event("input"));
+  };
+  const job = {
+    job_id: "ab".repeat(16), status: "success", task: "Review fixture changes",
+    summary: "## Fixture result\n\nTwo files reviewed.", steps: 4, cost_cny: 2.5,
+  };
+  const jobRoute = "/api/studio/solve/jobs/" + job.job_id;
+  const eventFrame = (name, data) => new TextEncoder().encode(
+    "event: " + name + "\ndata: " + JSON.stringify(data) + "\n\n",
+  );
+  const jobReplies = (snapshot, events) => ({ route }) => {
+    if (route === "/api/studio/solve/jobs") return json({ jobs: [snapshot] });
+    if (route === jobRoute) return json(snapshot);
+    if (route === jobRoute + "/events") return {
+      ok: true,
+      body: events ?? new ReadableStream({
+        start(controller) {
+          controller.enqueue(eventFrame("done", snapshot));
+          controller.close();
+        },
+      }),
+    };
+    return null;
+  };
+  const diffLines = [
+    "diff --git a/src/format helper.txt b/src/format helper.txt",
+    "index 1111111..2222222 100644",
+    "--- a/src/format helper.txt",
+    "+++ b/src/format helper.txt",
+    "@@ -1,2 +1,3 @@",
+    " context",
+    "-before",
+    "+after",
+    "+extra",
+    "@@ -12 +13 @@",
+    "-old last line",
+    "+new last line",
+    "diff --git a/test/result.txt b/test/result.txt",
+    "index 3333333..4444444 100644",
+    "--- a/test/result.txt",
+    "+++ b/test/result.txt",
+    "@@ -1,3 +1 @@",
+    " kept",
+    "-first unused line",
+    "-second unused line",
+  ];
+  const changedJob = { ...job, patch: diffLines.join("\r\n") + "\r\n" };
+  const historyButtons = byId => byId("recent-jobs").querySelectorAll("button");
+
+  await t.test("sidebar buttons and Cmd+B persist both layout states across renderer launches", async () => {
+    const storage = new Map();
+    const expectLayout = (renderer, collapsed) => {
+      assert.equal(renderer.document.body.dataset.sidebar, collapsed ? "collapsed" : "expanded");
+      for (const id of ["toggle-sidebar", "toggle-sidebar-inner"]) {
+        const button = renderer.byId(id);
+        assert.equal(button.getAttribute("aria-expanded"), String(!collapsed));
+        assert.equal(button.getAttribute("aria-label"), renderer.i18n.t(collapsed ? "expandSidebar" : "toggleSidebar"));
+      }
+    };
+    const first = await open({ storage });
+    expectLayout(first, false);
+    first.byId("task").value = "Fixture draft";
+    first.click("toggle-sidebar");
+    expectLayout(first, true);
+    assert.equal(first.byId("task").value, "Fixture draft");
+    assert.equal(storage.get("harness.desktop.sidebar"), "collapsed");
+
+    const second = await open({ storage });
+    expectLayout(second, true);
+    assert.equal(key(second.document, "b", { metaKey: true }).defaultPrevented, true);
+    expectLayout(second, false);
+    assert.equal(storage.get("harness.desktop.sidebar"), "expanded");
+
+    const third = await open({ storage });
+    expectLayout(third, false);
+    assert.equal(key(third.document, "b", { metaKey: true }).defaultPrevented, true);
+    expectLayout(third, true);
+    third.click("toggle-sidebar");
+    expectLayout(third, false);
+  });
+
+  await t.test("workspace and Git capsules update with the welcome context and all four task cards", async () => {
+    const beta = stage5Workspace("beta", "running", { workspaceDir: "fixtures/other-repo" });
+    const session = macSession(alpha, beta);
+    const { byId, document, emitSession, afterEvents, i18n: { t: tr } } = await open({
+      session,
+      respond: ({ route, token }) => route === "/api/studio/status"
+        ? json({ git: { status: "ready", branch: token === alpha.token ? "feature/fixture" : null } })
+        : null,
+    });
+    const context = byId("welcome-context");
+    const values = () => context.querySelectorAll(".welcome-context-value").map(node => node.textContent);
+    assert.equal(byId("workspace-name").textContent, "demo-repo");
+    assert.equal(byId("workspace-name").title, alpha.workspaceDir);
+    assert.equal(byId("workspace-branch").hidden, false);
+    assert.equal(byId("workspace-branch-name").textContent, "feature/fixture");
+    assert.equal(context.hidden, false);
+    assert.deepEqual(values(), ["demo-repo", "feature/fixture", "fixture-model"]);
+    assert.equal(context.querySelector(".badge").textContent, tr("workspaceTrusted"));
+
+    const cards = document.querySelectorAll("[data-example]");
+    assert.deepEqual(cards.map(card => card.dataset.example), [
+      "architecturePrompt", "testsPrompt", "reviewPrompt", "refactorPrompt",
+    ]);
+    for (const card of cards) {
+      assert.ok(card.matches(".example-card"));
+      card.click();
+      assert.equal(byId("task").value, tr(card.dataset.example));
+      assert.equal(document.activeElement, byId("task"));
+    }
+
+    emitSession({ ...stage5Session([alpha, beta], beta), platform: "darwin" });
+    await afterEvents();
+    assert.equal(byId("workspace-name").textContent, "other-repo");
+    assert.equal(byId("workspace-branch").hidden, true);
+    assert.equal(byId("workspace-branch-name").textContent, "");
+    assert.deepEqual(values(), ["other-repo", "fixture-model"]);
+  });
+
+  await t.test("run option count tracks all five controls, backend defaults and a new thread", async () => {
+    const { byId, click, i18n: { t: tr } } = await open({
+      respond: ({ route }) => route === "/api/studio/settings"
+        ? json({ ...settings, context: { auto_compact: true } }) : null,
+    });
+    const count = byId("run-options-count");
+    const expectCount = expected => {
+      assert.equal(count.textContent, tr("runOptionsCount", { count: expected }));
+      assert.equal(count.hidden, expected === 0);
+    };
+    assert.equal(byId("compaction").checked, true);
+    expectCount(1);
+    byId("compaction").checked = false;
+    byId("compaction").dispatchEvent(new Event("change"));
+    expectCount(0);
+    for (const [index, id] of ["explorer", "repomap", "verification", "compaction", "loop-guard"].entries()) {
+      const input = byId(id);
+      if (id === "explorer") input.value = "preflight";
+      else input.checked = true;
+      input.dispatchEvent(new Event("change"));
+      expectCount(index + 1);
+    }
+    click("new-thread");
+    assert.equal(byId("compaction").checked, true);
+    assert.equal(byId("explorer").value, "");
+    expectCount(1);
+  });
+
+  await t.test("approval pill reflects the active workspace settings and opens the budget section", async () => {
+    const beta = stage5Workspace("beta");
+    const { byId, click, document, emitSession, afterEvents, i18n: { t: tr } } = await open({
+      session: macSession(alpha, beta),
+      respond: ({ route, token }) => route === "/api/studio/settings"
+        ? json({ ...settings, harness: { require_command_approval: token === alpha.token } }) : null,
+    });
+    const pill = byId("composer-approval-pill");
+    const text = byId("composer-approval-text");
+    assert.equal(text.textContent, tr("approvalEnabled"));
+    assert.equal(pill.dataset.tone, "warm");
+    let scrollBlock;
+    byId("budget-fields").scrollIntoView = ({ block }) => { scrollBlock = block; };
+    click("composer-approval-pill");
+    assert.equal(byId("tab-settings").getAttribute("aria-selected"), "true");
+    assert.equal(byId("settings").hidden, false);
+    assert.equal(document.activeElement, byId("tab-settings"));
+    assert.equal(scrollBlock, "center");
+    assert.equal(byId("setting-harness-require_command_approval").checked, true);
+
+    emitSession({ ...stage5Session([alpha, beta], beta), platform: "darwin" });
+    await afterEvents();
+    assert.equal(text.textContent, tr("approvalDisabled"));
+    assert.equal(pill.dataset.tone, "");
+    assert.equal(byId("setting-harness-require_command_approval").checked, false);
+  });
+
+  await t.test("@ completion searches files, omits dotenv entries and replaces only the reference", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const entries = [
+      { kind: "file", name: "math+a.txt", path: "src/math+a.txt" },
+      { kind: "file", name: "math+api.txt", path: "docs/math+api.txt" },
+      { kind: "dir", name: "math+assets", path: "src/math+assets" },
+      { kind: "file", name: ".env", path: "src/.env" },
+      { kind: "file", name: "settings.txt", path: "src/.ENV.local/settings.txt" },
+      { kind: "file", name: ".env.example", path: "src/placeholder.txt" },
+    ];
+    const { byId, document, requests, afterEvents, i18n: { t: tr } } = await open({
+      respond: ({ route }) => route.startsWith("/api/studio/files/list?")
+        ? json({ path: "", entries }) : null,
+    });
+    const task = byId("task");
+    const menu = byId("composer-menu");
+    const prefix = "Inspect @math+a";
+    enterText(task, prefix + "then report", prefix.length);
+    assert.equal(menu.hidden, false);
+    assert.equal(menu.textContent, tr("composerLoading"));
+    const fileRequests = () => requests.filter(({ route }) => route.startsWith("/api/studio/files/"));
+    assert.deepEqual(fileRequests(), []);
+    t.mock.timers.runAll();
+    await afterEvents();
+    assert.deepEqual(fileRequests().map(({ route, method, token }) => [route, method, token]), [
+      ["/api/studio/files/list?path=&query=math%2Ba", "GET", alpha.token],
+    ]);
+    assert.deepEqual(menu.querySelectorAll(".composer-menu-detail").map(node => node.textContent), [
+      "src/math+a.txt", "docs/math+api.txt",
+    ]);
+    assert.equal(key(task, "ArrowDown").defaultPrevented, true);
+    assert.equal(menu.querySelectorAll(".composer-menu-item")[1].getAttribute("aria-current"), "true");
+    assert.equal(key(task, "Enter").defaultPrevented, true);
+    const inserted = "Inspect @docs/math+api.txt ";
+    assert.equal(task.value, inserted + "then report");
+    assert.equal(task.selectionStart, inserted.length);
+    assert.equal(task.selectionEnd, inserted.length);
+    assert.equal(document.activeElement, task);
+    assert.equal(menu.hidden, true);
+  });
+
+  await t.test("slash commands preserve the draft on opening and relocalize the open menu", async () => {
+    const { byId, click, document, i18n: { t: tr } } = await open();
+    const task = byId("task");
+    const menu = byId("composer-menu");
+    const draft = "Keep this draft\nand its second line";
+    enterText(task, draft);
+    click("composer-slash-trigger");
+    click("composer-slash-trigger");
+    assert.equal(task.value, "/\n" + draft);
+    assert.equal(task.selectionStart, 1);
+    assert.equal(document.activeElement, task);
+    assert.equal(menu.hidden, false);
+    const command = label => menu.querySelectorAll(".composer-menu-item")
+      .find(button => button.querySelector(".composer-menu-label").textContent === label);
+    const help = label => command(label).querySelector(".composer-menu-detail").textContent;
+    const initialHelp = help("/review");
+    assert.equal(initialHelp, tr("slashReviewHelp"));
+    click("lang-en");
+    assert.equal(menu.hidden, false);
+    assert.equal(task.value, "/\n" + draft);
+    assert.equal(task.selectionStart, 1);
+    assert.equal(menu.querySelector(".composer-menu-heading").textContent, "Slash commands");
+    assert.equal(help("/review"), tr("slashReviewHelp"));
+    assert.notEqual(help("/review"), initialHelp);
+    assert.equal(help("/compact"), "Toggle context compaction");
+
+    enterText(task, "/review");
+    assert.equal(menu.querySelectorAll(".composer-menu-item").length, 1);
+    assert.equal(key(task, "Tab").defaultPrevented, true);
+    assert.equal(task.value, tr("reviewPrompt"));
+    assert.equal(menu.hidden, true);
+
+    enterText(task, "/diff\n" + draft, "/diff".length);
+    command("/diff").click();
+    assert.equal(task.value, draft);
+    assert.equal(byId("side-panel").hidden, false);
+    assert.equal(byId("side-tab-diff").getAttribute("aria-selected"), "true");
+
+    for (const enabled of [true, false]) {
+      enterText(task, "/compact\n" + draft, "/compact".length);
+      assert.equal(key(task, "Enter").defaultPrevented, true);
+      assert.equal(task.value, draft);
+      assert.equal(byId("compaction").checked, enabled);
+      assert.equal(byId("run-options-count").hidden, !enabled);
+      assert.equal(menu.hidden, true);
+    }
+  });
+
+  await t.test("event stream cards show collapsed previews and settle actions on matching observations", async () => {
+    let stream;
+    const events = new ReadableStream({ start: controller => { stream = controller; } });
+    const { byId, requests, afterEvents, i18n: { t: tr } } = await open({ respond: jobReplies(job, events) });
+    historyButtons(byId)[0].click();
+    assert.ok(requests.some(({ route, method }) => route === jobRoute + "/events" && method === "GET"));
+    const send = (event_type, step, payload) => stream.enqueue(eventFrame("solve", { event_type, step, payload }));
+    const cases = [
+      ["action", { tool: "run_command", call_id: "shell", args: { command: "  printf  fixture  " } }, "shell", "printf fixture"],
+      ["action", { tool: "view_file", call_id: "read", args: { path: "src/demo.txt" } }, "read", "src/demo.txt"],
+      ["action", { tool: "search_code", call_id: "search", args: { query: "fixture.*term", path: "src" } }, "search", "fixture.*term"],
+      ["llm_response", { content: "First line of analysis\r\nSecond line stays in the body." }, "think", "First line of analysis"],
+    ];
+    for (const [index, [type, payload]] of cases.entries()) send(type, index + 1, payload);
+    await afterEvents();
+
+    const log = byId("events");
+    const cards = log.querySelectorAll(".event");
+    assert.equal(cards.length, cases.length);
+    assert.equal(log.querySelector(".empty"), null);
+    for (const [index, [type, , category, preview]] of cases.entries()) {
+      const card = cards[index];
+      const pending = type === "action";
+      assert.equal(card.open, false);
+      assert.equal(card.dataset.toolCategory, category);
+      assert.equal(card.dataset.pending, String(pending));
+      assert.equal(card.querySelector("summary").querySelector(".event-preview").textContent, preview);
+      assert.equal(card.querySelector("summary").querySelector(".badge").textContent, tr(pending ? "toolPending" : "eventRecorded"));
+    }
+
+    send("observation", 1, { tool: "run_command", call_id: "shell", status: "ok", content: "fixture output", exit_code: 0 });
+    send("observation", 2, { tool: "view_file", call_id: "read", status: "error", content: "fixture unavailable" });
+    await afterEvents();
+    assert.deepEqual(log.querySelectorAll(".event"), cards);
+    for (const [index, state, tone, output] of [
+      [0, "resultOk", "good", "fixture output"],
+      [1, "resultError", "bad", "fixture unavailable"],
+    ]) {
+      const card = cards[index];
+      assert.equal(card.open, false);
+      assert.equal(card.dataset.pending, "false");
+      assert.equal(card.dataset.toolCategory, cases[index][2]);
+      assert.equal(card.querySelector(".event-preview").textContent, cases[index][3]);
+      const badge = card.querySelector("summary").querySelector(".badge");
+      assert.equal(badge.textContent, tr(state));
+      assert.equal(badge.dataset.tone, tone);
+      assert.ok(card.querySelector(".event-body").textContent.includes(output));
+    }
+    assert.equal(cards[2].dataset.pending, "true");
+    send("observation", 3, { tool: "search_code", call_id: "search", status: "ok" });
+    stream.enqueue(eventFrame("done", job));
+    stream.close();
+    await afterEvents();
+    assert.equal(cards[2].dataset.pending, "false");
+  });
+
+  await t.test("completed results copy their summary, seed a follow-up and open their Diff", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { byId, click, document, calls, afterEvents, i18n: { t: tr } } = await open({
+      respond: jobReplies(changedJob),
+    });
+    assert.equal(byId("thread-summary").hidden, true);
+    historyButtons(byId)[0].click();
+    await afterEvents();
+    assert.equal(byId("thread-summary").hidden, false);
+    assert.match(byId("summary-text").textContent, /Fixture result/);
+
+    click("copy-summary");
+    await afterEvents();
+    assert.deepEqual(calls.filter(([name]) => name === "copy-text"), [["copy-text", changedJob.summary]]);
+    assert.equal(byId("copy-summary").textContent, tr("summaryCopied"));
+    t.mock.timers.runAll();
+    assert.equal(byId("copy-summary").textContent, tr("copySummary"));
+
+    click("followup-job");
+    assert.equal(byId("task").value, tr("followupPrompt", { task: changedJob.task }));
+    assert.equal(document.activeElement, byId("task"));
+
+    const diff = byId("open-summary-diff");
+    assert.equal(diff.hidden, false);
+    assert.equal(diff.textContent, tr("openSummaryDiff", { added: 3, removed: 4 }));
+    assert.equal(byId("side-panel").hidden, true);
+    click("open-summary-diff");
+    assert.equal(byId("side-panel").hidden, false);
+    assert.equal(byId("side-tab-diff").getAttribute("aria-selected"), "true");
+    assert.deepEqual(byId("diff").children.map(node => node.textContent), diffLines);
+  });
+
+  await t.test("approval dialog copies the command and Escape submits one denial", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const approval = { id: "cd".repeat(16), source: "solve", command: "printf fixture" };
+    const approvalRoute = "/api/studio/approvals/" + approval.id + "/decision";
+    const decision = Promise.withResolvers();
+    const { byId, click, document, calls, requests, tick, afterEvents, i18n: { t: tr } } = await open({
+      respond: ({ route }) => {
+        if (route === "/api/studio/approvals") return json({ approvals: [approval] });
+        return route === approvalRoute ? decision.promise : null;
+      },
+    });
+    assert.equal(byId("approval").hidden, true);
+    tick();
+    await afterEvents();
+    assert.equal(byId("approval").hidden, false);
+    assert.equal(byId("approval-command").textContent, approval.command);
+    assert.equal(document.activeElement, byId("approval-deny"));
+
+    click("approval-copy");
+    await afterEvents();
+    assert.deepEqual(calls.filter(([name]) => name === "copy-text"), [["copy-text", approval.command]]);
+    assert.equal(byId("approval-copy").textContent, tr("approvalCopied"));
+    t.mock.timers.runAll();
+    assert.equal(byId("approval-copy").textContent, tr("approvalCopy"));
+
+    key(document, "Escape");
+    key(document, "Escape");
+    const decisions = requests.filter(({ route }) => route === approvalRoute);
+    assert.deepEqual(decisions, [{
+      route: approvalRoute, method: "POST", token: alpha.token, body: JSON.stringify({ decision: "deny" }),
+    }]);
+    assert.equal(byId("approval-deny").disabled, true);
+    decision.resolve(json({}));
+    await afterEvents();
+    assert.equal(byId("approval").hidden, true);
+  });
+
+  await t.test("Diff counts changes by file, filters and restores hunks, and opens the selected file", async () => {
+    const firstPath = "src/format helper.txt";
+    const secondPath = "test/result.txt";
+    const content = "context\nafter\nextra";
+    const replyJob = jobReplies(changedJob);
+    const { byId, click, requests, afterEvents, i18n: { t: tr } } = await open({
+      respond: request => {
+        const { route } = request;
+        if (route === "/api/studio/files/list?path=") return json({ path: "", entries: [] });
+        if (route === "/api/studio/files/read?path=src%2Fformat+helper.txt") return json({ path: firstPath, content });
+        return replyJob(request);
+      },
+    });
+    const files = byId("diff-files");
+    assert.equal(files.hidden, true);
+    historyButtons(byId)[0].click();
+    click("toggle-diff");
+    await afterEvents();
+    assert.equal(files.hidden, false);
+    assert.equal(files.querySelector(".diff-files-summary").textContent, tr("diffFilesSummary", { count: 2 }));
+    const selectors = () => files.querySelectorAll(".diff-file");
+    assert.deepEqual(selectors().map(button => [
+      button.dataset.file, ...button.querySelectorAll(".diff-count").map(node => node.textContent),
+    ]), [[firstPath, "+3", "−2"], [secondPath, "+0", "−2"]]);
+    assert.equal(byId("diff-add").textContent, "+3");
+    assert.equal(byId("diff-remove").textContent, "−4");
+    const visibleLines = () => byId("diff").children.map(node => node.textContent);
+    const secondHeader = diffLines.findIndex(line => line.startsWith("diff --git a/" + secondPath));
+    assert.deepEqual(visibleLines(), diffLines);
+    assert.equal(byId("diff-show-all").getAttribute("aria-pressed"), "true");
+
+    selectors()[1].click();
+    assert.equal(selectors()[0].getAttribute("aria-pressed"), "false");
+    assert.equal(selectors()[1].getAttribute("aria-pressed"), "true");
+    assert.equal(byId("diff-show-all").getAttribute("aria-pressed"), "false");
+    assert.deepEqual(visibleLines(), diffLines.slice(secondHeader));
+    click("diff-show-all");
+    assert.deepEqual(visibleLines(), diffLines);
+    assert.equal(byId("diff-show-all").getAttribute("aria-pressed"), "true");
+    assert.ok(selectors().every(button => button.getAttribute("aria-pressed") === "false"));
+
+    selectors()[0].click();
+    assert.deepEqual(visibleLines(), diffLines.slice(0, secondHeader));
+    const openFile = files.querySelectorAll(".diff-file-open")[0];
+    assert.equal(openFile.textContent, tr("diffOpenInFiles"));
+    openFile.click();
+    await afterEvents();
+    assert.equal(byId("side-panel").hidden, false);
+    assert.equal(byId("side-tab-files").getAttribute("aria-selected"), "true");
+    assert.equal(byId("side-files").hidden, false);
+    assert.equal(byId("side-diff").hidden, true);
+    assert.deepEqual(requests.filter(({ route }) => route.startsWith("/api/studio/files/"))
+      .map(({ route, method }) => [route, method]), [
+      ["/api/studio/files/list?path=", "GET"],
+      ["/api/studio/files/read?path=src%2Fformat+helper.txt", "GET"],
+    ]);
+    assert.equal(byId("file-current").textContent, firstPath);
+    assert.equal(byId("file-code").hidden, false);
+    assert.equal(byId("file-code").querySelector(".code-text").textContent, content + "\n");
+  });
+
+  await t.test("conversation filters compose with keyword search and format CNY once in both languages", async () => {
+    const jobs = [
+      { ...job, job_id: "01".repeat(16), task: "Review running task", status: "running" },
+      { ...job, job_id: "02".repeat(16), task: "Stop fixture run", status: "cancelling" },
+      job,
+      { ...job, job_id: "03".repeat(16), task: "Review failed fixture", status: "error" },
+      { ...job, job_id: "04".repeat(16), task: "Fixture budget reached", status: "budget_exceeded" },
+    ];
+    let populated = false;
+    const { byId, click, document, tick, afterEvents, i18n: { t: tr } } = await open({
+      respond: ({ route }) => route === "/api/studio/solve/jobs"
+        ? json({ jobs: populated ? jobs : [] }) : null,
+    });
+    populated = true;
+    tick();
+    await afterEvents();
+    const group = byId("thread-filters");
+    assert.equal(group.getAttribute("role"), "group");
+    assert.equal(group.getAttribute("aria-label"), tr("threadFilters"));
+    const filters = document.querySelectorAll("[data-thread-filter]");
+    assert.deepEqual(filters.map(button => button.dataset.threadFilter), ["all", "running", "done", "failed"]);
+    const visible = () => historyButtons(byId).map(button => button.dataset.job);
+    assert.deepEqual(visible(), jobs.map(item => item.job_id));
+    for (const [filter, expected] of [
+      ["running", [0, 1]], ["done", [2]], ["failed", [3, 4]], ["all", [0, 1, 2, 3, 4]],
+    ]) {
+      click("thread-filter-" + filter);
+      assert.deepEqual(visible(), expected.map(index => jobs[index].job_id));
+      assert.deepEqual(filters.filter(button => button.getAttribute("aria-pressed") === "true")
+        .map(button => button.dataset.threadFilter), [filter]);
+    }
+
+    const search = byId("thread-search");
+    enterText(search, "  rEvIeW  ");
+    assert.deepEqual(visible(), [jobs[0].job_id, job.job_id, jobs[3].job_id]);
+    click("thread-filter-failed");
+    assert.deepEqual(visible(), [jobs[3].job_id]);
+    enterText(search, "missing fixture");
+    assert.deepEqual(visible(), []);
+    assert.equal(byId("recent-jobs").textContent, tr("noMatchingThreads"));
+    enterText(search, "review");
+    click("thread-filter-done");
+    assert.deepEqual(visible(), [job.job_id]);
+    for (const language of ["zh-CN", "en"]) {
+      if (language === "en") click("lang-en");
+      const meta = historyButtons(byId)[0].querySelector(".thread-meta").textContent;
+      const cost = new Intl.NumberFormat(language, {
+        style: "currency", currency: "CNY", currencyDisplay: "narrowSymbol",
+        minimumFractionDigits: 4, maximumFractionDigits: 4,
+      }).format(job.cost_cny);
+      assert.equal(meta, tr("threadMeta", { steps: job.steps, cost }));
+      assert.equal(meta.match(/[¥￥]/g)?.length, 1);
+    }
+  });
+
+  await t.test("Cmd+K filters and runs commands, and the palette hides the native Browser until dismissal", async () => {
+    const { byId, click, document, calls, i18n: { t: tr } } = await open();
+    const bounds = { x: 620, y: 170, width: 480, height: 520 };
+    byId("browser-viewport").getBoundingClientRect = () => bounds;
+    const browserCalls = () => calls.filter(([name]) => name === "browser").map(([, command]) => ({ ...command }));
+    const browserCommand = (action, fields = {}) => ({ workspaceId: alpha.id, action, ...fields });
+    click("toggle-browser");
+    assert.equal(byId("side-browser").hidden, false);
+    assert.deepEqual(browserCalls().at(-1), browserCommand("bounds", bounds));
+    const baseline = browserCalls().length;
+
+    const palette = byId("command-palette");
+    const input = byId("command-palette-input");
+    const commands = () => byId("command-palette-list").querySelectorAll(".palette-label").map(node => node.textContent);
+    assert.equal(byId("command-palette-hint").textContent, "⌘K");
+    assert.equal(key(document, "k", { metaKey: true }).defaultPrevented, true);
+    assert.equal(palette.hidden, false);
+    assert.equal(document.activeElement, input);
+    assert.ok(commands().includes(tr("cmdOpenDiff")));
+    assert.deepEqual(browserCalls().slice(baseline), [browserCommand("hide")]);
+    assert.equal(byId("side-browser").hidden, false);
+
+    enterText(input, "missing command");
+    assert.deepEqual(commands(), []);
+    assert.equal(byId("command-palette-empty").hidden, false);
+    assert.equal(key(input, "Escape").defaultPrevented, true);
+    assert.equal(palette.hidden, true);
+    assert.deepEqual(commands(), []);
+    assert.deepEqual(browserCalls().slice(baseline), [browserCommand("hide"), browserCommand("bounds", bounds)]);
+
+    key(document, "k", { metaKey: true });
+    assert.equal(palette.hidden, false);
+    assert.equal(input.value, "");
+    enterText(input, "  sEtTiNgS  ");
+    assert.deepEqual(commands(), [tr("cmdSettings")]);
+    assert.equal(byId("command-palette-empty").hidden, true);
+    assert.equal(key(input, "Enter").defaultPrevented, true);
+    assert.equal(palette.hidden, true);
+    assert.equal(byId("tab-settings").getAttribute("aria-selected"), "true");
+    assert.equal(document.activeElement, byId("tab-settings"));
   });
 });
 

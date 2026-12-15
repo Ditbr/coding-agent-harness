@@ -149,6 +149,8 @@ function renderGitState() {
   notice.textContent = entry ? t(entry.diff) : "";
   byId("copy-patch").disabled = !renderedPatch || Boolean(entry);
   renderTerminalControls();
+  renderContextCapsule();
+  renderWelcomeContext();
 }
 
 // Only the newest request may mutate a workspace, so replies that arrive after a
@@ -554,6 +556,7 @@ function applyUiMode(mode) {
     byId(id).setAttribute("aria-pressed", String(value === uiMode));
   }
   if (!developer && advancedPanels.includes(activePanel)) selectTab(tabs[0]);
+  renderRunOptions();
 }
 
 function bindStage4B() {
@@ -998,6 +1001,14 @@ function updateControls() {
     || thread.snapshot.status === "cancelling";
   byId("stop").title = currentRunning ? thread.snapshot.task : "";
   byId("refresh-dashboard").disabled = !session?.apiBaseUrl;
+  renderJobDuration();
+}
+
+function formatCost(value) {
+  return new Intl.NumberFormat(getLang(), {
+    style: "currency", currency: "CNY", currencyDisplay: "narrowSymbol",
+    minimumFractionDigits: 4, maximumFractionDigits: 4,
+  }).format(value ?? 0);
 }
 
 function renderMetrics(job) {
@@ -1008,42 +1019,13 @@ function renderMetrics(job) {
   byId("job-cache").textContent = job?.cache_hit_rate == null ? "—" : new Intl.NumberFormat(getLang(), {
     style: "percent", maximumFractionDigits: 1,
   }).format(job.cache_hit_rate);
-  byId("job-cost").textContent = new Intl.NumberFormat(getLang(), {
-    style: "currency", currency: "CNY", currencyDisplay: "narrowSymbol",
-    minimumFractionDigits: 4, maximumFractionDigits: 4,
-  }).format(job?.cost_cny ?? 0);
+  byId("job-cost").textContent = formatCost(job?.cost_cny);
 }
 
 function setPatch(patch = "", force = false) {
   if (!force && renderedPatch === patch) return;
   renderedPatch = patch;
-  const lines = patch ? patch.replace(/\r?\n$/, "").split(/\r?\n/) : [];
-  const nodes = document.createDocumentFragment();
-  let added = 0;
-  let removed = 0;
-  let inHunk = false;
-  for (const line of lines) {
-    const node = element("span", line || " ", "diff-line");
-    if (line.startsWith("diff --git ")) inHunk = false;
-    if (line.startsWith("@@")) {
-      inHunk = true;
-      node.classList.add("hunk");
-    } else if (!inHunk && /^(?:diff --git |index |--- |\+\+\+ )/.test(line)) {
-      node.classList.add("file");
-    } else if (inHunk && line.startsWith("+")) {
-      node.classList.add("add");
-      added++;
-    } else if (inHunk && line.startsWith("-")) {
-      node.classList.add("remove");
-      removed++;
-    }
-    nodes.append(node);
-  }
-  if (!lines.length) nodes.append(translated("span", "noPatch", "empty"));
-  byId("diff").replaceChildren(nodes);
-  byId("diff-add").textContent = "+" + added;
-  byId("diff-remove").textContent = "−" + removed;
-  byId("copy-patch").disabled = !patch || gitBlocked();
+  renderPatch();
 }
 
 function jobRoute(job) {
@@ -1091,6 +1073,13 @@ async function clearHistory() {
   }
 }
 
+function threadMatches(job, query) {
+  if (threadFilter === "running" && !active(job)) return false;
+  if (threadFilter === "done" && (active(job) || tone(job.status) === "bad")) return false;
+  if (threadFilter === "failed" && tone(job.status) !== "bad") return false;
+  return !query || String(job.task ?? "").toLowerCase().includes(query);
+}
+
 function renderHistory() {
   const list = byId("recent-jobs");
   const focused = list.contains(document.activeElement) ? document.activeElement.dataset.job : null;
@@ -1098,8 +1087,11 @@ function renderHistory() {
   let restoreFocus;
   renderHistoryNotice();
   renderHistoryClear();
+  const query = byId("thread-search").value.trim().toLowerCase();
+  const matches = workspace.jobs.filter(job => threadMatches(job, query));
   if (!workspace.jobs.length) nodes.append(translated("li", workspace.historyState, "muted"));
-  for (const job of workspace.jobs) {
+  else if (!matches.length) nodes.append(translated("li", "noMatchingThreads", "muted"));
+  for (const job of matches) {
     const button = element("button");
     button.type = "button";
     button.dataset.job = job.job_id;
@@ -1113,6 +1105,7 @@ function renderHistory() {
       status.dataset.tone = tone(job.status);
       button.append(status, element("span", t("historyRestored"), "badge thread-badge"));
     }
+    button.append(element("span", t("threadMeta", { steps: job.steps ?? 0, cost: formatCost(job.cost_cny) }), "thread-meta mono"));
     button.addEventListener("click", () => selectThread(job));
     const row = element("li");
     row.append(button);
@@ -1134,7 +1127,7 @@ function renderThreadHeader() {
   const complete = Boolean(job && !active(job));
   summary.hidden = !complete;
   if (complete) {
-    const text = job.summary === "Solve cancelled" ? t("runCancelled") : job.summary || t(statusKey(job.status));
+    const text = summaryText(job);
     byId("summary-text").replaceChildren(createMarkdownBlock(text));
     const errors = [...new Set(job.errors ?? [])];
     byId("summary-errors").hidden = !errors.length;
@@ -1142,6 +1135,13 @@ function renderThreadHeader() {
   }
   renderNotice(byId("summary-notice"), complete ? job.error_code : null);
   renderRollback();
+  renderSummaryActions();
+  renderJobDuration();
+}
+
+function summaryText(job) {
+  if (!job) return "";
+  return job.summary === "Solve cancelled" ? t("runCancelled") : job.summary || t(statusKey(job.status));
 }
 
 function updateSnapshot(view, snapshot) {
@@ -1242,8 +1242,10 @@ function appendEvent(view, event) {
 
   let card = callKey && view.calls.get(callKey);
   if (!card) {
+    const category = toolCategory(kind, data, scope);
     const node = element("details", null, "event");
     node.dataset.kind = scope ? "explorer" : isTool ? "tool" : "event";
+    node.dataset.toolCategory = category;
     const summary = element("summary");
     const step = element("span", t("stepNumber", { step: event.step }), "event-step");
     step.dataset.step = event.step;
@@ -1254,6 +1256,7 @@ function appendEvent(view, event) {
     }
     label.append(translated("span", Object.hasOwn(eventKeys, kind) ? eventKeys[kind] : "eventOther"));
     if (data.tool) label.append(document.createTextNode(" · "), element("strong", data.tool));
+    const preview = element("span", eventPreview(kind, data), "event-preview mono");
     const status = element("span", null, "badge");
     const hide = translated("button", "hideStep", "hide-step");
     hide.type = "button";
@@ -1268,7 +1271,9 @@ function appendEvent(view, event) {
       renderStepsBar();
       byId("restore-hidden-steps").focus();
     });
-    summary.append(label, status, hide);
+    const icon = toolCategoryIcon(category);
+    if (icon) summary.append(icon);
+    summary.append(label, preview, status, hide);
     const body = element("div", null, "event-body");
     node.append(summary, body);
     card = { node, body, status };
@@ -1307,6 +1312,7 @@ function appendEvent(view, event) {
   if (isError) card.node.dataset.tone = "bad";
   const key = card.node.dataset.tone === "bad" ? "resultError"
     : kind === "action" ? "toolPending" : kind === "observation" ? "resultOk" : "eventRecorded";
+  card.node.dataset.pending = String(key === "toolPending");
   card.status.dataset.i18n = key;
   card.status.dataset.tone = { resultError: "bad", resultOk: "good", toolPending: "warm" }[key] ?? "";
   card.status.textContent = t(key);
@@ -1402,6 +1408,7 @@ function discardThread() {
 }
 
 function selectThread(job, { preservePanel = false } = {}) {
+  closeComposerMenu();
   if (!preservePanel) selectTab(tabs[0]);
   if (thread?.snapshot.job_id === job.job_id) return;
   discardThread();
@@ -1424,6 +1431,7 @@ function selectThread(job, { preservePanel = false } = {}) {
 }
 
 function newThread({ preservePanel = false } = {}) {
+  closeComposerMenu();
   if (!preservePanel) selectTab(tabs[0]);
   discardThread();
   byId("welcome").hidden = false;
@@ -1620,6 +1628,7 @@ function syncComposer(preserve = true, previousSettings, draftModel) {
     const value = settings?.[section][field] ?? false;
     if (!preserve || (previousSettings !== undefined && previous === input.checked)) input.checked = value;
   }
+  renderRunOptions();
 }
 
 function applySettings(snapshot) {
@@ -2573,6 +2582,7 @@ function renderWorkspace() {
     ...entry, count: workspaceStates.get(entry.id).jobs.filter(active).length,
   }));
   byId("shortcut").textContent = t(session?.platform === "darwin" ? "shortcutMac" : "shortcutOther");
+  renderWelcomeContext();
   const key = JSON.stringify([getLang(), session?.activeWorkspaceId, entries.map(({ id, trustWorkspace, count, status }) =>
     [id, trustWorkspace, count, status])]);
   if (workspaceListKey === key) return;
@@ -2685,6 +2695,8 @@ function resetWorkspaceView() {
   workspaceRequests = new AbortController();
   sentBrowserBounds = "";
   sideSelection = "diff";
+  diffFileFilter = null;
+  closeComposerMenu();
   resetSidePanel();
   discardThread();
   settings = null;
@@ -3520,7 +3532,7 @@ async function browserCommand(action, fields) {
 }
 
 function syncBrowserViewport() {
-  if (activePanel !== "solve" || sideTab !== "browser") {
+  if (activePanel !== "solve" || sideTab !== "browser" || paletteOpen) {
     if (sentBrowserBounds) {
       sentBrowserBounds = "";
       void browserCommand("hide");
@@ -3721,6 +3733,13 @@ function changeLanguage(lang) {
   renderFileBreadcrumbs();
   renderFiles();
   if (!renderedPatch) setPatch("", true);
+  renderDiffFiles();
+  renderSummaryActions();
+  renderContextCapsule();
+  renderWelcomeContext();
+  applySidebar(document.body.dataset.sidebar === "collapsed");
+  if (paletteOpen) renderPalette();
+  if (composerMenu?.kind === "slash") onComposerInput();
   renderRestrictedNotices();
   renderRestrictedBanner();
   renderRestrictedSettings();
@@ -3763,6 +3782,702 @@ function translateWorkspaceOutput() {
   for (const node of document.querySelectorAll("[data-exit-code]")) node.textContent = t("exitCode", { code: node.dataset.exitCode });
 }
 
+const sidebarStorageKey = "harness.desktop.sidebar";
+const runOptionIds = ["explorer", "repomap", "verification", "compaction", "loop-guard"];
+const threadFilterButtons = [
+  ["thread-filter-all", "all"], ["thread-filter-running", "running"],
+  ["thread-filter-done", "done"], ["thread-filter-failed", "failed"],
+];
+const themeLabelKeys = {
+  obsidian: "themeObsidian", slate: "themeSlate", forest: "themeForest",
+  violet: "themeViolet", paper: "themePaper",
+};
+const toolCategoryIcons = {
+  read: "M6 3h8l4 4v14H6Zm8 0v5h5M9 13h6M9 17h4",
+  edit: "M4 20h4L19 9l-4-4L4 16Zm10-14 4 4",
+  shell: "M4 5h16v14H4Zm3 4 3 3-3 3m5 0h5",
+  search: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Zm5.5 12.5L21 21",
+  mcp: "m12 3 8 4.5v9L12 21l-8-4.5v-9Zm0 9 8-4.5M12 12 4 7.5m8 4.5v9",
+  think: "M12 4a6 6 0 0 0-3.5 10.9V17h7v-2.1A6 6 0 0 0 12 4ZM9.5 20h5",
+  explorer: "M4 5h7v6H4Zm9 0h7v6h-7ZM4 13h7v6H4Zm9 0h7v6h-7Z",
+  error: "M12 8.5v4.5m0 3.5h.01M10.3 4.3 2.8 17.3a2 2 0 0 0 1.7 3h15a2 2 0 0 0 1.7-3L13.7 4.3a2 2 0 0 0-3.4 0Z",
+};
+let diffFiles = [];
+let diffFileFilter = null;
+let threadFilter = "all";
+let composerMenu = null;
+let composerSearchTimer = null;
+let composerSearchRequest = 0;
+let paletteOpen = false;
+let paletteItems = [];
+let paletteIndex = 0;
+let durationTimer = null;
+let durationStartedAt = 0;
+let durationJobId = null;
+
+function shortcutHint(key) {
+  return (session?.platform === "darwin" ? "⌘" : "Ctrl+") + key;
+}
+
+// Collapsing the sidebar widens the conversation, Diff and Files panels without
+// unmounting any state, so the preference only toggles a body dataset flag.
+function applySidebar(collapsed) {
+  document.body.dataset.sidebar = collapsed ? "collapsed" : "expanded";
+  for (const id of ["toggle-sidebar", "toggle-sidebar-inner"]) {
+    const button = byId(id);
+    button.setAttribute("aria-expanded", String(!collapsed));
+    button.title = t(collapsed ? "expandSidebar" : "toggleSidebar");
+    button.setAttribute("aria-label", button.title);
+  }
+}
+
+function toggleSidebar() {
+  const collapsed = document.body.dataset.sidebar !== "collapsed";
+  try {
+    localStorage.setItem(sidebarStorageKey, collapsed ? "collapsed" : "expanded");
+  } catch {
+    // The collapsed state stays available for this window.
+  }
+  applySidebar(collapsed);
+}
+
+function restoreSidebar() {
+  let collapsed = false;
+  try {
+    collapsed = localStorage.getItem(sidebarStorageKey) === "collapsed";
+  } catch {
+    // Storage is optional; the sidebar starts expanded.
+  }
+  applySidebar(collapsed);
+}
+
+function formatDuration(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(total / 60);
+  const seconds = String(total % 60).padStart(2, "0");
+  return minutes ? minutes + "m " + seconds + "s" : total + "s";
+}
+
+function renderJobDuration() {
+  const node = byId("job-duration");
+  const running = Boolean(thread && active(thread.snapshot));
+  node.hidden = !running;
+  if (!running) {
+    if (durationTimer != null) {
+      if (typeof clearInterval === "function") clearInterval(durationTimer);
+      durationTimer = null;
+    }
+    durationJobId = null;
+    return;
+  }
+  const jobId = thread.snapshot.job_id;
+  if (durationJobId !== jobId) {
+    durationJobId = jobId;
+    const created = Date.parse(thread.snapshot.created_at);
+    durationStartedAt = Number.isFinite(created) && created <= Date.now() ? created : Date.now();
+  }
+  if (durationTimer == null) durationTimer = setInterval(renderJobDuration, 1000);
+  node.textContent = formatDuration(Date.now() - durationStartedAt);
+}
+
+function workspaceLabel(entry = activeWorkspaceEntry()) {
+  const dir = entry?.workspaceDir ?? "";
+  return dir.split(/[\\/]/).filter(Boolean).at(-1) ?? dir;
+}
+
+function renderContextCapsule() {
+  const entry = activeWorkspaceEntry();
+  const name = byId("workspace-name");
+  name.textContent = workspaceLabel(entry) || t("welcomeNoWorkspace");
+  name.title = entry?.workspaceDir ?? "";
+  const branch = workspace.git?.branch;
+  const chip = byId("workspace-branch");
+  chip.hidden = typeof branch !== "string" || !branch;
+  byId("workspace-branch-name").textContent = typeof branch === "string" ? branch : "";
+  byId("command-palette-hint").textContent = shortcutHint("K");
+  renderJobDuration();
+}
+
+function renderWelcomeContext() {
+  const node = byId("welcome-context");
+  const entry = activeWorkspaceEntry();
+  if (!entry) {
+    node.hidden = true;
+    node.replaceChildren();
+    return;
+  }
+  const parts = [];
+  const item = (labelKey, value) => {
+    const row = element("span", null, "welcome-context-item");
+    row.append(translated("span", labelKey, "welcome-context-label"), element("span", value, "welcome-context-value"));
+    parts.push(row);
+  };
+  item("welcomeRepo", workspaceLabel(entry));
+  const branch = workspace.git?.branch;
+  if (typeof branch === "string" && branch) item("welcomeBranch", branch);
+  item("welcomeModel", settings?.llm?.model || t("noModel"));
+  const trust = element("span", t(restrictedWorkspace() ? "workspaceRestricted" : "workspaceTrusted"), "badge");
+  trust.dataset.tone = restrictedWorkspace() ? "warm" : "good";
+  parts.push(trust);
+  node.replaceChildren(...parts);
+  node.hidden = false;
+}
+
+function runOptionEnabled(id) {
+  const input = byId(id);
+  return input.type === "checkbox" ? Boolean(input.checked) : Boolean(input.value);
+}
+
+function approvalEnabled() {
+  const input = settingsInputs.get("harness.require_command_approval")?.input;
+  if (input) return Boolean(input.checked);
+  return Boolean(settings?.harness?.require_command_approval);
+}
+
+function renderRunOptions() {
+  const count = runOptionIds.filter(runOptionEnabled).length;
+  const badge = byId("run-options-count");
+  badge.textContent = t("runOptionsCount", { count });
+  badge.hidden = count === 0;
+  const enabled = approvalEnabled();
+  byId("composer-approval-pill").dataset.tone = enabled ? "warm" : "";
+  byId("composer-approval-text").textContent = t(enabled ? "approvalEnabled" : "approvalDisabled");
+}
+
+function applyThreadFilter(filter) {
+  threadFilter = filter;
+  for (const [id, value] of threadFilterButtons) byId(id).setAttribute("aria-pressed", String(value === filter));
+  renderHistory();
+}
+
+function patchStats(lines) {
+  let added = 0;
+  let removed = 0;
+  let inHunk = false;
+  for (const line of lines) {
+    if (line.startsWith("diff --git ")) inHunk = false;
+    if (line.startsWith("@@")) inHunk = true;
+    else if (inHunk && line.startsWith("+")) added++;
+    else if (inHunk && line.startsWith("-")) removed++;
+  }
+  return { added, removed };
+}
+
+function patchSections(lines) {
+  const sections = [];
+  let inHunk = false;
+  for (const line of lines) {
+    const header = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+    if (header) {
+      sections.push({ path: header[2], added: 0, removed: 0, lines: [line] });
+      inHunk = false;
+      continue;
+    }
+    const section = sections.at(-1);
+    if (line.startsWith("@@")) inHunk = true;
+    else if (inHunk && line.startsWith("+")) { if (section) section.added++; }
+    else if (inHunk && line.startsWith("-")) { if (section) section.removed++; }
+    if (section) section.lines.push(line);
+  }
+  return sections;
+}
+
+function renderPatch() {
+  const patch = renderedPatch ?? "";
+  const lines = patch ? patch.replace(/\r?\n$/, "").split(/\r?\n/) : [];
+  diffFiles = patchSections(lines);
+  if (diffFileFilter && !diffFiles.some(file => file.path === diffFileFilter)) diffFileFilter = null;
+  const selected = diffFileFilter ? diffFiles.find(file => file.path === diffFileFilter) : null;
+  const visible = selected ? selected.lines : lines;
+  const { added, removed } = patchStats(lines);
+  const nodes = document.createDocumentFragment();
+  let inHunk = false;
+  for (const line of visible) {
+    const node = element("span", line || " ", "diff-line");
+    if (line.startsWith("diff --git ")) inHunk = false;
+    if (line.startsWith("@@")) {
+      inHunk = true;
+      node.classList.add("hunk");
+    } else if (!inHunk && /^(?:diff --git |index |--- |\+\+\+ )/.test(line)) {
+      node.classList.add("file");
+    } else if (inHunk && line.startsWith("+")) {
+      node.classList.add("add");
+    } else if (inHunk && line.startsWith("-")) {
+      node.classList.add("remove");
+    }
+    nodes.append(node);
+  }
+  if (!lines.length) nodes.append(translated("span", "noPatch", "empty"));
+  byId("diff").replaceChildren(nodes);
+  byId("diff-add").textContent = "+" + added;
+  byId("diff-remove").textContent = "−" + removed;
+  byId("copy-patch").disabled = !patch || gitBlocked();
+  if (diffFileFilter) byId("diff").scrollTop = 0;
+  renderDiffFiles();
+  renderSummaryActions();
+}
+
+function renderDiffFiles() {
+  const nav = byId("diff-files");
+  nav.hidden = diffFiles.length === 0;
+  if (!diffFiles.length) {
+    nav.replaceChildren();
+    return;
+  }
+  const nodes = document.createDocumentFragment();
+  const bar = element("div", null, "diff-files-bar");
+  bar.append(element("span", t("diffFilesSummary", { count: diffFiles.length }), "diff-files-summary"));
+  const all = element("button", t("diffShowAll"), "diff-files-all");
+  all.type = "button";
+  all.id = "diff-show-all";
+  all.setAttribute("aria-pressed", String(!diffFileFilter));
+  all.addEventListener("click", () => {
+    diffFileFilter = null;
+    renderPatch();
+  });
+  bar.append(all);
+  nodes.append(bar);
+  const list = element("ul", null, "diff-files-list");
+  for (const file of diffFiles) {
+    const row = element("li");
+    const select = element("button", null, "diff-file");
+    select.type = "button";
+    select.dataset.file = file.path;
+    select.setAttribute("aria-pressed", String(diffFileFilter === file.path));
+    select.append(
+      element("span", file.path, "diff-file-path"),
+      element("span", "+" + file.added, "diff-count add"),
+      element("span", "−" + file.removed, "diff-count remove"),
+    );
+    select.addEventListener("click", () => {
+      diffFileFilter = diffFileFilter === file.path ? null : file.path;
+      renderPatch();
+    });
+    const open = element("button", t("diffOpenInFiles"), "diff-file-open");
+    open.type = "button";
+    open.addEventListener("click", () => {
+      showSidePanel("files");
+      void openFile(file.path);
+    });
+    row.append(select, open);
+    list.append(row);
+  }
+  nodes.append(list);
+  nav.replaceChildren(nodes);
+}
+
+function renderSummaryActions() {
+  const button = byId("open-summary-diff");
+  const patch = thread?.snapshot?.patch ?? renderedPatch ?? "";
+  button.hidden = !patch;
+  if (!patch) return;
+  const { added, removed } = patchStats(patch.replace(/\r?\n$/, "").split(/\r?\n/));
+  button.textContent = t("openSummaryDiff", { added, removed });
+}
+
+async function copySummary() {
+  const text = summaryText(thread?.snapshot);
+  if (!text) return;
+  const button = byId("copy-summary");
+  try {
+    await desktop.copyText(text);
+    button.textContent = t("summaryCopied");
+    setTimeout(() => { button.textContent = t("copySummary"); }, 1400);
+  } catch (error) {
+    problem("rollback-message", "copyFailed", error);
+  }
+}
+
+function followupJob() {
+  const input = byId("task");
+  input.value = t("followupPrompt", { task: thread?.snapshot?.task ?? "" });
+  input.focus();
+}
+
+function previewClip(value, limit = 72) {
+  const text = String(value ?? "").replace(/\s+/g, " ").trim();
+  return text.length > limit ? text.slice(0, limit) + "…" : text;
+}
+
+function eventArgs(data) {
+  const args = data.args ?? data.arguments;
+  return args && typeof args === "object" ? args : {};
+}
+
+function eventPreview(kind, data) {
+  const args = eventArgs(data);
+  const tool = String(data.tool ?? "").toLowerCase();
+  const first = (...keys) => {
+    for (const key of keys) {
+      const value = args[key];
+      if (typeof value === "string" && value.trim()) return value;
+      if (typeof value === "number") return String(value);
+    }
+    return "";
+  };
+  if (kind === "action" || kind === "observation") {
+    if (/bash|shell|command|exec|terminal/.test(tool)) return previewClip(first("command", "cmd", "script", "code"));
+    if (/read|edit|write|create|delete|remove|patch|append|rename|move|file/.test(tool)) {
+      return previewClip(first("path", "file_path", "file", "filename", "target"));
+    }
+    if (/search|grep|rg|glob|find/.test(tool)) return previewClip(first("query", "pattern", "regex", "glob"));
+    return previewClip(first("command", "path", "file_path", "query", "pattern", "url"));
+  }
+  if (kind === "llm_response") return previewClip(String(data.content ?? "").split(/\r?\n/, 1)[0]);
+  return previewClip(data.message ?? data.summary ?? "");
+}
+
+function toolCategory(kind, data, scope) {
+  if (kind === "error" || data.status === "error") return "error";
+  if (scope) return "explorer";
+  const tool = String(data.tool ?? "").toLowerCase();
+  if (kind === "llm_response" || kind === "compaction" || kind === "checkpoint") return "think";
+  if (/mcp/.test(tool)) return "mcp";
+  if (/read|cat|view|open|list|ls|stat/.test(tool)) return "read";
+  if (/edit|write|create|delete|remove|patch|apply|append|replace|rename|move/.test(tool)) return "edit";
+  if (/search|grep|rg|glob|find/.test(tool)) return "search";
+  if (/bash|shell|command|exec|run|terminal/.test(tool)) return "shell";
+  return "read";
+}
+
+function toolCategoryIcon(category) {
+  if (typeof document.createElementNS !== "function") return null;
+  const namespace = "http://www.w3.org/2000/svg";
+  const icon = document.createElementNS(namespace, "svg");
+  icon.setAttribute("viewBox", "0 0 24 24");
+  icon.setAttribute("aria-hidden", "true");
+  icon.setAttribute("class", "event-icon");
+  const path = document.createElementNS(namespace, "path");
+  path.setAttribute("d", toolCategoryIcons[category] ?? toolCategoryIcons.read);
+  icon.append(path);
+  return icon;
+}
+
+function fillTask(key) {
+  const input = byId("task");
+  input.value = t(key);
+  input.focus();
+}
+
+function clearTaskSlash() {
+  const input = byId("task");
+  const rest = input.value.split(/\r?\n/).slice(1).join("\n");
+  input.value = rest;
+}
+
+function focusSolveTab() {
+  if (activePanel !== "solve" && tabs.length) selectTab(tabs[0]);
+}
+
+const slashCommands = [
+  { key: "slashReview", help: "slashReviewHelp", terms: "review 审查 diff", run: () => fillTask("reviewPrompt") },
+  { key: "slashTest", help: "slashTestHelp", terms: "test 测试 fix", run: () => fillTask("testsPrompt") },
+  { key: "slashExplore", help: "slashExploreHelp", terms: "explore 架构 architecture", run: () => fillTask("architecturePrompt") },
+  { key: "slashRefactor", help: "slashRefactorHelp", terms: "refactor 重构 simplify", run: () => fillTask("refactorPrompt") },
+  { key: "slashDiff", help: "slashDiffHelp", terms: "diff 差异 patch", run: () => { clearTaskSlash(); focusSolveTab(); showSidePanel("diff"); } },
+  { key: "slashFiles", help: "slashFilesHelp", terms: "files 文件 explorer", run: () => { clearTaskSlash(); focusSolveTab(); showSidePanel("files"); } },
+  { key: "slashTerminal", help: "slashTerminalHelp", terms: "terminal 终端 shell", run: () => { clearTaskSlash(); focusSolveTab(); showSidePanel("terminal"); } },
+  { key: "slashNew", help: "slashNewHelp", terms: "new 新建 thread", run: () => { clearTaskSlash(); newThread(); } },
+  { key: "slashCompact", help: "slashCompactHelp", terms: "compact 压缩 context", run: () => {
+    clearTaskSlash();
+    const box = byId("compaction");
+    box.checked = !box.checked;
+    renderRunOptions();
+  } },
+  { key: "slashSettings", help: "slashSettingsHelp", terms: "settings 设置", run: () => { clearTaskSlash(); selectTab(byId("tab-settings"), true); } },
+];
+
+function composerTokenAt() {
+  const input = byId("task");
+  const value = input.value;
+  const caret = typeof input.selectionStart === "number" ? input.selectionStart : value.length;
+  const reference = /(?:^|\s)@([^\s@]*)$/.exec(value.slice(0, caret));
+  if (reference) {
+    return { kind: "file", query: reference[1], start: caret - reference[1].length - 1, end: caret };
+  }
+  const first = value.split(/\r?\n/, 1)[0];
+  if (/^\/\S*$/.test(first)) return { kind: "slash", query: first.slice(1), start: 0, end: first.length };
+  return null;
+}
+
+function renderComposerMenu() {
+  const menu = byId("composer-menu");
+  if (!composerMenu) {
+    menu.hidden = true;
+    menu.replaceChildren();
+    return;
+  }
+  const nodes = document.createDocumentFragment();
+  if (composerMenu.loading) {
+    nodes.append(translated("p", "composerLoading", "composer-menu-hint"));
+  } else if (!composerMenu.items.length) {
+    nodes.append(translated("p", "composerNoMatches", "composer-menu-hint"));
+  } else {
+    nodes.append(translated("p", composerMenu.heading, "composer-menu-heading"));
+    composerMenu.items.forEach((item, index) => {
+      const button = element("button", null, "composer-menu-item");
+      button.type = "button";
+      if (index === composerMenu.index) {
+        button.setAttribute("aria-current", "true");
+        button.dataset.active = "true";
+      }
+      button.append(element("span", item.label, "composer-menu-label"));
+      if (item.detail) button.append(element("span", item.detail, "composer-menu-detail"));
+      button.addEventListener("click", () => applyComposerItem(index));
+      nodes.append(button);
+    });
+  }
+  menu.replaceChildren(nodes);
+  menu.hidden = false;
+}
+
+function closeComposerMenu() {
+  composerMenu = null;
+  clearTimeout(composerSearchTimer);
+  renderComposerMenu();
+}
+
+function moveComposerMenu(step) {
+  const total = composerMenu?.items.length ?? 0;
+  if (!total) return;
+  composerMenu.index = (composerMenu.index + step + total) % total;
+  renderComposerMenu();
+}
+
+function applyComposerItem(index) {
+  const state = composerMenu;
+  const item = state?.items[index];
+  if (!item) return;
+  closeComposerMenu();
+  if (state.kind !== "file") {
+    item.run();
+    return;
+  }
+  const input = byId("task");
+  const insert = "@" + item.value + " ";
+  input.value = input.value.slice(0, state.start) + insert + input.value.slice(state.end);
+  const caret = state.start + insert.length;
+  input.focus();
+  input.setSelectionRange?.(caret, caret);
+}
+
+async function loadComposerFiles(token, request) {
+  try {
+    const result = await jsonApi(fileRoute("list", "", token.query));
+    if (request !== composerSearchRequest || composerMenu?.kind !== "file") return;
+    const entries = Array.isArray(result?.entries) ? result.entries : [];
+    composerMenu.items = entries
+      .filter(entry => entry.kind !== "dir" && !dotenvName(entry.name ?? "") &&
+        !String(entry.path ?? "").split("/").some(dotenvName))
+      .slice(0, 12)
+      .map(entry => ({ label: entry.name, detail: entry.path, value: entry.path }));
+  } catch {
+    if (request !== composerSearchRequest || composerMenu?.kind !== "file") return;
+    composerMenu.items = [];
+  }
+  composerMenu.loading = false;
+  composerMenu.index = 0;
+  renderComposerMenu();
+}
+
+function onComposerInput() {
+  const token = composerTokenAt();
+  if (!token) {
+    closeComposerMenu();
+    return;
+  }
+  if (token.kind === "slash") {
+    const query = token.query.toLowerCase();
+    composerMenu = {
+      ...token, index: 0, loading: false, heading: "composerCommands",
+      items: slashCommands
+        .filter(command => !query || command.key.toLowerCase().includes(query) || command.terms.includes(query))
+        .map(command => ({ label: t(command.key), detail: t(command.help), run: command.run })),
+    };
+    renderComposerMenu();
+    return;
+  }
+  composerMenu = { ...token, index: 0, items: [], loading: true, heading: "composerFiles" };
+  renderComposerMenu();
+  clearTimeout(composerSearchTimer);
+  const request = ++composerSearchRequest;
+  composerSearchTimer = setTimeout(() => { void loadComposerFiles(token, request); }, 120);
+}
+
+function insertComposerTrigger(text) {
+  const input = byId("task");
+  const caret = typeof input.selectionStart === "number" ? input.selectionStart : input.value.length;
+  const before = input.value.slice(0, caret);
+  const insert = (before && !/\s$/.test(before) ? " " : "") + text;
+  input.value = before + insert + input.value.slice(caret);
+  const next = caret + insert.length;
+  input.focus();
+  input.setSelectionRange?.(next, next);
+  onComposerInput();
+}
+
+function paletteCommands() {
+  const commands = [
+    { label: t("cmdNewThread"), terms: "new thread 新建 会话", hint: shortcutHint("N"), run: () => newThread() },
+    { label: t("cmdToggleSidebar"), terms: "sidebar 侧边栏 toggle", hint: shortcutHint("B"), run: toggleSidebar },
+    { label: t("cmdOpenDiff"), terms: "diff 差异 patch", run: () => { focusSolveTab(); showSidePanel("diff"); } },
+    { label: t("cmdOpenFiles"), terms: "files 文件", run: () => { focusSolveTab(); showSidePanel("files"); } },
+    { label: t("cmdOpenTerminal"), terms: "terminal 终端 shell", run: () => { focusSolveTab(); showSidePanel("terminal"); } },
+    { label: t("cmdOpenBrowser"), terms: "browser 浏览器", run: () => { focusSolveTab(); showSidePanel("browser"); } },
+    { label: t("cmdCloseSidePanel"), terms: "close 关闭 panel", run: () => showSidePanel(null) },
+    { label: t("cmdModeStandard"), terms: "standard 标准 mode", run: () => applyUiMode("standard") },
+    { label: t("cmdModeDeveloper"), terms: "developer 开发者 mode", run: () => applyUiMode("developer") },
+    { label: t("cmdLanguage"), terms: "language 语言 中英 zh en", run: () => changeLanguage(getLang() === "zh-CN" ? "en" : "zh-CN") },
+    { label: t("cmdSettings"), terms: "settings 设置", hint: shortcutHint(","), run: () => selectTab(byId("tab-settings"), true) },
+    { label: t("cmdGitRecheck"), terms: "git 重新检测 recheck", run: () => { void recheckGit(); } },
+    { label: t("cmdDiagnostics"), terms: "diagnostics 诊断 preview", run: openDiagnostics },
+  ];
+  for (const id of themes) {
+    commands.push({
+      label: t("cmdTheme", { name: t(themeLabelKeys[id]) }),
+      terms: "theme 主题 " + id,
+      run: () => applyTheme(id),
+    });
+  }
+  for (const entry of session?.workspaces ?? []) {
+    const name = workspaceLabel(entry);
+    commands.push({
+      label: t("cmdSwitchWorkspace", { name }),
+      terms: "workspace 工作区 switch " + name,
+      run: () => workspaceAction(() => desktop.selectWorkspace(entry.id)),
+    });
+  }
+  for (const job of workspace.jobs.slice(0, 8)) {
+    const name = String(job.task ?? "").split(/\r?\n/, 1)[0];
+    commands.push({
+      label: t("cmdOpenThread", { name }),
+      terms: "thread 会话 open " + name,
+      run: () => selectThread(job),
+    });
+  }
+  return commands;
+}
+
+function renderPalette() {
+  const query = byId("command-palette-input").value.trim().toLowerCase();
+  paletteItems = paletteCommands().filter(item => !query
+    || item.label.toLowerCase().includes(query) || item.terms.toLowerCase().includes(query));
+  if (paletteIndex >= paletteItems.length) paletteIndex = 0;
+  const nodes = document.createDocumentFragment();
+  paletteItems.forEach((item, index) => {
+    const row = element("li");
+    const button = element("button", null, "palette-item");
+    button.type = "button";
+    if (index === paletteIndex) {
+      button.setAttribute("aria-current", "true");
+      button.dataset.active = "true";
+    }
+    button.append(element("span", item.label, "palette-label"));
+    if (item.hint) button.append(element("kbd", item.hint, "mono"));
+    button.addEventListener("click", () => runPaletteItem(index));
+    row.append(button);
+    nodes.append(row);
+  });
+  byId("command-palette-list").replaceChildren(nodes);
+  byId("command-palette-empty").hidden = paletteItems.length > 0;
+}
+
+function openPalette() {
+  paletteOpen = true;
+  byId("command-palette").hidden = false;
+  const input = byId("command-palette-input");
+  input.value = "";
+  paletteIndex = 0;
+  renderPalette();
+  input.focus();
+  syncBrowserViewport();
+}
+
+function closePalette() {
+  if (!paletteOpen) return;
+  paletteOpen = false;
+  byId("command-palette").hidden = true;
+  byId("command-palette-list").replaceChildren();
+  paletteItems = [];
+  syncBrowserViewport();
+}
+
+function runPaletteItem(index) {
+  const item = paletteItems[index];
+  closePalette();
+  item?.run();
+}
+
+function bindWorkbenchChrome() {
+  restoreSidebar();
+  for (const id of ["toggle-sidebar", "toggle-sidebar-inner"]) byId(id).addEventListener("click", toggleSidebar);
+  byId("open-command-palette").addEventListener("click", openPalette);
+  byId("command-palette").addEventListener("click", event => {
+    if (event.target === byId("command-palette")) closePalette();
+  });
+  byId("command-palette-input").addEventListener("input", () => {
+    paletteIndex = 0;
+    renderPalette();
+  });
+  byId("command-palette-input").addEventListener("keydown", event => {
+    const total = paletteItems.length;
+    if (event.key === "ArrowDown" && total) {
+      event.preventDefault();
+      paletteIndex = (paletteIndex + 1) % total;
+      renderPalette();
+    } else if (event.key === "ArrowUp" && total) {
+      event.preventDefault();
+      paletteIndex = (paletteIndex + total - 1) % total;
+      renderPalette();
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      runPaletteItem(paletteIndex);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      closePalette();
+    }
+  });
+
+  byId("task").addEventListener("input", onComposerInput);
+  byId("composer-at-trigger").addEventListener("click", () => insertComposerTrigger("@"));
+  byId("composer-slash-trigger").addEventListener("click", () => {
+    const input = byId("task");
+    if (input.value.startsWith("/")) {
+      input.focus();
+      onComposerInput();
+      return;
+    }
+    input.value = input.value ? "/\n" + input.value : "/";
+    input.focus();
+    input.setSelectionRange?.(1, 1);
+    onComposerInput();
+  });
+  byId("composer-approval-pill").addEventListener("click", () => {
+    selectTab(byId("tab-settings"), true);
+    byId("budget-fields")?.scrollIntoView?.({ block: "center" });
+  });
+  for (const id of runOptionIds) byId(id).addEventListener("change", renderRunOptions);
+
+  byId("thread-search").addEventListener("input", renderHistory);
+  for (const [id, filter] of threadFilterButtons) {
+    byId(id).addEventListener("click", () => applyThreadFilter(filter));
+  }
+
+  byId("copy-summary").addEventListener("click", () => { void copySummary(); });
+  byId("followup-job").addEventListener("click", followupJob);
+  byId("open-summary-diff").addEventListener("click", () => { focusSolveTab(); showSidePanel("diff"); });
+  byId("approval-copy").addEventListener("click", async () => {
+    const button = byId("approval-copy");
+    try {
+      await desktop.copyText(byId("approval-command").textContent);
+      button.textContent = t("approvalCopied");
+      setTimeout(() => { button.textContent = t("approvalCopy"); }, 1400);
+    } catch (error) {
+      problem("approval-message", "copyFailed", error);
+    }
+  });
+}
+
 buildSettings();
 bindThemeControls();
 setPatch();
@@ -3795,15 +4510,32 @@ for (const button of document.querySelectorAll("[data-example]")) {
   });
 }
 byId("task").addEventListener("keydown", event => {
+  if (composerMenu) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeComposerMenu();
+      return;
+    }
+    if (composerMenu.items.length && ["ArrowDown", "ArrowUp", "Enter", "Tab"].includes(event.key)) {
+      event.preventDefault();
+      if (event.key === "ArrowDown") moveComposerMenu(1);
+      else if (event.key === "ArrowUp") moveComposerMenu(-1);
+      else applyComposerItem(composerMenu.index);
+      return;
+    }
+  }
   if (event.key !== "Enter" || (!event.metaKey && !event.ctrlKey) || event.isComposing) return;
   event.preventDefault();
   if (!byId("start").disabled && !byId("start").hidden) byId("solve-form").requestSubmit(byId("start"));
 });
 byId("solve-form").addEventListener("invalid", event => {
-  if (event.target.closest("#run-extras")) byId("run-extras").open = true;
+  if (!event.target.closest?.("#run-extras")) return;
+  byId("run-options").open = true;
+  byId("run-extras").open = true;
 }, true);
 byId("solve-form").addEventListener("submit", startSolve);
 byId("stop").addEventListener("click", stopSolve);
+bindWorkbenchChrome();
 
 for (const [button, input, target] of [
   ["choose-solve-mcp", "solve-mcp", "solve-message"],
@@ -3887,7 +4619,33 @@ for (const id of ["diagnostics-close", "diagnostics-close-top"]) {
   byId(id).addEventListener("click", closeDiagnostics);
 }
 document.addEventListener("keydown", event => {
-  if (event.key === "Escape" && diagnosticsOpen) closeDiagnostics();
+  if (event.defaultPrevented || event.isComposing) return;
+  if (event.key === "Escape") {
+    if (paletteOpen) closePalette();
+    else if (diagnosticsOpen) closeDiagnostics();
+    else if (composerMenu) closeComposerMenu();
+    else if (!byId("approval").hidden) void decideApproval("deny");
+    return;
+  }
+  if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+  const key = String(event.key ?? "").toLowerCase();
+  if (key === "k") {
+    event.preventDefault();
+    if (paletteOpen) closePalette();
+    else openPalette();
+  } else if (key === "b") {
+    event.preventDefault();
+    toggleSidebar();
+  } else if (key === ",") {
+    event.preventDefault();
+    selectTab(byId("tab-settings"), true);
+  } else if (key === "n" && !paletteOpen && !diagnosticsOpen && byId("approval").hidden) {
+    const target = document.activeElement;
+    const editing = Boolean(target) && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName);
+    if (editing) return;
+    event.preventDefault();
+    newThread();
+  }
 });
 
 const unsubscribeSession = desktop?.onSessionChanged?.(applySession);

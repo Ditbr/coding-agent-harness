@@ -10,10 +10,11 @@
   <script src="./app.js" defer></script>
 </head>
 <body>
-  <aside class="sidebar">
+  <aside id="sidebar" class="sidebar">
     <div class="brand drag">
       <span class="brand-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H5a1 1 0 0 0-1 1v4m11-5h4a1 1 0 0 1 1 1v4M4 15v4a1 1 0 0 0 1 1h4m11-5v4a1 1 0 0 1-1 1h-4M9 9l3 3-3 3m5 0h2"/></svg></span>
       <strong>Coding Harness</strong><span id="version" class="version">v1.3</span>
+      <button id="toggle-sidebar-inner" class="icon-button" type="button" aria-controls="sidebar" aria-expanded="true" data-i18n-aria="toggleSidebar" data-i18n-title="toggleSidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4Zm5 0v14m6-9-3 2.5 3 2.5"/></svg></button>
     </div>
     <button id="new-thread" type="button" class="new-thread">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span data-i18n="newThread"></span>
@@ -35,6 +36,13 @@
     </nav>
     <section class="recents" aria-labelledby="recents-title">
       <h2 id="recents-title" data-i18n="recentThreads" data-i18n-title="recentScope"></h2>
+      <input id="thread-search" type="search" class="thread-search" spellcheck="false" autocomplete="off" data-i18n-placeholder="threadSearch" data-i18n-aria="threadSearch">
+      <div id="thread-filters" class="thread-filters" role="group" data-i18n-aria="threadFilters">
+        <button id="thread-filter-all" type="button" aria-pressed="true" data-thread-filter="all" data-i18n="threadFilterAll"></button>
+        <button id="thread-filter-running" type="button" aria-pressed="false" data-thread-filter="running" data-i18n="threadFilterRunning"></button>
+        <button id="thread-filter-done" type="button" aria-pressed="false" data-thread-filter="done" data-i18n="threadFilterDone"></button>
+        <button id="thread-filter-failed" type="button" aria-pressed="false" data-thread-filter="failed" data-i18n="threadFilterFailed"></button>
+      </div>
       <p id="history-degraded" class="message" role="status" hidden></p>
       <ul id="recent-jobs"><li class="muted" data-i18n="noThreads"></li></ul>
       <div class="recents-actions">
@@ -69,7 +77,14 @@
   <main>
     <section id="solve" class="panel solve" role="tabpanel" aria-labelledby="tab-solve">
       <header class="panel-header solve-header drag">
+        <button id="toggle-sidebar" class="icon-button" type="button" aria-controls="sidebar" aria-expanded="true" data-i18n-aria="toggleSidebar" data-i18n-title="toggleSidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4Zm5 0v14"/></svg></button>
         <div class="title-group"><h1 id="thread-title" data-i18n="newThread"></h1><span id="job-state" class="badge" data-i18n="idle"></span></div>
+        <div class="context-capsule">
+          <span id="workspace-name" class="context-chip" data-i18n-title="workspaceName"></span>
+          <span id="workspace-branch" class="context-chip branch" data-i18n-title="workspaceBranch" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v11m0 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm0-4a2 2 0 1 1 0-4m8-4v7a3 3 0 0 1-3 3H7m8-10a2 2 0 1 0 0-4"/></svg><code id="workspace-branch-name" class="mono"></code></span>
+          <span id="job-duration" class="context-chip duration mono" data-i18n-title="jobDuration" hidden></span>
+        </div>
+        <button id="open-command-palette" class="palette-trigger" type="button" data-i18n-aria="commandPalette" data-i18n-title="commandPalette"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Zm5.5 12.5L21 21"/></svg><span class="palette-trigger-label" data-i18n="commandPalette"></span><kbd id="command-palette-hint" class="mono"></kbd></button>
         <dl class="metrics">
           <div><dt data-i18n="steps"></dt><dd id="job-steps">0</dd></div>
           <div><dt data-i18n="cache"></dt><dd id="job-cache">—</dd></div>
@@ -135,10 +150,24 @@
               <span class="welcome-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 7 5 5-5 5m8 0h6"/></svg></span>
               <h2 data-i18n="welcomeTitle"></h2>
               <p data-i18n="welcomeText"></p>
+              <div id="welcome-context" class="welcome-context" data-i18n-aria="welcomeContext" hidden></div>
               <div class="examples">
-                <button type="button" data-example="architecturePrompt" data-i18n="architecture"></button>
-                <button type="button" data-example="testsPrompt" data-i18n="fixTests"></button>
-                <button type="button" data-example="reviewPrompt" data-i18n="review"></button>
+                <button type="button" class="example-card" data-example="architecturePrompt">
+                  <span class="example-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 5h7v6H4Zm9 0h7v6h-7ZM4 13h7v6H4Zm9 0h7v6h-7Z"/></svg></span>
+                  <span class="example-body"><strong data-i18n="architecture"></strong><small data-i18n="exampleArchitecture"></small></span>
+                </button>
+                <button type="button" class="example-card" data-example="testsPrompt">
+                  <span class="example-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M9 3h6m-5 0v5l-5 9a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-5-9V3"/></svg></span>
+                  <span class="example-body"><strong data-i18n="fixTests"></strong><small data-i18n="exampleTests"></small></span>
+                </button>
+                <button type="button" class="example-card" data-example="reviewPrompt">
+                  <span class="example-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 5c5 0 8 4 9 7-1 3-4 7-9 7s-8-4-9-7c1-3 4-7 9-7Zm0 3.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/></svg></span>
+                  <span class="example-body"><strong data-i18n="review"></strong><small data-i18n="exampleReview"></small></span>
+                </button>
+                <button type="button" class="example-card" data-example="refactorPrompt">
+                  <span class="example-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 7h10M4 12h7m-7 5h10m3-12 3 3-3 3m-3-3h4"/></svg></span>
+                  <span class="example-body"><strong data-i18n="refactor"></strong><small data-i18n="exampleRefactor"></small></span>
+                </button>
               </div>
             </div>
             <div id="thread" class="thread" hidden>
@@ -155,27 +184,36 @@
                 </div>
               </div>
               <div id="events" class="events" role="log" data-i18n-aria="eventLog"></div>
-              <article id="thread-summary" class="thread-summary" hidden><h2 data-i18n="runSummary"></h2><div id="summary-text"></div><div id="summary-notice" class="notice" role="status" hidden></div><pre id="summary-errors" hidden></pre><div class="thread-actions"><button id="rollback-job" type="button" data-i18n="rollbackUndo" disabled></button><p id="rollback-reason" class="muted" hidden></p><p id="rollback-message" class="message" role="status" hidden></p></div></article>
+              <article id="thread-summary" class="thread-summary" hidden><h2 data-i18n="runSummary"></h2><div id="summary-text"></div><div id="summary-notice" class="notice" role="status" hidden></div><pre id="summary-errors" hidden></pre><div class="thread-actions"><div class="thread-actions-row"><button id="rollback-job" type="button" data-i18n="rollbackUndo" disabled></button><button id="copy-summary" type="button" data-i18n="copySummary"></button><button id="followup-job" type="button" data-i18n="followupJob"></button><button id="open-summary-diff" type="button" hidden></button></div><p id="rollback-reason" class="muted" hidden></p><p id="rollback-message" class="message" role="status" hidden></p></div></article>
             </div>
           </div>
           <div class="composer-area">
             <p id="solve-message" class="message" role="status" hidden></p>
             <form id="solve-form" class="composer">
               <textarea id="task" rows="2" required data-i18n-placeholder="taskPlaceholder" data-i18n-aria="taskLabel"></textarea>
+              <div id="composer-menu" class="composer-menu" role="group" data-i18n-aria="composerMenu" hidden></div>
               <div class="composer-bar">
                 <div class="composer-options">
                   <label class="pill"><span data-i18n="model"></span><select id="run-model" data-i18n-aria="model"></select></label>
                   <label class="pill"><span data-i18n="thinking"></span><select id="thinking"><option value="" data-i18n="default"></option><option value="enabled" data-i18n="on"></option><option value="disabled" data-i18n="off"></option></select></label>
-                  <label class="pill"><span data-i18n="explorer"></span><select id="explorer"><option value="" data-i18n="off"></option><option value="preflight" data-i18n="preflight"></option><option value="tool" data-i18n="toolMode"></option></select></label>
-                  <label class="pill toggle"><input id="repomap" type="checkbox"><span data-i18n="repomap"></span></label>
-                  <label class="pill toggle"><input id="verification" type="checkbox"><span data-i18n="verify"></span></label>
-                  <label class="pill toggle"><input id="compaction" type="checkbox"><span data-i18n="compact"></span></label>
-                  <label class="pill toggle"><input id="loop-guard" type="checkbox"><span data-i18n="loopGuard"></span></label>
-                  <details id="run-extras" class="composer-extras"><summary class="pill" data-i18n="advanced"></summary>
-                    <div class="extras-fields">
-                      <label class="field"><span data-i18n="max_steps"></span><input id="max-steps" type="number" min="1" max="100" step="1" data-i18n-placeholder="default"></label>
-                      <label class="field"><span data-i18n="max_cost_usd"></span><input id="max-cost" type="number" min="0" step="any" data-i18n-placeholder="default"></label>
-                      <div class="field wide"><label for="solve-mcp" data-i18n="optionalMcp"></label><div class="field-actions"><input id="solve-mcp" spellcheck="false" data-i18n-placeholder="configPath"><button id="choose-solve-mcp" type="button" data-i18n="pickFile"></button></div><label class="check"><input id="solve-strict" type="checkbox"><span data-i18n="strict"></span></label></div>
+                  <button id="composer-approval-pill" class="pill status-pill" type="button" data-i18n-title="approvalJumpHint" data-i18n-aria="approvalJumpHint"><span id="composer-approval-dot" class="dot" aria-hidden="true"></span><span id="composer-approval-text"></span></button>
+                  <button id="composer-at-trigger" class="pill ghost" type="button" data-i18n-title="composerAt" data-i18n-aria="composerAt"><span class="pill-glyph mono" aria-hidden="true">@</span><span data-i18n="composerAt"></span></button>
+                  <button id="composer-slash-trigger" class="pill ghost" type="button" data-i18n-title="composerSlash" data-i18n-aria="composerSlash"><span class="pill-glyph mono" aria-hidden="true">/</span><span data-i18n="composerSlash"></span></button>
+                  <details id="run-options" class="composer-options-popover">
+                    <summary class="pill options-summary"><span data-i18n="runOptions"></span><span id="run-options-count" class="pill-count mono" hidden></span></summary>
+                    <div class="options-fields">
+                      <label class="pill"><span data-i18n="explorer"></span><select id="explorer"><option value="" data-i18n="off"></option><option value="preflight" data-i18n="preflight"></option><option value="tool" data-i18n="toolMode"></option></select></label>
+                      <label class="pill toggle"><input id="repomap" type="checkbox"><span data-i18n="repomap"></span></label>
+                      <label class="pill toggle"><input id="verification" type="checkbox"><span data-i18n="verify"></span></label>
+                      <label class="pill toggle"><input id="compaction" type="checkbox"><span data-i18n="compact"></span></label>
+                      <label class="pill toggle"><input id="loop-guard" type="checkbox"><span data-i18n="loopGuard"></span></label>
+                      <details id="run-extras" class="composer-extras"><summary class="pill" data-i18n="advanced"></summary>
+                        <div class="extras-fields">
+                          <label class="field"><span data-i18n="max_steps"></span><input id="max-steps" type="number" min="1" max="100" step="1" data-i18n-placeholder="default"></label>
+                          <label class="field"><span data-i18n="max_cost_usd"></span><input id="max-cost" type="number" min="0" step="any" data-i18n-placeholder="default"></label>
+                          <div class="field wide"><label for="solve-mcp" data-i18n="optionalMcp"></label><div class="field-actions"><input id="solve-mcp" spellcheck="false" data-i18n-placeholder="configPath"><button id="choose-solve-mcp" type="button" data-i18n="pickFile"></button></div><label class="check"><input id="solve-strict" type="checkbox"><span data-i18n="strict"></span></label></div>
+                        </div>
+                      </details>
                     </div>
                   </details>
                 </div>
@@ -201,6 +239,7 @@
             <header class="section-header"><h2 data-i18n="gitDiff"></h2><button id="copy-patch" type="button" data-i18n="copyPatch" disabled></button></header>
             <p id="diff-message" class="message" role="status" hidden></p>
             <p id="diff-git-notice" class="message" role="status" hidden></p>
+            <div id="diff-files" class="diff-files" hidden></div>
             <pre id="diff" class="diff" tabindex="0"></pre>
           </section>
           <section id="side-files" class="side-content" role="tabpanel" aria-labelledby="side-tab-files" hidden>
@@ -414,7 +453,7 @@
 
   <div id="approval" class="modal" role="alertdialog" aria-modal="true" aria-labelledby="approval-title" hidden>
     <div class="modal-card">
-      <div class="modal-header"><h2 id="approval-title" data-i18n="approvalTitle"></h2><span id="approval-source" class="badge"></span></div>
+      <div class="modal-header"><h2 id="approval-title" data-i18n="approvalTitle"></h2><span id="approval-source" class="badge"></span><span id="approval-risk" class="badge" data-tone="bad" data-i18n="approvalRisk"></span></div>
       <dl class="approval-facts">
         <div><dt data-i18n="approvalReason"></dt><dd id="approval-reason"></dd></div>
         <div><dt data-i18n="approvalDirectory"></dt><dd id="approval-cwd" class="mono"></dd></div>
@@ -424,9 +463,22 @@
       <p id="approval-expires" class="muted"></p>
       <p id="approval-message" class="message" role="status" hidden></p>
       <div class="modal-actions">
+        <button id="approval-copy" class="ghost" type="button" data-i18n="approvalCopy"></button>
         <button id="approval-deny" class="danger" type="button" data-i18n="approvalDeny"></button>
         <button id="approval-allow" type="button" data-i18n="approvalAllowOnce"></button>
       </div>
+    </div>
+  </div>
+
+  <div id="command-palette" class="modal palette" role="dialog" aria-modal="true" aria-labelledby="command-palette-title" hidden>
+    <div class="modal-card palette-card">
+      <h2 id="command-palette-title" class="visually-hidden" data-i18n="commandPalette"></h2>
+      <div class="palette-field">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Zm5.5 12.5L21 21"/></svg>
+        <input id="command-palette-input" type="text" spellcheck="false" autocomplete="off" data-i18n-placeholder="commandPalettePlaceholder" data-i18n-aria="commandPalette">
+      </div>
+      <ul id="command-palette-list" class="palette-list" role="listbox" data-i18n-aria="commandPalette"></ul>
+      <p id="command-palette-empty" class="palette-empty" data-i18n="commandPaletteEmpty" hidden></p>
     </div>
   </div>
 
