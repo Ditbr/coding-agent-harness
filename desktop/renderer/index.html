@@ -105,6 +105,17 @@
           <button id="recovery-diagnostics" type="button" data-i18n="recoveryDiagnostics"></button>
         </div>
       </div>
+      <div id="restricted-banner" class="git-banner" role="group" data-i18n-aria="restrictedNotice" data-tone="info" hidden>
+        <span class="git-banner-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 8.5v4.5m0 3.5h.01M10.3 4.3 2.8 17.3a2 2 0 0 0 1.7 3h15a2 2 0 0 0 1.7-3L13.7 4.3a2 2 0 0 0-3.4 0Z"/></svg></span>
+        <div class="git-banner-body" role="status">
+          <strong id="restricted-banner-title"></strong>
+          <span id="restricted-banner-text"></span>
+          <span id="restricted-banner-error" hidden></span>
+        </div>
+        <div class="banner-actions">
+          <button id="trust-workspace" class="primary" type="button" data-i18n="trustWorkspace"></button>
+        </div>
+      </div>
       <div id="update-banner" class="git-banner update-banner" role="group" data-i18n-aria="updateNotice" hidden>
         <span class="git-banner-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 4v11m0 0-4-4m4 4 4-4M5 19h14"/></svg></span>
         <div class="git-banner-body" role="status">
@@ -231,6 +242,7 @@
               <button type="button" data-terminal-command="pytest -q">pytest -q</button>
               <button id="terminal-clear" type="button" data-i18n="clearTerminal"></button>
             </div>
+            <p id="terminal-windows-notice" class="message" role="status" hidden></p>
             <p id="terminal-message" class="message" role="status" hidden></p>
             <div id="terminal-output" tabindex="0" class="terminal-output" role="log" data-i18n-aria="terminalOutput">
               <p class="side-empty" data-i18n="terminalEmpty"></p>

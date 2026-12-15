@@ -378,6 +378,11 @@ class CIWebhookService:
         repo = repository.get("full_name") if isinstance(repository, dict) else None
         if not isinstance(repo, str) or repo not in self.config.allowed_repos:
             return await self._reject(403, "repository not allowed")
+        head = run.get("head_repository")
+        if ("head_repository" in run or run.get("event") in ("pull_request", "pull_request_target")) and (
+            not isinstance(head, dict) or head.get("full_name") != repo
+        ):
+            return self._ignore("fork_repository")
         head_branch = run.get("head_branch")
         if isinstance(head_branch, str) and head_branch.startswith(_BRANCH_PREFIX):
             return self._ignore("autofix_branch")

@@ -160,6 +160,20 @@ def _change(path, removed="before", added="after"):
     )
 
 
+@pytest.mark.parametrize(("mode", "kind"), [("120000", "symbolic link"), ("160000", "submodule")])
+@pytest.mark.parametrize("header", ["new file mode", "old mode", "new mode", "deleted file mode", "index ab..cd"])
+def test_nonregular_patch_modes_are_rejected(mode, kind, header):
+    patch = _change("synthetic.txt").replace("--- a/", f"{header} {mode}\n--- a/", 1)
+    result = validate_ci_patch(patch)
+    assert not result.ok
+    assert f"Forbidden file mode {mode} ({kind})" in result.violations
+
+
+def test_regular_executable_mode_change_is_allowed():
+    patch = "diff --git a/synthetic.py b/synthetic.py\nold mode 100644\nnew mode 100755\n"
+    assert validate_ci_patch(patch).ok
+
+
 @pytest.mark.parametrize("patch", ["", " \n\t"])
 def test_empty_patch_rejected(patch):
     result = validate_ci_patch(patch)
@@ -186,6 +200,8 @@ def test_patch_limits_measure_utf8_and_collect_all_violations():
     ".github/workflows/ci.yml", ".github/actions/task/action.yml", ".env",
     "config/.env.local", ".env.production", "secrets/id_rsa", "keys/id_ed25519",
     "./.github//workflows/ci.yml",
+    ".GitHub/Workflows/synthetic.yml", ".GITHUB/ACTIONS/synthetic/action.yml",
+    "config/.ENV.LOCAL", ".GITATTRIBUTES", "nested/.GitModules", ".Pre-Commit-Config.yaml",
 ])
 def test_forbidden_paths(path):
     result = validate_ci_patch(_change(path))

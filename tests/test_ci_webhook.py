@@ -119,6 +119,28 @@ def test_signature_matches_raw_bytes():
     assert not verify_github_signature(SECRET, body, "sha256=é")
 
 
+@pytest.mark.parametrize(("event", "head"), [
+    ("pull_request", {"full_name": "synthetic-fork/demo"}),
+    ("pull_request_target", {"full_name": "synthetic-fork/demo"}),
+    ("push", {"full_name": "synthetic-fork/demo"}),
+    ("pull_request", None),
+    ("pull_request_target", None),
+    ("push", {}),
+])
+def test_fork_or_unverified_pr_is_ignored_before_queue_and_deduplication(webhook, event, head):
+    payload = _workflow()
+    run = payload["workflow_run"]
+    run["event"] = event
+    if head is not None:
+        run["head_repository"] = head
+    with webhook:
+        assert _post(webhook, payload) == (202, {"status": "ignored", "reason": "fork_repository"})
+        assert _health(webhook)["accepted_total"] == 0
+        run["head_repository"] = {"full_name": REPO}
+        assert _post(webhook, payload)[1]["status"] == "queued"
+        assert _wait_for_processed(webhook, 1)["ignored_total"] == 1
+
+
 def test_webhook_routes_and_redacted_health(webhook):
     assert SECRET not in repr(webhook)
     assert SECRET not in repr(webhook.config)

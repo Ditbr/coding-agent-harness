@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import ipaddress
 import json
 import math
 import os
@@ -11,6 +12,8 @@ import selectors
 import shlex
 import shutil
 import signal
+import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -18,21 +21,20 @@ import tempfile
 import time
 from _thread import LockType
 from collections import ChainMap, Counter, deque
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from concurrent.futures import Future
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from http.client import HTTPException
-from pathlib import Path
+from http.client import HTTPConnection, HTTPException
+from pathlib import Path, PureWindowsPath
 from threading import BoundedSemaphore, Condition, Lock, Thread, current_thread
 from threading import Event as StopEvent
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
@@ -64,9 +66,14 @@ from harness.runtime.base import CommandResult, SearchResult, truncate_head_tail
 from harness.runtime.health import TunnelHealthMonitor, ZombieReaper
 from harness.runtime.local import (
     LocalWorkspaceRuntime,
+    _atomic_file_write,
+    _open_without_symlinks,
+    _pin_windows_directory,
     _resolve_shell_argv,
+    _resolve_without_reparse_points,
     _taskkill_process_tree,
     _terminate_process_tree,
+    _valid_windows_path_part,
 )
 from harness.runtime.search import search_files, workspace_files
 from harness.tools.aci import build_default_tool_registry
@@ -159,14 +166,37 @@ def classify_command_risk(command: str) -> tuple[bool, str]:
         return True, "Shell operators, expansions, or redirection"
     name, *args = words
     subcommand = args[0] if args else ""
+    for arg in args:
+        value = arg.partition("=")[2] if arg.startswith("-") and "=" in arg else arg
+        if name in {"grep", "rg"} and value.startswith(("-f", "-g")):
+            value = value[2:]
+        path = value.replace("\\", "/")
+        if (path.startswith(("/", "~")) or ".." in path.split("/") or PureWindowsPath(value).drive
+                or re.search(r"[a-zA-Z]:[\\/]", value)):
+            return True, "Command references a path outside the workspace"
+        if any(_protected_name(part, dotenv=True) for part in re.split(r"[/\\:]", value)):
+            return True, "Command references a protected path"
+    # Unquoted globs and brace expansion can select protected files even without a literal path.
+    unquoted = re.sub(r"""'[^']*'|"(?:[^"\\]|\\.)*["]""", "", command)
+    if re.search(r"""[\\*?\[\]{}]|(?:^|\s)~""", unquoted) or (
+        os.name != "posix" and re.search(r"[%!]", command)
+    ):
+        return True, "Shell operators, expansions, or redirection"
     if name == "rm":
         return True, "File deletion"
     if name == "git":
         if subcommand in {"push", "clean", "reset"}:
             return True, "Git operation can discard changes or publish them"
-        if subcommand in {"status", "diff", "log", "show", "ls-files", "rev-parse"} and not any(
-            arg.startswith(("--output", "--ext-diff", "--textconv", "--open-files-in-pager")) for arg in args
-        ):
+        if subcommand in {"status", "diff", "log", "show", "ls-files", "rev-parse"}:
+            for arg in args[1:]:
+                if arg == "--":
+                    break
+                if arg.startswith("-") and not re.fullmatch(
+                    r"(?:-[0-9]+|-[squnp]|--(?:short|porcelain(?:=v[12])?|branch|name-only|name-status|"
+                    r"stat|cached|staged|no-ext-diff|no-textconv|oneline|no-patch|verify|show-toplevel|"
+                    r"is-inside-work-tree|abbrev-ref|no-renames|no-color))", arg,
+                ):
+                    return True, "Git option has unclassified effects"
             return False, ""
         return True, "Git operation may modify the repository"
     if name in {"pip", "pip3", "npm", "pnpm", "yarn", "brew", "apt", "apt-get"}:
@@ -175,22 +205,48 @@ def classify_command_risk(command: str) -> tuple[bool, str]:
         return True, "Network access or external transfer"
     if name in {"sudo", "chmod", "chown", "chgrp"}:
         return True, "Privilege or permission change"
-    if name == "ruff" and (subcommand == "format" or any(arg.startswith(("--fix", "--add-noqa")) for arg in args)):
+    if name in {"pytest", "mypy"}:
+        return True, "Command executes repository code"
+    if name == "rg" and any(
+        arg.partition("=")[0] in {"--pre", "--pre-glob", "--hostname-bin", "--search-zip", "--hidden", "--follow",
+                                  "--glob", "--iglob"}
+        or arg.startswith("--no-ignore") or re.match(r"^-[^-]*[uzLg]", arg) for arg in args
+    ):
+        return True, "Ripgrep may run another program or traverse protected paths"
+    if name == "grep" and any(
+        (arg.startswith("--") and arg != "--"
+         and ("--recursive".startswith(arg) or "--dereference-recursive".startswith(arg)))
+        or re.match(r"^-[^-]*[rR]", arg) for arg in args
+    ):
+        return True, "Recursive grep may traverse protected paths"
+    if name == "ruff" and (subcommand != "check" or any(arg.startswith(("--fix", "--add-noqa")) for arg in args)):
         return True, "Ruff can rewrite files"
-    if name in {"pytest", "ruff", "mypy"} and any(arg.startswith((
-        "--junit-xml", "--junitxml", "--log-file", "--debug", "--cache-dir", "--output-file", "--generate",
-    )) or "-report" in arg for arg in args):
+    if name == "ruff" and any(arg.startswith((
+        "-o", "--log-file", "--debug", "--cache-dir", "--output-file", "--generate",
+    )) or re.match(r"^-[qv]+o", arg) or "-report" in arg for arg in args):
         return True, "Command can write reports, logs, or caches to a specified path"
-    if name in {"ls", "cat", "pwd", "head", "tail", "wc", "grep", "rg", "pytest", "ruff", "mypy", "echo"}:
+    if name in {"ls", "cat", "pwd", "head", "tail", "wc", "grep", "rg", "ruff", "echo"}:
         return False, ""
-    if any(arg.startswith(("/", "~/", "../")) or ".." in Path(arg).parts for arg in args):
-        return True, "Command may write outside the workspace"
     return True, "Command may modify files or has unclassified effects"
 
 
 def _protected_name(name: str, *, dotenv: bool = False) -> bool:
     name = name.casefold()
     return name == ".git" or (dotenv and name.startswith(".env"))
+
+
+def _read_only_argv(command: str) -> list[str] | None:
+    """Suppress external helpers from configuration for auto-approved commands."""
+    name, *args = shlex.split(command)
+    if name == "rg":
+        return [name, "--no-config", *args]
+    if name == "git":
+        subcommand, *options = args
+        if subcommand in {"diff", "log", "show"}:
+            options = ["--no-ext-diff", "--no-textconv", *options]
+        return [name, "--no-pager", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false",
+                subcommand, *options]
+    return None
 
 
 def _clean_subprocess_env(environment: Mapping[str, str]) -> dict[str, str]:
@@ -219,6 +275,16 @@ def _workspace_parts(
     if not parts and not root:
         raise ValueError("Operation requires a path below the workspace root")
     return tuple(parts)
+
+
+@contextmanager
+def _windows_files_access() -> Iterator[None]:
+    try:
+        yield
+    except FileExistsError:
+        raise ValueError("Destination already exists") from None
+    except OSError:
+        raise ValueError("Unable to access workspace path") from None
 
 
 def _rename_exclusive(src_fd: int, src: str, dst_fd: int, dst: str) -> None:
@@ -502,10 +568,15 @@ class _SolveWorkspaceRuntime(LocalWorkspaceRuntime):
         return super()._git(*args, index=index, stdin=stdin, required=required)
 
     def run_command(self, command: str, timeout: int | None = None) -> CommandResult:
+        argv = None
         if self._approve is not None:
             self._approve(command, str(self.workspace_root))
-        if self._before_write is not None and classify_command_risk(command)[0]:
-            self._before_write()
+        if self._approve is not None or self._before_write is not None:
+            if classify_command_risk(command)[0]:
+                if self._before_write is not None:
+                    self._before_write()
+            elif self._approve is not None:
+                argv = _read_only_argv(command)
         effective_timeout = timeout or self.config.cmd_timeout_seconds
         environment = _clean_subprocess_env(os.environ)
         # Skip shell startup files so they cannot reload credentials.
@@ -515,7 +586,7 @@ class _SolveWorkspaceRuntime(LocalWorkspaceRuntime):
         timed_out = False
         _check_cancelled(self._stop)
         with subprocess.Popen(
-            _resolve_shell_argv(command, pipefail=self.config.pipefail, login=False),
+            argv or _resolve_shell_argv(command, pipefail=self.config.pipefail, login=False),
             cwd=self.workspace_root, env=environment, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             start_new_session=os.name == "posix",
@@ -691,13 +762,14 @@ class _CancellableLLM(LLMClient):
 class _CancellableTools(ToolRegistry):
     def __init__(
         self, registry: ToolRegistry, stop: StopEvent, redactor: Callable[[], _Redactor],
-        before_write: Callable[[], None],
+        before_write: Callable[[], None], approve_tool: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         super().__init__()
         self.registry = registry
         self.stop = stop
         self._redactor = redactor
         self._before_write = before_write
+        self._approve_tool = approve_tool
 
     def has(self, name: str) -> bool:
         return self.registry.has(name)
@@ -706,10 +778,18 @@ class _CancellableTools(ToolRegistry):
         return self.registry.schemas()
 
     def with_tool(self, spec: ToolSpec) -> ToolRegistry:
-        return _CancellableTools(self.registry.with_tool(spec), self.stop, self._redactor, self._before_write)
+        return _CancellableTools(
+            self.registry.with_tool(spec), self.stop, self._redactor, self._before_write, self._approve_tool,
+        )
 
     def execute(self, name: str, arguments: dict[str, Any], call_id: str = "") -> Observation:
         _check_cancelled(self.stop)
+        if self._approve_tool is not None and name.startswith("mcp__") and self.registry.has(name):
+            try:
+                self._approve_tool(name, arguments)
+            except PermissionError as exc:
+                return Observation(name, "error", str(exc), call_id=call_id)
+            _check_cancelled(self.stop)
         if name == "edit_file":
             self._before_write()
         observation = self.registry.execute(name, arguments, call_id)
@@ -1275,27 +1355,84 @@ def _validate_public_settings(
                 raise ValueError(f"{name} must not contain an API key")
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    # A probe must not forward Authorization to any redirect target.
-    def redirect_request(
-        self, req: Request, fp: Any, code: int, msg: str, headers: Any, newurl: str,
-    ) -> None:
-        return None
+def _validate_probe_host(host: str) -> None:
+    try:
+        address = ipaddress.ip_address(host.partition("%")[0])
+    except ValueError:
+        return
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    if address.is_link_local or address.is_unspecified:
+        raise ValueError("Connection probes cannot target link-local or unspecified addresses")
+    if str(address) in {"fd00:ec2::254", "100.100.100.200"}:
+        raise ValueError("Connection probes cannot target cloud metadata addresses")
 
 
 def _probe_models(url: str, key: str, timeout: int) -> tuple[int, bytes]:
-    request = Request(url, headers={"Authorization": f"Bearer {key}"} if key else {})
+    parts = urlsplit(url)
+    host = (parts.hostname or "").encode("idna").decode()
+    _validate_probe_host(host)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
     deadline = time.monotonic() + timeout
-    with build_opener(ProxyHandler({}), _NoRedirect()).open(request, timeout=timeout) as response:
-        body = bytearray()
-        while len(body) <= _PROBE_LIMIT:
-            if time.monotonic() >= deadline:
-                raise TimeoutError
-            chunk = response.read1(_PROBE_LIMIT + 1 - len(body))
-            if not chunk:
-                break
-            body.extend(chunk)
-        return response.status, bytes(body)
+    addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    for _, _, _, _, sockaddr in addresses:
+        _validate_probe_host(str(sockaddr[0]))
+    target = parts.path or "/"
+    if parts.query:
+        target += "?" + parts.query
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    last_error: OSError = OSError("No address available for the connection probe")
+    # Connect to a validated DNS answer directly and keep the original host for HTTP and TLS.
+    for family, socktype, protocol, _, sockaddr in addresses:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        with ExitStack() as stack:
+            sock = stack.enter_context(socket.socket(family, socktype, protocol))
+            sock.settimeout(remaining)
+            try:
+                sock.connect(sockaddr)
+            except OSError as exc:
+                last_error = exc
+                continue
+            if parts.scheme == "https":
+                sock = stack.enter_context(ssl.create_default_context().wrap_socket(sock, server_hostname=host))
+            connection = HTTPConnection(host, port)
+            connection.sock = sock
+            stack.callback(connection.close)
+            connection.request("GET", target, headers=headers)
+            with connection.getresponse() as response:
+                if not (200 <= response.status < 300 or 400 <= response.status < 500):
+                    return response.status, b""
+                body = bytearray()
+                while len(body) <= _PROBE_LIMIT and not response.isclosed():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    sock.settimeout(remaining)
+                    chunk = response.read1(_PROBE_LIMIT + 1 - len(body))
+                    if not chunk:
+                        break
+                    body.extend(chunk)
+                return response.status, bytes(body)
+    raise last_error
+
+
+def _probe_error(body: bytes) -> tuple[str, str]:
+    try:
+        payload = parse_json(body, _PROBE_LIMIT)
+    except (MCPProtocolError, MCPTransportError):
+        return "", ""
+    if not isinstance(payload, dict):
+        return "", ""
+    error = payload.get("error")
+    message = error.get("message") if isinstance(error, dict) else error
+    if not isinstance(message, str):
+        message = payload.get("message")
+    if not isinstance(message, str):
+        return "", ""
+    code = error.get("code", payload.get("code")) if isinstance(error, dict) else payload.get("code")
+    return message, code if isinstance(code, str) else ""
 
 
 def _model_found(body: bytes, model: str) -> bool | None:
@@ -1528,10 +1665,12 @@ class DesktopStudioService:
         self, command: str, cwd: str, stop: StopEvent, *,
         job: _Job | None = None, publish: Callable[[Event], None] | None = None,
         disconnected: Callable[[], bool] | None = None,
+        reason: str | None = None,
     ) -> None:
-        dangerous, reason = classify_command_risk(command)
-        if not dangerous:
-            return
+        if reason is None:
+            dangerous, reason = classify_command_risk(command)
+            if not dangerous:
+                return
         now = datetime.now(UTC)
         approval_id = uuid4().hex
         with self._changed:
@@ -1609,9 +1748,100 @@ class DesktopStudioService:
 
     def _file_parts(self, value: str, *, root: bool = False, include_parent: bool = False) -> tuple[str, ...]:
         parts = _workspace_parts(value, dotenv=True, root=root)
+        if os.name != "posix" and any(not _valid_windows_path_part(part) for part in parts):
+            raise ValueError("Expected a relative workspace path")
         if self._upgrade_path(self.repo.joinpath(*parts), include_parent=include_parent):
             raise ValueError("Path is protected")
         return parts
+
+    def _windows_path(self, path: Path, *, include_parent: bool = False) -> Path:
+        self._file_parts(path.relative_to(self.repo).as_posix(), root=True, include_parent=include_parent)
+        resolved = _resolve_without_reparse_points(path, self.repo)
+        self._file_parts(resolved.relative_to(self.repo).as_posix(), root=True, include_parent=include_parent)
+        return resolved
+
+    @contextmanager
+    def _windows_directory(self, parts: tuple[str, ...], *, create: bool = False) -> Iterator[Path]:
+        directory = self.repo
+        with ExitStack() as stack:
+            if create:
+                stack.enter_context(_pin_windows_directory(directory))
+                for part in parts:
+                    directory = self._windows_path(directory / part)
+                    directory.mkdir(exist_ok=True)
+                    stack.enter_context(_pin_windows_directory(directory, parent_pinned=True))
+            else:
+                directory = self._windows_path(directory.joinpath(*parts))
+                stack.enter_context(_pin_windows_directory(directory))
+            yield self._windows_path(directory)
+
+    def _windows_file_stat(self, path: Path, *, allow_directory: bool = True) -> os.stat_result:
+        info = self._windows_path(path).lstat()
+        if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError("Reparse points are not allowed in workspace paths")
+        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            return info
+        if allow_directory and stat.S_ISDIR(info.st_mode):
+            return info
+        raise ValueError("Expected a regular workspace file without hard links or a directory")
+
+    @staticmethod
+    def _entry_metadata(name: str, path: str, info: os.stat_result) -> dict[str, Any] | None:
+        if stat.S_ISDIR(info.st_mode):
+            kind = "dir"
+        elif stat.S_ISREG(info.st_mode):
+            kind = "file"
+        else:
+            return None
+        return {"name": name, "path": path, "kind": kind, "size": info.st_size, "mtime": info.st_mtime}
+
+    def _windows_entries(self, parts: tuple[str, ...]) -> Generator[dict[str, Any]]:
+        with self._windows_directory(parts) as directory:
+            for name in sorted(os.listdir(directory)):
+                try:
+                    info = self._windows_file_stat(directory / name)
+                except (OSError, ValueError):
+                    continue
+                entry = self._entry_metadata(name, "/".join((*parts, name)), info)
+                if entry is not None:
+                    yield entry
+
+    def _windows_search_files(self, query: str) -> list[dict[str, Any]]:
+        matches: list[dict[str, Any]] = []
+        with ExitStack() as stack:
+            pending = [stack.enter_context(closing(self._windows_entries(())))]
+            while pending and len(matches) < _SEARCH_LIMIT:
+                try:
+                    entry = next(pending[-1], None)
+                except OSError:
+                    entry = None
+                if entry is None:
+                    pending.pop()
+                    continue
+                name = entry["name"].casefold()
+                if name in _SEARCH_SKIP:
+                    continue
+                if query in name:
+                    matches.append(entry)
+                if entry["kind"] == "dir" and len(matches) < _SEARCH_LIMIT:
+                    parts = tuple(entry["path"].split("/"))
+                    pending.append(stack.enter_context(closing(self._windows_entries(parts))))
+        return matches
+
+    def _windows_tree(self, path: Path) -> Iterator[tuple[Path, os.stat_result]]:
+        """Validate descendants before yielding each directory in postorder."""
+        pending = [(path, False)]
+        while pending:
+            child, visited = pending.pop()
+            info = self._windows_file_stat(child)
+            if stat.S_ISDIR(info.st_mode) and not visited:
+                with _pin_windows_directory(child):
+                    if not os.path.samestat(info, self._windows_file_stat(child)):
+                        raise ValueError("Workspace path changed")
+                    pending.append((child, True))
+                    pending.extend((child / name, False) for name in os.listdir(child))
+            else:
+                yield child, info
 
     def _file_entry(self, fd: int, name: str, path: str) -> dict[str, Any] | None:
         if self._upgrade_path(self.repo / path):
@@ -1620,30 +1850,34 @@ class DesktopStudioService:
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
         except FileNotFoundError:
             return None
-        if stat.S_ISDIR(info.st_mode):
-            kind = "dir"
-        elif stat.S_ISREG(info.st_mode):
-            kind = "file"
-        else:
-            return None
-        return {"name": name, "path": path, "kind": kind,
-                "size": info.st_size, "mtime": info.st_mtime}
+        return self._entry_metadata(name, path, info)
 
     def list_files(self, rel_path: str = "", *, query: str = "") -> dict[str, Any]:
         parts = self._file_parts(rel_path, root=True)
         if not isinstance(query, str):
             raise TypeError("query must be a string")
         entries: list[dict[str, Any]] = []
-        with self._files_lock, self._workspace_directory(parts) as fd:
-            if query:
-                with self._workspace_directory(()) as root_fd:
-                    entries = self._search_files(root_fd, query.casefold())
+        with self._files_lock:
+            if os.name != "posix":
+                with _windows_files_access():
+                    if query:
+                        with self._windows_directory(parts) as directory:
+                            if not directory.is_dir():
+                                raise ValueError("Expected a workspace directory")
+                        entries = self._windows_search_files(query.casefold())
+                    else:
+                        entries = list(self._windows_entries(parts))
             else:
-                for name in os.listdir(fd):
-                    if not _protected_name(name, dotenv=True):
-                        entry = self._file_entry(fd, name, "/".join((*parts, name)))
-                        if entry is not None:
-                            entries.append(entry)
+                with self._workspace_directory(parts) as fd:
+                    if query:
+                        with self._workspace_directory(()) as root_fd:
+                            entries = self._search_files(root_fd, query.casefold())
+                    else:
+                        for name in os.listdir(fd):
+                            if not _protected_name(name, dotenv=True):
+                                entry = self._file_entry(fd, name, "/".join((*parts, name)))
+                                if entry is not None:
+                                    entries.append(entry)
         entries.sort(key=lambda entry: (entry["kind"] != "dir", entry["name"]))
         return _Redactor(self._secrets()).mapping({
             "path": "/".join(parts), "parent": "/".join(parts[:-1]) if parts else None,
@@ -1689,12 +1923,22 @@ class DesktopStudioService:
     def read_file(self, rel_path: str) -> dict[str, Any]:
         parts = self._file_parts(rel_path)
         name = parts[-1]
-        with self._files_lock, self._workspace_directory(parts[:-1]) as parent:
-            _workspace_stat(parent, name, allow_directory=False)
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with self._files_lock, ExitStack() as stack:
+            expected = None
+            if os.name != "posix":
+                stack.enter_context(_windows_files_access())
+                directory = stack.enter_context(self._windows_directory(parts[:-1]))
+                target = self._windows_path(directory / name)
+                expected = self._windows_file_stat(target, allow_directory=False)
+                fd = _open_without_symlinks(target, root=self.repo)
+            else:
+                parent = stack.enter_context(self._workspace_directory(parts[:-1]))
+                _workspace_stat(parent, name, allow_directory=False)
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
             with os.fdopen(fd, "rb") as source:
                 info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or (expected is not None and not os.path.samestat(expected, info))):
                     raise ValueError("Expected a regular workspace file without hard links")
                 if info.st_size > _FILE_LIMIT:
                     raise ValueError("File exceeds 512 KiB")
@@ -1725,23 +1969,20 @@ class DesktopStudioService:
         if len(raw) > _FILE_LIMIT:
             raise ValueError("Content exceeds 512 KiB")
         name = parts[-1]
-        with self._files_lock, self._workspace_directory(parts[:-1], create=True) as parent:
+        with self._files_lock, ExitStack() as stack:
             mode = 0o600
-            with suppress(FileNotFoundError):
-                mode = _workspace_stat(parent, name, allow_directory=False).st_mode & 0o777
-            temporary = f".harness-write-{uuid4().hex}"
-            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
-            try:
-                with os.fdopen(fd, "wb") as destination:
-                    destination.write(raw)
-                    destination.flush()
-                    os.fchmod(fd, mode)
-                    os.fsync(fd)
-                    info = os.fstat(fd)
-                os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
-            finally:
+            if os.name != "posix":
+                stack.enter_context(_windows_files_access())
+                directory = stack.enter_context(self._windows_directory(parts[:-1], create=True))
+                target = self._windows_path(directory / name)
                 with suppress(FileNotFoundError):
-                    os.unlink(temporary, dir_fd=parent)
+                    mode = self._windows_file_stat(target, allow_directory=False).st_mode & 0o777
+                info = _atomic_file_write(target, raw, mode=mode)
+            else:
+                parent = stack.enter_context(self._workspace_directory(parts[:-1], create=True))
+                with suppress(FileNotFoundError):
+                    mode = _workspace_stat(parent, name, allow_directory=False).st_mode & 0o777
+                info = _atomic_file_write(name, raw, mode=mode, parent_fd=parent)
         return _Redactor(self._secrets()).mapping({
             "path": "/".join(parts), "size": info.st_size, "mtime": info.st_mtime,
         }, redact_keys=False)
@@ -1749,7 +1990,9 @@ class DesktopStudioService:
     def create_directory(self, rel_path: str) -> dict[str, Any]:
         self._require_trusted_workspace()
         parts = self._file_parts(rel_path)
-        with self._files_lock, self._workspace_directory(parts, create=True):
+        access = (self._workspace_directory(parts, create=True) if os.name == "posix"
+                  else self._windows_directory(parts, create=True))
+        with self._files_lock, _windows_files_access(), access:
             pass
         return _Redactor(self._secrets()).mapping({"path": "/".join(parts)}, redact_keys=False)
 
@@ -1757,31 +2000,63 @@ class DesktopStudioService:
         self._require_trusted_workspace()
         source = self._file_parts(rel_path, include_parent=True)
         destination = self._file_parts(new_path)
-        with self._files_lock, self._workspace_directory(source[:-1]) as src_fd:
-            info = _workspace_stat(src_fd, source[-1])
-            if stat.S_ISDIR(info.st_mode):
-                for _ in _workspace_tree(src_fd, source[-1]):
-                    pass
-            with self._workspace_directory(destination[:-1]) as dst_fd:
-                _rename_exclusive(src_fd, source[-1], dst_fd, destination[-1])
+        with self._files_lock:
+            if os.name != "posix":
+                with (_windows_files_access(), self._windows_directory(source[:-1]) as src_parent,
+                      self._windows_directory(destination[:-1]) as dst_parent):
+                    src = self._windows_path(src_parent / source[-1], include_parent=True)
+                    dst = self._windows_path(dst_parent / destination[-1])
+                    info = self._windows_file_stat(src)
+                    if stat.S_ISDIR(info.st_mode):
+                        for _ in self._windows_tree(src):
+                            pass
+                    if not os.path.samestat(info, self._windows_file_stat(src)):
+                        raise ValueError("Workspace path changed")
+                    # Windows os.rename fails atomically if the destination exists.
+                    if os.path.lexists(dst):
+                        raise FileExistsError(dst)
+                    os.rename(src, dst)
+            else:
+                with self._workspace_directory(source[:-1]) as src_fd:
+                    info = _workspace_stat(src_fd, source[-1])
+                    if stat.S_ISDIR(info.st_mode):
+                        for _ in _workspace_tree(src_fd, source[-1]):
+                            pass
+                    with self._workspace_directory(destination[:-1]) as dst_fd:
+                        _rename_exclusive(src_fd, source[-1], dst_fd, destination[-1])
         return _Redactor(self._secrets()).mapping({"path": "/".join(destination)}, redact_keys=False)
 
     def delete_path(self, rel_path: str) -> dict[str, Any]:
         self._require_trusted_workspace()
         parts = self._file_parts(rel_path, include_parent=True)
         name = parts[-1]
-        with self._files_lock, self._workspace_directory(parts[:-1]) as fd:
-            if stat.S_ISDIR(_workspace_stat(fd, name).st_mode):
-                # Check the whole tree before starting a destructive operation.
-                for _ in _workspace_tree(fd, name):
-                    pass
-                for parent, child, is_dir in _workspace_tree(fd, name):
-                    if is_dir:
-                        os.rmdir(child, dir_fd=parent)
-                    else:
-                        os.unlink(child, dir_fd=parent)
+        with self._files_lock:
+            if os.name != "posix":
+                with _windows_files_access(), self._windows_directory(parts[:-1]) as directory:
+                    target = self._windows_path(directory / name, include_parent=True)
+                    # Check for protected descendants before the first removal.
+                    for child, previous in list(self._windows_tree(target)):
+                        with _pin_windows_directory(child.parent):
+                            info = self._windows_file_stat(child)
+                            if not os.path.samestat(previous, info):
+                                raise ValueError("Workspace path changed")
+                            if stat.S_ISDIR(info.st_mode):
+                                child.rmdir()
+                            else:
+                                child.unlink()
             else:
-                os.unlink(name, dir_fd=fd)
+                with self._workspace_directory(parts[:-1]) as fd:
+                    if stat.S_ISDIR(_workspace_stat(fd, name).st_mode):
+                        # Check the whole tree before starting a destructive operation.
+                        for _ in _workspace_tree(fd, name):
+                            pass
+                        for parent, child_name, is_dir in _workspace_tree(fd, name):
+                            if is_dir:
+                                os.rmdir(child_name, dir_fd=parent)
+                            else:
+                                os.unlink(child_name, dir_fd=parent)
+                    else:
+                        os.unlink(name, dir_fd=fd)
         return _Redactor(self._secrets()).mapping({"deleted": "/".join(parts)}, redact_keys=False)
 
     def terminal_status(self) -> dict[str, Any]:
@@ -1838,13 +2113,16 @@ class DesktopStudioService:
                     "TMPDIR": str(self.repo),
                 })
                 workdir = self.repo.joinpath(*directory)
+                shell_command = command
                 if require_approval:
                     self._approve_command(command, str(workdir), run.stop, disconnected=disconnected)
+                    if not classify_command_risk(command)[0] and (argv := _read_only_argv(command)):
+                        shell_command = shlex.join(argv)
                     started = time.monotonic()
                 with self._workspace_directory(directory):
                     try:
                         process = subprocess.Popen(
-                            _terminal_argv(self.repo, workdir, command), cwd=workdir, env=environment,
+                            _terminal_argv(self.repo, workdir, shell_command), cwd=workdir, env=environment,
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             start_new_session=True,
                         )
@@ -1923,6 +2201,8 @@ class DesktopStudioService:
     def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
         updates = _validate_settings(payload)
         with self._changed:
+            if updates.get("sandbox") or (payload.get("reset") and self._overrides.get("sandbox")):
+                self._require_trusted_workspace()
             overrides = {} if payload.get("reset") else deepcopy(self._overrides)
             if not payload.get("reset"):
                 for section, values in updates.items():
@@ -1987,9 +2267,9 @@ class DesktopStudioService:
             except HTTPError as exc:
                 body = b""
                 with suppress(OSError, HTTPException), exc:
-                    if exc.fp is not None and 400 <= exc.code < 500 and exc.code not in (401, 402, 403):
-                        body = exc.read(_PROBE_LIMIT)
-                result.set_result((exc.code, body, f"HTTP {exc.code}: {exc.reason}"))
+                    if exc.fp is not None and 400 <= exc.code < 500:
+                        body = exc.read(_PROBE_LIMIT + 1)
+                result.set_result((exc.code, body, f"HTTP {exc.code}"))
             except Exception as exc:  # noqa: BLE001 - return probe errors to the waiting handler.
                 result.set_exception(exc)
             finally:
@@ -2013,6 +2293,7 @@ class DesktopStudioService:
             config, _, _ = self._config()
             llm = config.llm
             base_url = _base_url(candidate.get("base_url", llm.base_url))
+            _validate_probe_host(urlsplit(base_url).hostname or "")
             probe_url = _normalized_base_url(base_url)
             if probe_url in self._credentials:
                 primary, secondary = self._credentials[probe_url]
@@ -2040,12 +2321,21 @@ class DesktopStudioService:
             if ok:
                 model_found = _model_found(body, model)
             else:
-                error_code = classify_error_code(status_code, f"{detail}\n{body[:_PROBE_LIMIT].decode(errors='replace')}")
+                message, provider_code = _probe_error(body) if 400 <= status_code < 500 else ("", "")
+                error_code = classify_error_code(status_code, f"{detail}\n{provider_code}\n{message}")
+                if message:
+                    safe_message = redact_diagnostic_text(redactor.text(message))
+                    detail += ": " + " ".join(safe_message.split())[:240]
         except SolveConflictError:
             raise
         except Exception as exc:  # noqa: BLE001 - surface probe failures as sanitized results.
             reason = exc.reason if isinstance(exc, URLError) else exc
-            detail = "Connection timed out" if isinstance(reason, TimeoutError) else str(reason)
+            if isinstance(reason, TimeoutError):
+                detail = "Connection timed out"
+            elif isinstance(reason, HTTPException):
+                detail = "Invalid HTTP response"
+            else:
+                detail = str(reason)
             error_code = classify_error_code(None, detail)
         self.record_diagnostic_stage("provider_probe", started, status_code, ok=ok, error_code=error_code)
         return {
@@ -2139,6 +2429,8 @@ class DesktopStudioService:
     ) -> dict[str, Any]:
         self._require_trusted_workspace()
         workspace = _local_repo(self.repo if repo is None else repo)
+        if workspace != self.repo:
+            raise ValueError("Solve repo must match the open workspace")
         if not isinstance(task, str) or not task.strip():
             raise ValueError("task must be nonempty")
         if explorer_mode not in (None, "preflight", "tool"):
@@ -2283,11 +2575,15 @@ class DesktopStudioService:
         def current_redactor() -> _Redactor:
             return job.redactor
 
-        def approve(command: str, cwd: str) -> None:
+        def approve(command: str, cwd: str, *, reason: str | None = None) -> None:
             self._approve_command(
-                command, cwd, job.stop, job=job, publish=record,
+                command, cwd, job.stop, job=job, publish=record, reason=reason,
                 disconnected=lambda: bool(job.event_streams) and all(closed() for closed in job.event_streams),
             )
+
+        def approve_tool(name: str, arguments: dict[str, Any]) -> None:
+            approve(f"{name} {json.dumps(arguments, ensure_ascii=False)}", str(job.repo),
+                    reason="External MCP tool may have side effects")
 
         def before_write() -> None:
             root = job.git_root
@@ -2349,7 +2645,8 @@ class DesktopStudioService:
                 stream.subscribe(record)
                 controller = AgentController(
                     _CancellableLLM(llm, budget, current_redactor, per_attempt=self._llm_factory is None), runtime,
-                    _CancellableTools(tools, job.stop, current_redactor, before_write),
+                    _CancellableTools(tools, job.stop, current_redactor, before_write,
+                                      approve_tool if cfg.require_command_approval else None),
                     event_stream=stream, config=cfg, explorer_mode=explorer_mode,
                 )
                 if verification is not None:
@@ -2634,6 +2931,8 @@ class DesktopStudioService:
     def pool_gc(self, *, dry_run: bool = True, max_age: int = 1800) -> dict[str, Any]:
         if type(dry_run) is not bool or type(max_age) is not int or max_age < 0:
             raise ValueError("dry_run must be a boolean and max_age a nonnegative integer")
+        if not dry_run:
+            self._require_trusted_workspace()
         report = ZombieReaper(**self._pool_options()).reap(max_age_seconds=max_age, dry_run=dry_run)
         return _Redactor(self._secrets()).mapping(report.to_dict())
 

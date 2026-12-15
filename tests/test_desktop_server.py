@@ -11,7 +11,7 @@ import sys
 import time
 import tomllib
 from contextlib import ExitStack, closing, contextmanager
-from http.client import HTTPConnection
+from http.client import BadStatusLine, HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
@@ -143,6 +143,8 @@ def assert_restricted_http(port):
         (FILES + "/rename", {"path": "number.py", "new_path": "renamed.py"}),
         (FILES + "/delete", {"path": "number.py"}),
         ("/api/studio/mcp/discover", {"config_path": "fixture-mcp.json"}),
+        ("/api/studio/pool/gc", {"dry_run": False}),
+        (SETTINGS, {"sandbox": {"docker_context": "synthetic-context"}}),
     ):
         assert api(port, route, "POST", body) == (403, {"error": RESTRICTED_ERROR})
     code, listing = api(port, FILES + "/list")
@@ -351,8 +353,9 @@ def test_trusted_git_probe_handles_errors_without_leaking_output(studio, monkeyp
 ])
 def test_post_framing(studio, monkeypatch, headers, body, code):
     monkeypatch.setattr(studio, "pool_gc", lambda **kwargs: {"dry_run": True})
-    with running(studio) as port:
-        assert raw_post(port, headers, body) == code
+    with running(studio, token=TOKEN) as port:
+        token_header = f"X-Harness-Token: {TOKEN}\r\n".encode()
+        assert raw_post(port, token_header + headers, body) == code
         assert raw_post(port, b"Transfer-Encoding: chunked\r\n", path="/dashboard") == 400
         assert raw_post(port, b"Content-Length: 0\r\n", path="/dashboard") == 405
 
@@ -1504,9 +1507,16 @@ def test_connection_probe_http_success_auth_and_redirect(studio):
             return 200, {}, b" " * (65_537)
         if path.startswith("/quota/"):
             return 429, {}, f'{{"code":"insufficient_quota","message":"{KEY}"}}'.encode()
+        if path.startswith("/html/"):
+            return 400, {}, b"<html>synthetic private response insufficient quota</html>"
+        if path.startswith("/json/"):
+            return 400, {}, json.dumps({"error": {
+                "message": f"synthetic error for {KEY}", "code": "fixture",
+            }}).encode()
         if authorization != f"Bearer {KEY}":
             return 401, {}, f"synthetic error {OTHER_KEY}".encode()
-        return 200, {}, b'{"data": [{"id": "configured-model"}]}'
+        body = b'{"data": [{"id": "configured-model"}]}'
+        return 200, {"Content-Length": str(len(body)), "Connection": "close"}, body
 
     def target(path, authorization):
         redirected.append((path, authorization))
@@ -1534,6 +1544,10 @@ def test_connection_probe_http_success_auth_and_redirect(studio):
         _, quota = api(port, PROBE, "POST", {"base_url": f"{origin}/quota"})
         assert not quota["ok"] and quota["status_code"] == 429
         assert quota["error_code"] == "provider_quota_exceeded" and KEY not in json.dumps(quota)
+        _, html = api(port, PROBE, "POST", {"base_url": f"{origin}/html"})
+        assert html["detail"] == "HTTP 400" and html["error_code"] is None
+        _, error = api(port, PROBE, "POST", {"base_url": f"{origin}/json"})
+        assert error["detail"] == "HTTP 400: synthetic error for [redacted]"
         _, result = api(port, PROBE, "POST", {"base_url": f"{origin}/redirect"})
         assert not result["ok"] and result["status_code"] == 302
         assert hits[-1] == ("/redirect/models", f"Bearer {KEY}")
@@ -1541,6 +1555,48 @@ def test_connection_probe_http_success_auth_and_redirect(studio):
         _, result = api(port, PROBE, "POST", {"base_url": f"{origin}/large"})
         assert result["ok"] and result["model_found"] is None
         assert api(port, SETTINGS)[1]["llm"]["base_url"] == f"{origin}/v1/"
+
+
+@pytest.mark.parametrize("host", ["169.254.0.1", "[fe80::1]", "0.0.0.0", "[::]", "[::ffff:169.254.0.1]"])
+def test_connection_probe_rejects_link_local_and_unspecified(workspace, host):
+    def unexpected_probe(*_args):
+        pytest.fail("Probe attempted to contact a blocked synthetic address")
+
+    with running(DesktopStudioService(workspace, probe_fn=unexpected_probe), token=TOKEN) as port:
+        code, result = api(port, PROBE, "POST", {"base_url": f"http://{host}/v1", "api_key": KEY})
+        assert code == 400 and "link-local or unspecified" in result["error"]
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "[::1]"])
+def test_connection_probe_preserves_loopback_without_credentials(workspace, host):
+    def probe(url, key, _timeout):
+        assert url == f"http://{host}/v1/models" and key == ""
+        return 200, b'{"data": [{"id": "synthetic-model"}]}'
+
+    service = DesktopStudioService(workspace, probe_fn=probe)
+    assert service.test_llm_connection({"base_url": f"http://{host}/v1"})["model_found"] is True
+
+
+def test_connection_probe_does_not_echo_a_malformed_http_response(workspace):
+    def probe(*_args):
+        raise BadStatusLine("<html>synthetic private response</html>")
+
+    result = DesktopStudioService(workspace, probe_fn=probe).test_llm_connection()
+    assert result["detail"] == "Invalid HTTP response" and result["ok"] is False
+
+
+def test_connection_probe_rejects_an_alias_resolving_to_link_local(studio, monkeypatch):
+    def resolve(host, port, *, type):
+        assert (host, port, type) == ("synthetic-metadata.invalid", 80, socket.SOCK_STREAM)
+        return [(socket.AF_INET, type, 0, "", ("169.254.0.1", port))]
+
+    def unexpected_connection(*_args):
+        pytest.fail("Probe attempted a socket connection to a blocked synthetic DNS answer")
+
+    monkeypatch.setattr(desktop_service.socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(desktop_service.socket, "socket", unexpected_connection)
+    result = studio.test_llm_connection({"base_url": "http://synthetic-metadata.invalid", "api_key": KEY})
+    assert result["status_code"] is None and "link-local or unspecified" in result["detail"]
 
 
 def test_connection_probe_timeout_and_redacted_exception(workspace, monkeypatch):
@@ -1691,6 +1747,9 @@ def test_key_rotation_refreshes_active_solve_redaction(workspace):
     ("GET", TERMINAL + "/status"),
     ("POST", TERMINAL + "/exec"),
     ("POST", TERMINAL + "/cancel"),
+    ("POST", START),
+    ("POST", "/api/studio/mcp/discover"),
+    ("POST", "/api/studio/pool/gc"),
 ])
 @pytest.mark.parametrize("configured", [True, False])
 def test_workbench_requires_token_and_loopback_host(studio, method, route, configured):
@@ -1701,6 +1760,51 @@ def test_workbench_requires_token_and_loopback_host(studio, method, route, confi
                        headers={"Host": "example.invalid"})[0] == 403
         if not configured:
             assert request(port, route, method, {}, token=TOKEN)[0] == 401
+
+
+def test_restricted_onboarding_can_save_provider_and_budgets(workspace, tmp_path, monkeypatch):
+    settings_path = tmp_path / "synthetic-settings.json"
+    trusted = DesktopStudioService(workspace, settings_path=settings_path)
+    trusted.update_settings({"sandbox": {"docker_context": "synthetic-trusted-context"}})
+    trusted.shutdown()
+    service = DesktopStudioService(workspace, settings_path=settings_path, restricted=True)
+    calls = []
+
+    def docker(command, **_kwargs):
+        calls.append(command)
+        assert command[1] == "ps"
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(desktop_service, "ZombieReaper", lambda **_kw: ZombieReaper(runner=docker))
+    with running(service, token=TOKEN) as port:
+        code, snapshot = api(port, SETTINGS, "POST", {
+            "llm": {"model": "synthetic-onboarding-model"},
+            "harness": {"daily_max_cost_usd": 1, "require_command_approval": True},
+        })
+        assert code == 200 and snapshot["llm"]["model"] == "synthetic-onboarding-model"
+        assert snapshot["harness"]["daily_max_cost_usd"] == 1
+        for change in ({"sandbox": {"docker_context": "synthetic-context"}}, {"reset": True}):
+            assert api(port, SETTINGS, "POST", change) == (403, {"error": RESTRICTED_ERROR})
+        assert api(port, SETTINGS)[1]["sandbox"]["docker_context"] == "synthetic-trusted-context"
+        route = "/api/studio/pool/gc"
+        assert api(port, route, "POST", {"dry_run": False}) == (403, {"error": RESTRICTED_ERROR})
+        assert not calls
+        assert api(port, route, "POST", {"dry_run": True})[1]["dry_run"] and len(calls) == 1
+    service.shutdown()
+
+
+def test_solve_rejects_another_workspace_before_git_or_provider_io(studio, tmp_path, monkeypatch):
+    other = tmp_path / "synthetic-untrusted"
+    other.mkdir()
+
+    def unexpected_git(*_args):
+        pytest.fail("Solve inspected Git in a different workspace")
+
+    monkeypatch.setattr(desktop_service, "_git_root", unexpected_git)
+    with running(studio, token=TOKEN) as port:
+        assert api(port, START, "POST", {"task": "synthetic task", "repo": str(other)}) == (
+            400, {"error": "Solve repo must match the open workspace"},
+        )
 
 
 def test_workspace_file_routes(studio, workspace, monkeypatch):
@@ -2089,7 +2193,16 @@ def test_terminal_cancellation_reaps_process_group(terminal_sandbox, workspace, 
 
 @pytest.mark.parametrize(("command", "dangerous"), [
     ("git status --short", False), ("git diff", False), ("git log -1", False),
-    ("cat number.py", False), ("pytest -q", False), ("ruff check src", False), ("mypy src", False),
+    ("cat number.py", False), ("ruff check src", False), ("rg synthetic src", False),
+    ("grep 'value [0-9]' number.py", False), ("rg --pretty synthetic src", False),
+    ("pytest -q", True), ("mypy src", True),
+    ("cat .env", True), ("grep . .env", True), ("cat ./.EnV.local", True), ("cat .git/config", True),
+    ("cat ~/.ssh/id_ed25519", True), ("cat /etc/passwd", True), ("cat synthetic/../number.py", True),
+    ("cat C:/synthetic/number.py", True), (r"cat C:\synthetic\number.py", True),
+    ("rg --pre=sh", True), ("rg --pre-glob=*.txt", True), ("rg --hostname-bin=synthetic", True),
+    ("grep -f.env number.py", True), ("grep --dereference-recur synthetic .", True),
+    ("git diff --ext-diff", True), ("git log --show-signature", True), ("git show HEAD:.env", True),
+    ("git diff --relative=/synthetic", True), ("ruff check -vo synthetic.txt", True),
     ("rm -rf scratch", True), ("git push", True), ("git reset --hard", True), ("git clean -fd", True),
     ("npm install fixture", True), ("pip uninstall fixture", True), ("curl https://example.invalid", True),
     ("wget https://example.invalid", True), ("sudo true", True), ("chmod 700 fixture", True),
@@ -2100,6 +2213,76 @@ def test_command_approval_classification(command, dangerous):
     result, reason = desktop_service.classify_command_risk(command)
     assert result is dangerous
     assert bool(reason) is dangerous
+
+
+@pytest.mark.parametrize(("command", "binary", "options"), [
+    ("git diff --stat", "git", ["core.fsmonitor=false", "--no-ext-diff", "--no-textconv", "--stat"]),
+    ("rg synthetic number.py", "rg", ["--no-config", "synthetic", "number.py"]),
+])
+def test_solve_auto_approved_tools_skip_external_helpers(workspace, monkeypatch, command, binary, options):
+    calls = []
+    popen = subprocess.Popen
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return popen([sys.executable, "-c", "print('synthetic output')"], **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", run)
+    runtime = desktop_service._SolveWorkspaceRuntime(
+        workspace, desktop_service.SandboxConfig(), Lock(), None, approve=lambda *_args: None,
+    )
+    assert runtime.run_command(command).stdout.strip() == "synthetic output"
+    assert calls[0][0] == binary and all(option in calls[0] for option in options)
+
+
+def test_solve_mcp_tool_calls_require_single_use_approval(workspace, monkeypatch):
+    name = "mcp__synthetic__write"
+    executed = []
+    build_registry = desktop_service.build_default_tool_registry
+
+    def build(*args, **kwargs):
+        registry = build_registry(*args, **kwargs)
+
+        def invoke(value):
+            executed.append(value)
+            return Observation(name, "ok", "Synthetic tool executed")
+
+        registry.register(ToolSpec(name, "Synthetic external tool", {"type": "object"}, invoke))
+        return registry
+
+    monkeypatch.setattr(desktop_service, "build_default_tool_registry", build)
+    monkeypatch.setenv("LLM_API_KEY", KEY)
+    replies = [
+        LLMResponse(tool_calls=[ToolCallRequest("denied", name, {"value": KEY})]),
+        LLMResponse(tool_calls=[ToolCallRequest("allowed", name, {"value": "synthetic-approved"})]),
+        LLMResponse(tool_calls=[ToolCallRequest("finish", "finish", {"summary": "Synthetic complete"})]),
+    ]
+    service = DesktopStudioService(workspace, llm_factory=lambda _: MockLLMClient(replies), approval_timeout=5)
+    service.update_settings({"harness": {"require_command_approval": True}})
+    with running(service, token=TOKEN) as port:
+        code, job = api(port, START, "POST", {"task": "Exercise synthetic MCP approval"})
+        assert code == 202
+        decisions = []
+        with connection(port) as client:
+            client.request("GET", f"{JOB_PATH}/{job['job_id']}/events", headers={"X-Harness-Token": TOKEN})
+            stream = client.getresponse()
+            while (packet := sse_packet(stream)) is not None:
+                if packet[0] == "event: done":
+                    assert sse_data(packet)["status"] == "finished"
+                    break
+                if not packet[0].startswith("id: "):
+                    continue
+                event = sse_data(packet)
+                if event["event_type"] == "approval_required":
+                    detail = event["payload"]
+                    assert detail["command"].startswith(name) and KEY not in detail["command"]
+                    assert "External MCP tool" in detail["reason"] and executed == []
+                    decision = "allow_once" if decisions else "deny"
+                    assert api(port, f"{APPROVALS}/{detail['id']}/decision", "POST", {"decision": decision})[0] == 200
+                    decisions.append(decision)
+        assert decisions == ["deny", "allow_once"]
+    assert executed == ["synthetic-approved"]
+    service.shutdown()
 
 
 def test_solve_approvals_are_scoped_single_use_and_visible_on_sse(workspace, tmp_path, monkeypatch):

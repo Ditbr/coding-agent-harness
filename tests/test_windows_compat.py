@@ -178,3 +178,108 @@ def test_windows_terminal_argv_rejects_even_when_a_shell_is_available(windows, t
     with pytest.raises(ValueError, match="Terminal workspace sandbox is unavailable"):
         service._terminal_argv(tmp_path, tmp_path, "echo fixture")
     which.assert_not_called()
+
+
+def test_windows_studio_files_list_search_read_write_mkdir_rename_and_delete(windows, tmp_path, monkeypatch):
+    studio = service.DesktopStudioService(tmp_path, load_workspace_dotenv=False)
+    try:
+        assert studio.create_directory("synthetic/nested") == {"path": "synthetic/nested"}
+        assert studio.create_directory("synthetic/nested") == {"path": "synthetic/nested"}
+        path = "synthetic/nested/synthetic.txt"
+        assert studio.write_file(path, "synthetic 演示\n")["size"] == len("synthetic 演示\n".encode())
+        assert studio.read_file(path)["content"] == "synthetic 演示\n"
+        assert studio.write_file(path, "synthetic replaced\n")["size"] == 19
+        listing = studio.list_files("synthetic/nested")
+        assert listing["parent"] == "synthetic"
+        assert [entry["path"] for entry in listing["entries"]] == [path]
+        matches = studio.list_files("synthetic/nested", query="SYNTHETIC.TXT")
+        assert [entry["path"] for entry in matches["entries"]] == [path]
+        dest = "synthetic/renamed.txt"
+        studio.write_file(dest, "synthetic existing")
+        with pytest.raises(ValueError, match="already exists"):
+            studio.rename_path(path, dest)
+        assert studio.read_file(dest)["content"] == "synthetic existing"
+        assert studio.delete_path(dest) == {"deleted": dest}
+        assert studio.rename_path(path, dest) == {"path": dest}
+        assert studio.read_file(dest)["content"] == "synthetic replaced\n"
+        assert not (tmp_path / path).exists()
+
+        with monkeypatch.context() as patch:
+            def fail_replace(*_args, **_kwargs):
+                raise OSError("synthetic replace failure")
+
+            patch.setattr(windows, "replace", fail_replace)
+            with pytest.raises(ValueError, match="Unable to access"):
+                studio.write_file(dest, "synthetic partial update")
+        assert studio.read_file(dest)["content"] == "synthetic replaced\n"
+        assert not list(tmp_path.rglob(".harness-write-*"))
+        assert studio.delete_path("synthetic") == {"deleted": "synthetic"}
+        assert studio.list_files()["entries"] == []
+    finally:
+        studio.shutdown()
+
+
+@pytest.mark.parametrize("junction", [True, False])
+def test_windows_studio_files_reject_reparse_points_and_protected_descendants(windows, tmp_path, monkeypatch, junction):
+    root = tmp_path / "synthetic-workspace"
+    root.mkdir()
+    studio = service.DesktopStudioService(root, load_workspace_dotenv=False, settings_path=root / "settings.json")
+    subdir = root / "synthetic-tree"
+    reparse = subdir / "synthetic-reparse"
+    reparse.mkdir(parents=True)
+    untouched = reparse / "synthetic-inside.txt"
+    untouched.write_text("synthetic content", encoding="utf-8")
+    regular = subdir / "synthetic.txt"
+    regular.write_text("synthetic regular", encoding="utf-8")
+    private = subdir / ".EnV.synthetic"
+    private.write_text("synthetic private fixture", encoding="utf-8")
+    upgrade = root / "upgrade-backups"
+    upgrade.mkdir()
+    hardlink = root / "synthetic-hardlink.txt"
+    hardlink.hardlink_to(untouched)
+    if junction:
+        windows.path.isjunction = lambda path: path == reparse
+    else:
+        windows.path.isjunction = lambda _path: False
+        original_lstat = type(reparse).lstat
+
+        def tagged_lstat(path, *args, **kwargs):
+            if path == reparse:
+                return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            return original_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(type(reparse), "lstat", tagged_lstat)
+    try:
+        names = {entry["name"] for entry in studio.list_files()["entries"]}
+        assert "synthetic-tree" in names and not {hardlink.name, upgrade.name} & names
+        entries = studio.list_files(query="synthetic")["entries"]
+        assert {entry["path"] for entry in entries} == {"synthetic-tree", "synthetic-tree/synthetic.txt"}
+        over_limit = root / "synthetic-oversized.txt"
+        with over_limit.open("wb") as output:
+            output.truncate(512 * 1024 + 1)
+        with pytest.raises(ValueError, match="512 KiB"):
+            studio.read_file(over_limit.name)
+        with pytest.raises(ValueError, match="512 KiB"):
+            studio.write_file("synthetic-oversized-write.txt", "x" * (512 * 1024 + 1))
+        for path in (untouched.relative_to(root).as_posix(), hardlink.name, private.relative_to(root).as_posix(),
+                     "upgrade-backups/synthetic.txt", "synthetic-tree/.EnV.synthetic.", "synthetic.txt:stream", "NUL"):
+            with pytest.raises(ValueError):
+                studio.read_file(path)
+            with pytest.raises(ValueError):
+                studio.write_file(path, "synthetic blocked write")
+        for action in (
+            lambda: studio.list_files(reparse.relative_to(root).as_posix()),
+            lambda: studio.create_directory("synthetic-tree/synthetic-reparse/new"),
+            lambda: studio.create_directory("synthetic-tree/.env/new"),
+            lambda: studio.rename_path("synthetic-tree", "synthetic-moved"),
+            lambda: studio.rename_path("synthetic-tree/synthetic.txt", ".env"),
+            lambda: studio.delete_path("synthetic-tree"),
+            lambda: studio.delete_path(hardlink.name),
+        ):
+            with pytest.raises(ValueError):
+                action()
+        assert untouched.read_text(encoding="utf-8") == "synthetic content"
+        assert regular.read_text(encoding="utf-8") == "synthetic regular"
+        assert private.exists()
+    finally:
+        studio.shutdown()

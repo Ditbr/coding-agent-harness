@@ -19,7 +19,10 @@ from .log_parser import _bounded_excerpt
 _GIT_QUOTED_PATH = r'"(?:[^"\\]|\\(?:[abfnrtv"\\]|[0-7]{3}))*"'
 _DIFF_HEADER = re.compile(rf"^diff --git ({_GIT_QUOTED_PATH}|a/.*?) ({_GIT_QUOTED_PATH}|b/.+)$")
 _HUNK_HEADER = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@(?: .*)?$")
-_FILE_MODE = re.compile(r"^(old mode|new mode|new file mode|deleted file mode) [0-7]{6}$")
+_FILE_MODE = re.compile(r"^(old mode|new mode|new file mode|deleted file mode) (100644|100755)$")
+_INDEX = re.compile(r"^index [0-9a-f]+\.\.[0-9a-f]+(?: ([0-7]{6}))?$")
+_FORBIDDEN_MODE = re.compile(r"^(?:old mode|new mode|new file mode|deleted file mode) (120000|160000)$")
+_NONREGULAR_MODES = {"120000": "symbolic link", "160000": "submodule"}
 _TEST_DEF = re.compile(r"^\s*(?:async\s+)?def\s+(test_\w+)\s*\(")
 _SKIP_MARKER = re.compile(
     r"\bpytest\s*\.\s*mark\s*\.\s*(?:skip|skipif|xfail)\b"
@@ -36,6 +39,7 @@ class PatchPolicy:
     forbidden_prefixes: tuple[str, ...] = (".github/workflows/", ".github/actions/")
     forbidden_filenames: tuple[str, ...] = (
         ".env", ".env.local", ".env.production", "id_rsa", "id_ed25519",
+        ".gitattributes", ".gitmodules", ".pre-commit-config.yaml",
     )
     allow_test_deletions: bool = False
     allow_skip_markers: bool = False
@@ -140,13 +144,21 @@ def _parse_patch(patch: str, violations: list[str]) -> list[_FileDiff]:
                 current.rename_to = _diff_path(line.split(" ", 2)[2])
             elif current and current.git_paths and (mode := _FILE_MODE.fullmatch(line)):
                 current.modes.add(mode[1])
+            elif current and current.git_paths and (mode := _FORBIDDEN_MODE.fullmatch(line)):
+                violations.append(f"Forbidden file mode {mode[1]} ({_NONREGULAR_MODES[mode[1]]})")
+            elif current and current.git_paths and (index := _INDEX.fullmatch(line)):
+                file_mode = index[1]
+                if file_mode in _NONREGULAR_MODES:
+                    violations.append(f"Forbidden file mode {file_mode} ({_NONREGULAR_MODES[file_mode]})")
+                elif file_mode not in (None, "100644", "100755"):
+                    malformed = True
             elif current and current.old_path is not None and current.new_path is not None and (
                 hunk := _HUNK_HEADER.fullmatch(line)
             ):
                 remaining = (int(hunk[1] or 1), int(hunk[2] or 1))
             elif line and not (
                 current and current.git_paths and line.startswith((
-                    "index ", "similarity index ", "dissimilarity index ",
+                    "similarity index ", "dissimilarity index ",
                 ))
             ):
                 malformed = True
@@ -197,6 +209,8 @@ def validate_ci_patch(patch: str, policy: PatchPolicy | None = None) -> PatchVal
         return PatchValidationResult(False, [], patch_bytes, violations)
 
     sections = _parse_patch(patch, violations)
+    forbidden_prefixes = tuple(prefix.casefold() for prefix in policy.forbidden_prefixes)
+    forbidden_filenames = {name.casefold() for name in policy.forbidden_filenames}
     paths = list(dict.fromkeys(path for section in sections for path in section.paths()))
     files: list[str] = []
     for path in paths:
@@ -215,10 +229,11 @@ def validate_ci_patch(patch: str, policy: PatchPolicy | None = None) -> PatchVal
             files.append(path)
             continue
         files.append(normalized)
+        folded = normalized.casefold()
         if (
-            normalized.startswith(policy.forbidden_prefixes)
-            or normalized in policy.forbidden_filenames
-            or normalized.split("/")[-1] in policy.forbidden_filenames
+            folded.startswith(forbidden_prefixes)
+            or folded in forbidden_filenames
+            or folded.rsplit("/", 1)[-1] in forbidden_filenames
         ):
             violations.append(f"Forbidden patch path: {normalized}")
 

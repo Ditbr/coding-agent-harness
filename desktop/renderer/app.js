@@ -47,6 +47,55 @@ function renderRestrictedNotices() {
   }
 }
 
+let trustBusy = false;
+let trustFailed = false;
+
+function renderRestrictedBanner() {
+  const banner = byId("restricted-banner");
+  const visible = Boolean(session?.activeWorkspaceId) && restrictedWorkspace() && !activeBackendStatus();
+  banner.hidden = !visible;
+  banner.dataset.tone = "info";
+  if (!visible) trustFailed = false;
+  byId("restricted-banner-title").textContent = t("workspaceRestricted");
+  byId("restricted-banner-text").textContent = t("restrictedBannerText");
+  const failure = byId("restricted-banner-error");
+  failure.hidden = !trustFailed;
+  failure.textContent = trustFailed ? t("trustWorkspaceFailed") : "";
+  const button = byId("trust-workspace");
+  button.disabled = trustBusy;
+  button.textContent = t(trustBusy ? "trustWorkspaceConfirming" : "trustWorkspace");
+}
+
+async function trustWorkspace() {
+  const id = session?.activeWorkspaceId;
+  if (!id || trustBusy || !desktop?.trustWorkspace || !restrictedWorkspace()) return;
+  trustBusy = true;
+  trustFailed = false;
+  renderRestrictedBanner();
+  try {
+    applySession(await desktop.trustWorkspace(id));
+  } catch {
+    trustFailed = true;
+  } finally {
+    trustBusy = false;
+    renderRestrictedBanner();
+  }
+}
+
+function renderRestrictedSettings() {
+  const restricted = restrictedWorkspace();
+  for (const { section, input } of settingsInputs.values()) {
+    if (section === "sandbox") input.disabled = restricted;
+  }
+}
+
+function renderTerminalWindowsNotice() {
+  const unsupported = session?.platform === "win32";
+  const notice = byId("terminal-windows-notice");
+  notice.hidden = !unsupported;
+  notice.textContent = unsupported ? t("terminalWindowsNotice") : "";
+}
+
 function createWorkspaceState() {
   return {
     requests: new AbortController(),
@@ -2333,7 +2382,7 @@ function editViewControls() {
   byId("discover").disabled = !ready || discoveryBusy || restrictedWorkspace();
   byId("refresh-pool").disabled = !ready || poolBusy;
   byId("preview-gc").disabled = !ready || gcBusy;
-  byId("execute-gc").disabled = !ready || gcBusy;
+  byId("execute-gc").disabled = !ready || gcBusy || restrictedWorkspace();
 }
 
 function renderDiscovery() {
@@ -2477,6 +2526,7 @@ async function collectGarbage(event) {
   event.preventDefault();
   if (!session?.token || gcBusy) return;
   const dryRun = event.submitter?.value !== "execute";
+  if (!dryRun && restrictedWorkspace()) return;
   if (!dryRun && !window.confirm(t("gcExecuteConfirm"))) return;
   const signal = workspaceRequests.signal;
   gcBusy = true;
@@ -2742,6 +2792,10 @@ function applySession(next) {
   } else renderWorkspace();
   renderGitState();
   renderRecoveryBanner();
+  renderRestrictedBanner();
+  renderRestrictedSettings();
+  renderTerminalWindowsNotice();
+  editViewControls();
   renderVersion();
   refreshAllJobs(changed ? workspace : undefined);
 }
@@ -2888,19 +2942,13 @@ let sentBrowserBounds = "";
 let browserAddressDirty = false;
 
 function renderWorkbenchCapabilities() {
-  const unsupported = session?.platform === "win32";
-  for (const id of ["file-search", "file-refresh", "file-copy"]) {
-    byId(id).disabled = unsupported;
-  }
-  for (const id of ["file-breadcrumbs", "file-list"]) byId(id).inert = unsupported;
   setFileBusy(fileBusy);
   renderTerminalControls();
+  renderTerminalWindowsNotice();
   renderRestrictedNotices();
+  renderRestrictedBanner();
+  renderRestrictedSettings();
   renderRollback();
-  for (const id of ["file-message", "terminal-message"]) {
-    if (unsupported) message(id, "posixWorkbenchOnly");
-    else if (messages.get(id)?.key === "posixWorkbenchOnly") message(id);
-  }
 }
 
 function showSidePanel(tab) {
@@ -3014,7 +3062,6 @@ function renderFiles() {
 }
 
 async function refreshFiles({ clearMessage = true } = {}) {
-  if (session?.platform === "win32") return;
   clearTimeout(fileSearchTimer);
   const request = ++fileListRequest;
   const query = byId("file-search").value.trim();
@@ -3041,7 +3088,7 @@ async function refreshFiles({ clearMessage = true } = {}) {
 }
 
 function openDirectory(path) {
-  if (fileBusy || session?.platform === "win32") return;
+  if (fileBusy) return;
   fileDirectory = path;
   fileEntries = [];
   renderFiles();
@@ -3061,7 +3108,7 @@ function renderFileAction() {
 }
 
 function startFileAction(action, entry) {
-  if (fileBusy || session?.platform === "win32" || restrictedWorkspace()) return;
+  if (fileBusy || restrictedWorkspace()) return;
   fileAction = { action, entry };
   const field = byId("file-action-name");
   byId("file-action").hidden = false;
@@ -3093,7 +3140,7 @@ function validFilename(name) {
 
 async function submitFileAction(event) {
   event.preventDefault();
-  if (!fileAction || fileBusy || session?.platform === "win32" || restrictedWorkspace()) return;
+  if (!fileAction || fileBusy || restrictedWorkspace()) return;
   const { action, entry } = fileAction;
   const name = byId("file-action-name").value;
   if (action !== "delete" && !validFilename(name)) {
@@ -3159,7 +3206,7 @@ async function submitFileAction(event) {
 function setFileBusy(busy) {
   fileBusy = busy;
   for (const id of ["file-new", "folder-new", "file-action-name", "file-action-submit", "file-action-cancel", "file-edit", "file-save", "file-editor"]) {
-    byId(id).disabled = busy || session?.platform === "win32" || restrictedWorkspace();
+    byId(id).disabled = busy || restrictedWorkspace();
   }
   updateControls();
 }
@@ -3204,7 +3251,6 @@ function renderFileViewer() {
 }
 
 async function openFile(path) {
-  if (session?.platform === "win32") return;
   if (editingFile && currentFile?.path === path) return;
   if (editingFile) {
     message("file-message", "fileFinishEdit", { error: true });
@@ -3229,7 +3275,7 @@ async function openFile(path) {
 }
 
 function toggleFileEditor() {
-  if (!currentFile || unavailableFile(currentFile) || fileBusy || session?.platform === "win32" || restrictedWorkspace()) return;
+  if (!currentFile || unavailableFile(currentFile) || fileBusy || restrictedWorkspace()) return;
   editingFile = !editingFile;
   ++fileReadRequest;
   const editor = byId("file-editor");
@@ -3240,7 +3286,7 @@ function toggleFileEditor() {
 }
 
 async function saveFile() {
-  if (!editingFile || fileBusy || !currentFile || session?.platform === "win32" || restrictedWorkspace()) return;
+  if (!editingFile || fileBusy || !currentFile || restrictedWorkspace()) return;
   const file = currentFile;
   const signal = workspaceRequests.signal;
   let content = byId("file-editor").value;
@@ -3676,6 +3722,10 @@ function changeLanguage(lang) {
   renderFiles();
   if (!renderedPatch) setPatch("", true);
   renderRestrictedNotices();
+  renderRestrictedBanner();
+  renderRestrictedSettings();
+  renderTerminalWindowsNotice();
+  editViewControls();
   renderGitState();
   renderBrowserState();
   byId("lang-zh").setAttribute("aria-pressed", String(getLang() === "zh-CN"));
@@ -3728,6 +3778,7 @@ byId("lang-en").addEventListener("click", () => changeLanguage("en"));
 byId("gateway").addEventListener("click", () => selectTab(byId("tab-settings"), true));
 byId("choose-workspace").addEventListener("click", changeWorkspace);
 byId("git-banner-recheck").addEventListener("click", () => { void recheckGit(); });
+byId("trust-workspace").addEventListener("click", () => { void trustWorkspace(); });
 byId("new-thread").addEventListener("click", newThread);
 byId("copy-patch").addEventListener("click", async () => {
   try {

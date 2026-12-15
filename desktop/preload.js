@@ -9,6 +9,7 @@ if (process.isMainFrame && location.href === "harness-studio://workbench/index.h
     pickFile: () => ipcRenderer.invoke("harness:pick-file"),
     copyText: text => ipcRenderer.invoke("harness:copy-text", text),
     setWorkspace: directory => ipcRenderer.invoke("harness:set-workspace", directory),
+    trustWorkspace: workspaceId => ipcRenderer.invoke("harness:trust-workspace", workspaceId),
     selectWorkspace: workspaceId => ipcRenderer.invoke("harness:select-workspace", workspaceId),
     closeWorkspace: workspaceId => ipcRenderer.invoke("harness:close-workspace", workspaceId),
     restartWorkspace: workspaceId => ipcRenderer.invoke("harness:restart-workspace", workspaceId),

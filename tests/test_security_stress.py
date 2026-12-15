@@ -20,7 +20,7 @@ import pytest
 from harness.config import SandboxConfig
 from harness.runtime.base import CommandResult
 from harness.runtime.docker import DockerSandboxRuntime
-from harness.runtime.local import LocalWorkspaceRuntime
+from harness.runtime.local import MAX_READ_BYTES, LocalWorkspaceRuntime
 
 AUDIT_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "run_security_stress.py"
 
@@ -124,6 +124,59 @@ def test_docker_workspace_rejects_parent_traversal(runtime, boundary_tree):
     with pytest.raises(PermissionError):
         runtime.write_file("external-dir/../workspace/nested/report.txt", "blocked")
     assert (root / "nested" / "report.txt").read_text(encoding="utf-8") == "inside_marker\n"
+
+
+def test_local_hard_link_read_denied_and_write_replaces_only_workspace_entry(tmp_path):
+    workspace = tmp_path / "synthetic-workspace"
+    workspace.mkdir()
+    external = tmp_path / "synthetic-external.txt"
+    external.write_text("synthetic original", encoding="utf-8")
+    external.chmod(0o640)
+    linked = workspace / "synthetic-link.txt"
+    linked.hardlink_to(external)
+    runtime = LocalWorkspaceRuntime(workspace)
+    with pytest.raises(PermissionError, match="hard links"):
+        runtime.read_file(linked.name)
+    assert runtime.search("original", ".", "*.txt", 10) == (0, {}, {})
+    runtime.write_file(linked.name, "synthetic update")
+    assert runtime.read_file(linked.name) == "synthetic update"
+    assert external.read_text(encoding="utf-8") == "synthetic original"
+    if os.name == "posix":
+        assert linked.stat().st_mode & 0o777 == 0o640
+    assert not os.path.samefile(linked, external)
+
+
+def test_local_file_size_limit_and_search_skip(tmp_path):
+    large = tmp_path / "synthetic-large.txt"
+    with large.open("wb") as output:
+        output.truncate(MAX_READ_BYTES + 1)
+    (tmp_path / "synthetic-small.txt").write_text("synthetic marker", encoding="utf-8")
+    runtime = LocalWorkspaceRuntime(tmp_path)
+    with pytest.raises(ValueError, match="10 MiB"):
+        runtime.read_file(large.name)
+    assert runtime.search("marker", ".", "*.txt", 10)[0:2] == (1, {"synthetic-small.txt": 1})
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink race fixture")
+def test_local_read_rejects_symlink_substituted_after_resolution(tmp_path, monkeypatch):
+    workspace = tmp_path / "synthetic-workspace"
+    workspace.mkdir()
+    external = tmp_path / "synthetic-external.txt"
+    external.write_text("synthetic external", encoding="utf-8")
+    target = workspace / "synthetic.txt"
+    target.write_text("synthetic initial", encoding="utf-8")
+    runtime = LocalWorkspaceRuntime(workspace)
+    resolve = runtime._resolve_safe
+
+    def replace_after_resolving(path):
+        candidate = resolve(path)
+        candidate.unlink()
+        candidate.symlink_to(external)
+        return candidate
+
+    monkeypatch.setattr(runtime, "_resolve_safe", replace_after_resolving)
+    with pytest.raises(OSError):
+        runtime.read_file(target.name)
 
 
 def test_local_timeout_kills_background_process_group(tmp_path):

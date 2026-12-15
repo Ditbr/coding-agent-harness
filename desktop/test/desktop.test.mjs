@@ -170,7 +170,7 @@ test("renderer uses a restrictive CSP and the preload exposes only approved IPC"
   const exposed = [...preload.matchAll(/ipcRenderer\.invoke\("(harness:[\w-]+)"/g)].map(match => match[1]);
   assert.deepEqual(exposed, [
     "harness:get-session", "harness:pick-directory", "harness:pick-file",
-    "harness:copy-text", "harness:set-workspace", "harness:select-workspace", "harness:close-workspace",
+    "harness:copy-text", "harness:set-workspace", "harness:trust-workspace", "harness:select-workspace", "harness:close-workspace",
     "harness:restart-workspace", "harness:get-update-state", "harness:check-updates", "harness:set-update-channel",
     "harness:install-update", "harness:preview-diagnostics", "harness:export-diagnostics",
     "harness:get-credentials-status", "harness:save-credentials", "harness:clear-credentials", "harness:browser",
@@ -406,6 +406,10 @@ test("Solve controls and Dashboard preferences sync offline", async t => {
   };
   const frame = byId("dashboard-frame");
   frame.contentWindow = { postMessage: (data, origin) => posts.push({ ...data, origin }) };
+  frame.removeAttribute = name => {
+    if (name === "src") frame.src = "";
+    frame.attributes.delete(name);
+  };
   byId("browser-viewport").getBoundingClientRect = () => ({ x: 610, y: 168, width: 480, height: 520 });
   const themeKey = "harness.desktop.theme";
   const storage = new Map();
@@ -452,6 +456,7 @@ test("Solve controls and Dashboard preferences sync offline", async t => {
       updateGateway = renderPool = renderGc =
       scheduleSnapshot = followThread = () => {};
     if (!exerciseSettings) loadSettings = async () => {};
+    for (const [id] of settingsGroups) byId(id).replaceChildren();
     buildSettings();
     for (const id of ["repomap", "verification", "compaction", "loop-guard", "solve-strict"]) byId(id).type = "checkbox";
     byId("solve-form").reset = () => {
@@ -739,6 +744,15 @@ test("Solve controls and Dashboard preferences sync offline", async t => {
     return id => ({ ...workspaces.find(entry => entry.id === id), activeWorkspaceId: id, platform: "linux", workspaces });
   }
 
+  function restrictedSnapshot(status = "running") {
+    const snapshot = workspaceFixture("alpha")("alpha");
+    const entry = {
+      ...snapshot.workspaces[0], status, trustWorkspace: false,
+      ...(status === "running" ? {} : { token: null, apiBaseUrl: null }),
+    };
+    return { ...snapshot, ...entry, workspaces: [entry] };
+  }
+
   await t.test("restricted mode retains reads, Diff, Dashboard and preview while blocking mutations", async () => {
     const requests = [];
     const browserActions = [];
@@ -804,6 +818,100 @@ test("Solve controls and Dashboard preferences sync offline", async t => {
     assert.equal(new URL(frame.src).pathname, "/dashboard");
     fixture.changeLanguage("en");
     assert.match(byId("file-message-restricted").textContent, /read-only/);
+  });
+
+  await t.test("restricted mode gates cleanup and sandbox settings and yields to backend recovery", async () => {
+    const vm = openWindow({ fetch: async () => ({ ok: true, json: async () => ({ jobs: [] }) }) });
+    vm.applySession(restrictedSnapshot());
+    const banner = byId("restricted-banner");
+    assert.equal(banner.hidden, false);
+    const assertSettingsDisabled = (id, disabled) => {
+      const inputs = byId(id).children.flatMap(label =>
+        label.children.filter(child => child.tag === "input" || child.tag === "select"));
+      assert.ok(inputs.length > 0, id);
+      for (const input of inputs) assert.equal(input.disabled, disabled, input.id);
+    };
+    assert.equal(byId("execute-gc").disabled, true);
+    assert.equal(byId("preview-gc").disabled, false);
+    assertSettingsDisabled("sandbox-fields", true);
+    for (const id of ["gateway-fields", "budget-fields", "harness-fields"]) assertSettingsDisabled(id, false);
+
+    for (const lang of ["zh-CN", "en", "zh-CN"]) {
+      vm.changeLanguage(lang);
+      const translations = i18n.dictionaries[lang];
+      assert.equal(banner.hidden, false);
+      assert.equal(byId("restricted-banner-title").textContent, translations.workspaceRestricted);
+      assert.equal(byId("restricted-banner-text").textContent, translations.restrictedBannerText);
+      assert.equal(byId("trust-workspace").textContent, translations.trustWorkspace);
+    }
+
+    for (const status of ["recovering", "crashed"]) {
+      vm.applySession(restrictedSnapshot(status));
+      assert.equal(banner.hidden, true, status);
+      assert.equal(byId("recovery-banner").hidden, false, status);
+      vm.applySession(restrictedSnapshot());
+      assert.equal(banner.hidden, false, status);
+      assert.equal(byId("recovery-banner").hidden, true, status);
+    }
+    await delay(0);
+  });
+
+  await t.test("trust upgrade sanitizes failures, prevents duplicate confirmation and keeps the Solve draft", async () => {
+    const requests = [];
+    const vm = openWindow({
+      fetch: async () => ({ ok: true, json: async () => ({ jobs: [] }) }),
+      window: { ...context.window, harnessDesktop: {
+        trustWorkspace(id) {
+          const request = Promise.withResolvers();
+          requests.push({ id, ...request });
+          return request.promise;
+        },
+      } },
+    });
+    const restricted = restrictedSnapshot();
+    vm.applySession(restricted);
+    vm.changeLanguage("en");
+    const draft = { task: "Fixture trust upgrade draft", "max-steps": "11" };
+    for (const [id, value] of Object.entries(draft)) byId(id).value = value;
+    const assertDraft = () => {
+      for (const [id, value] of Object.entries(draft)) assert.equal(byId(id).value, value, id);
+    };
+    const banner = byId("restricted-banner");
+    const button = byId("trust-workspace");
+    const failure = byId("restricted-banner-error");
+    assert.equal(banner.hidden, false);
+    assert.equal(button.disabled, false);
+    assert.equal(failure.hidden, true);
+
+    click("trust-workspace");
+    assert.equal(button.disabled, true);
+    assert.equal(button.textContent, i18n.t("trustWorkspaceConfirming"));
+    click("trust-workspace");
+    assert.deepEqual(requests.map(({ id }) => id), [restricted.activeWorkspaceId]);
+    const privateDetail = "synthetic private backend detail";
+    requests[0].reject(new Error(privateDetail));
+    await delay(0);
+    assert.equal(banner.hidden, false);
+    assert.equal(button.disabled, false);
+    assert.equal(button.textContent, i18n.t("trustWorkspace"));
+    assert.equal(failure.hidden, false);
+    assert.equal(failure.textContent, i18n.t("trustWorkspaceFailed"));
+    assert.equal(byId("workspace-message").hidden, true);
+    assert.ok([...nodes.values()].every(node => !node.textContent?.includes(privateDetail)));
+    assertDraft();
+
+    click("trust-workspace");
+    assert.equal(button.disabled, true);
+    assert.equal(failure.hidden, true);
+    assert.equal(requests[1].id, restricted.activeWorkspaceId);
+    const entry = { ...restricted.workspaces[0], token: "fixture-trusted", trustWorkspace: true };
+    requests[1].resolve({ ...restricted, ...entry, workspaces: [entry] });
+    await delay(0);
+    assert.equal(banner.hidden, true);
+    assert.equal(button.disabled, false);
+    assert.equal(byId("execute-gc").disabled, false);
+    assert.equal(vm.getSetting("sandbox", "backend").disabled, false);
+    assertDraft();
   });
 
   await t.test("switching workspaces restores only the allowlisted Solve draft fields", async () => {
@@ -1144,11 +1252,17 @@ test("Solve controls and Dashboard preferences sync offline", async t => {
     assert.deepEqual(calls.at(-1), { action: "hide", workspaceId: "fixture-a" });
   });
 
-  await t.test("Windows keeps Files and Terminal tabs readable without making POSIX requests", async () => {
+  await t.test("Windows keeps Files usable and disables the side terminal without terminal requests", async () => {
     const requests = [];
     const browser = [];
     const vm = openWindow({
-      fetch: async route => { requests.push(route); throw new Error("Unexpected request"); },
+      fetch: async route => {
+        requests.push(route);
+        assert.equal(new URL(route, "https://example.invalid").pathname, "/api/studio/files/list");
+        return { ok: true, json: async () => ({ path: "", entries: [
+          { name: "fixture.txt", path: "fixture.txt", kind: "file", size: 4 },
+        ] }) };
+      },
       window: { ...context.window, harnessDesktop: {
         browser: async command => { browser.push(command.action); }, onBrowserState() {},
       } },
@@ -1156,21 +1270,32 @@ test("Solve controls and Dashboard preferences sync offline", async t => {
     vm.setPlatform("win32");
     vm.bindSidePanel();
     click("toggle-files");
+    await delay(0);
     assert.equal(byId("side-files").hidden, false);
-    assert.equal(byId("file-message").hidden, false);
-    assert.equal(byId("file-message").textContent, i18n.t("posixWorkbenchOnly"));
-    for (const id of ["file-search", "file-new", "folder-new", "file-refresh", "file-copy", "file-edit",
-      "file-action-name", "file-action-submit", "file-action-cancel", "file-editor", "file-save"]) {
-      assert.equal(byId(id).disabled, true, id);
+    for (const id of ["file-search", "file-refresh", "file-list", "file-breadcrumbs"]) {
+      assert.equal(byId(id).disabled, false, id);
+      assert.equal(byId(id).hidden, false, id);
     }
+    const file = byId("file-list").children[0].children[0].children[0];
+    assert.equal(file.title, "fixture.txt");
+    assert.equal(file.disabled, false);
+    const root = byId("file-breadcrumbs").children[0].children[0];
+    assert.equal(root.getAttribute("aria-current"), "location");
+    assert.equal(root.disabled, false);
+    byId("file-search").value = "fixture";
     await click("file-refresh");
-    click("file-new");
-    assert.equal(byId("file-action").hidden, true);
+    await root.listeners.get("click")();
+    assert.equal(byId("file-search").value, "");
+    assert.equal(byId("file-message").hidden, true);
     click("side-tab-terminal");
     assert.equal(byId("side-terminal").hidden, false);
-    assert.equal(byId("terminal-message").hidden, false);
-    vm.changeLanguage("en");
-    assert.match(byId("terminal-message").textContent, /only on macOS and Linux/);
+    const notice = byId("terminal-windows-notice");
+    for (const lang of ["zh-CN", "en", "zh-CN"]) {
+      vm.changeLanguage(lang);
+      assert.equal(notice.hidden, false);
+      assert.equal(notice.textContent, i18n.dictionaries[lang].terminalWindowsNotice);
+      assert.notEqual(byId("file-message").textContent, i18n.t("posixWorkbenchOnly"));
+    }
     for (const id of ["terminal-input", "terminal-run", "terminal-stop", "terminal-clear"]) {
       assert.equal(byId(id).disabled, true, id);
     }
@@ -1179,7 +1304,9 @@ test("Solve controls and Dashboard preferences sync offline", async t => {
     await byId("terminal-form").listeners.get("submit")({ preventDefault() {} });
     await terminalPreset.listeners.get("click")();
     await click("terminal-stop");
-    assert.deepEqual(requests, []);
+    assert.deepEqual(requests, [
+      "/api/studio/files/list?path=", "/api/studio/files/list?path=&query=fixture", "/api/studio/files/list?path=",
+    ]);
     click("side-tab-diff");
     assert.equal(byId("side-diff").hidden, false);
     click("side-tab-browser");
@@ -1187,7 +1314,7 @@ test("Solve controls and Dashboard preferences sync offline", async t => {
     assert.equal(browser.at(-1), "bounds");
     vm.setPlatform("linux");
     assert.equal(byId("file-message").hidden, true);
-    assert.equal(byId("terminal-message").hidden, true);
+    assert.equal(notice.hidden, true);
     assert.equal(byId("file-refresh").disabled, false);
     assert.equal(byId("terminal-run").disabled, false);
   });
@@ -1473,6 +1600,10 @@ test("workspace trust controls launcher choice, dotenv loading, and duplicate op
 
   const second = await setWorkspace(other, true);
   assert.equal(second.workspaces.length, 2);
+  assert.equal(second.trustWorkspace, false);
+  assert.equal(prompts.length, 4);
+  assert.ok(prompts.at(-1).detail.includes(other));
+  assert.doesNotMatch(prompts.at(-1).detail, /Virtual environment launcher|loading the workspace \.env/);
   assert.equal((await setWorkspace(workspace, true)).token, opened.token);
   assert.equal(launches.length, 2);
   await closeWorkspace(opened.activeWorkspaceId);
@@ -1480,7 +1611,7 @@ test("workspace trust controls launcher choice, dotenv loading, and duplicate op
   assert.equal(currentSession().activeWorkspaceId, second.activeWorkspaceId);
   answer = 0;
   await setWorkspace(workspace, true);
-  assert.equal(prompts.length, 4);
+  assert.equal(prompts.length, 5);
   assert.deepEqual(JSON.parse(files.get(settings)).trustedWorkspaces, [workspace]);
   assert.equal(launches.at(-1).args.includes("--no-workspace-dotenv"), false);
   assert.equal(launches.at(-1).args.includes("--restricted"), false);
@@ -1488,7 +1619,7 @@ test("workspace trust controls launcher choice, dotenv loading, and duplicate op
   assert.equal(Object.hasOwn(launches.at(-1).env, "PYTHONPATH"), false);
   await setWorkspace(other, true);
   await setWorkspace(workspace, true);
-  assert.equal(prompts.length, 4);
+  assert.equal(prompts.length, 5);
   assert.equal(launches.length, 3);
   assert.deepEqual([...await descendants(123)], [-456]);
   assert.deepEqual(processCommands.at(-1), { command: "ps", args: ["-ax", "-o", "pid=,ppid=,pgid="], timeout: 2000 });
@@ -1517,10 +1648,12 @@ test("workspace trust controls launcher choice, dotenv loading, and duplicate op
   assert.equal(currentSession().workspaceDir, dev);
   assert.deepEqual([...currentSession().workspaces].map(item => item.workspaceDir), [other, workspace, dev]);
   assert.equal(launches[restoration].executable, installed);
-  assert.equal(prompts.length, 4);
+  assert.equal(prompts.length, 5);
   assert.equal(reads.filter(file => file === envFile).length, workspaceEnvReads);
   for (const suffix of ["one", "two", "three", "four"]) directories.add("/fixture/" + suffix);
-  for (const suffix of ["one", "two", "three"]) await setWorkspace("/fixture/" + suffix, true);
+  for (const suffix of ["one", "two", "three"]) {
+    assert.equal((await setWorkspace("/fixture/" + suffix, true)).trustWorkspace, true);
+  }
   await assert.rejects(setWorkspace("/fixture/four", true), /Close a workspace/);
   await setWorkspace(dev, true);
   assert.equal(currentSession().workspaces.length, 6);
@@ -1984,6 +2117,8 @@ test("real workspace pool routes tokens, shares settings, and stops backend proc
     !/^(?:LLM_|HARNESS_|SANDBOX_|DOCKER_CONTEXT$)/i.test(name)));
   const sessionEvents = [];
   const dialogResults = [];
+  const trustPrompts = [];
+  const trustAnswers = [1, 1, 0];
   const ipc = new Map();
   const contents = { isDestroyed: () => false, mainFrame: { url: "harness-studio://workbench/index.html" },
     send: (channel, value) => { if (channel === "harness:session-changed") sessionEvents.push(value); } };
@@ -1995,7 +2130,13 @@ test("real workspace pool routes tokens, shares settings, and stops backend proc
     process: { platform: process.platform, env: { ...env, HARNESS_BIN: executable }, kill: process.kill, on() {} },
     require: name => name === "electron" ? {
       app, protocol: { registerSchemesAsPrivileged() {} }, ipcMain: { handle: (channel, callback) => ipc.set(channel, callback) },
-      dialog: { showSaveDialog: async () => dialogResults.shift() },
+      dialog: {
+        showSaveDialog: async () => dialogResults.shift(),
+        showMessageBox: async (_window, options) => {
+          trustPrompts.push(options);
+          return { response: trustAnswers.shift() };
+        },
+      },
     } : require(name),
   });
   const studio = "harness-studio://workbench";
@@ -2029,12 +2170,13 @@ test("real workspace pool routes tokens, shares settings, and stops backend proc
       await writeFile(path.join(dir, index === 0 ? "alpha.txt" : "beta.txt"), "fixture");
     }));
     await mkdir(appData);
-    await writeFile(path.join(appData, "settings.json"), JSON.stringify({ trustedWorkspaces: await Promise.all(directories.map(dir => realpath(dir))) }));
+    const betaDir = await realpath(directories[1]);
+    await writeFile(path.join(appData, "settings.json"), JSON.stringify({ trustedWorkspaces: [betaDir] }));
     await pool.initializeUpdater();
     pool.registerIpc();
     pool.useWindow(desktopWindow);
     const invoke = (channel, value) => ipc.get("harness:" + channel)({ sender: contents, senderFrame: contents.mainFrame }, value);
-    for (const channel of ["restart-workspace", "get-update-state", "check-updates", "set-update-channel", "install-update", "preview-diagnostics", "export-diagnostics"]) {
+    for (const channel of ["trust-workspace", "restart-workspace", "get-update-state", "check-updates", "set-update-channel", "install-update", "preview-diagnostics", "export-diagnostics"]) {
       const handler = ipc.get("harness:" + channel);
       assert.throws(() => handler({ sender: contents, senderFrame: { url: contents.mainFrame.url } }), /请求来源无效/);
       const canonicalUrl = contents.mainFrame.url;
@@ -2044,20 +2186,34 @@ test("real workspace pool routes tokens, shares settings, and stops backend proc
     }
     assert.equal((await invoke("get-update-state")).blockedReason, "unsigned_dev");
     assert.equal((await invoke("set-update-channel", "beta")).channel, "beta");
-    const alpha = await pool.setWorkspace(directories[0], true);
+    const restricted = await pool.setWorkspace(directories[0], true);
+    assert.equal(restricted.trustWorkspace, false);
+    assert.equal(trustPrompts.length, 1);
+    const restrictedChild = pool.workspaces.get(restricted.activeWorkspaceId).child;
+    assert.equal((await (await request("status", restricted.token)).json()).restricted, true);
+    assert.equal((await invoke("trust-workspace", restricted.activeWorkspaceId)).token, restricted.token);
+    assert.equal(trustPrompts.at(-1).defaultId, 1);
+    assert.deepEqual(JSON.parse(await readFile(path.join(appData, "settings.json"), "utf8")).trustedWorkspaces, [betaDir]);
+    const alpha = await invoke("trust-workspace", restricted.activeWorkspaceId);
+    assert.equal(alpha.activeWorkspaceId, restricted.activeWorkspaceId);
+    assert.equal(alpha.trustWorkspace, true);
+    assert.notEqual(alpha.token, restricted.token);
+    assert.equal(groupExists(group(restrictedChild)), false);
+    assert.equal((await request("status", restricted.token)).status, 401);
+    assert.equal((await (await request("status", alpha.token)).json()).restricted, false);
+    assert.equal(sessionEvents.at(-1).token, alpha.token);
+    const savedTrust = JSON.parse(await readFile(path.join(appData, "settings.json"), "utf8")).trustedWorkspaces;
+    assert.deepEqual(savedTrust, [betaDir, await realpath(directories[0])]);
+    assert.equal((await invoke("trust-workspace", alpha.activeWorkspaceId)).token, alpha.token);
+    assert.equal(trustPrompts.length, 3);
     const beta = await pool.setWorkspace(directories[1], true);
     assert.notEqual(alpha.token, beta.token);
     assert.notEqual(alpha.apiBaseUrl, beta.apiBaseUrl);
     assert.equal(beta.workspaces.length, 2);
     assert.equal((await pool.selectWorkspace(alpha.activeWorkspaceId)).token, alpha.token);
     const [a, b] = await Promise.all([request("files/list", alpha.token), request("files/list", beta.token)]);
-    if (!windows) {
-      assert.deepEqual((await a.json()).entries.map(entry => entry.path), ["alpha.txt"]);
-      assert.deepEqual((await b.json()).entries.map(entry => entry.path), ["beta.txt"]);
-    } else {
-      await a.body.cancel();
-      await b.body.cancel();
-    }
+    assert.deepEqual((await a.json()).entries.map(entry => entry.path), ["alpha.txt"]);
+    assert.deepEqual((await b.json()).entries.map(entry => entry.path), ["beta.txt"]);
     const stale = await request("solve/jobs", "f".repeat(64));
     assert.equal(stale.status, 401);
     assert.equal((await stale.json()).error_code, "workspace_session_expired");

@@ -609,7 +609,9 @@ async function launchBackend(workspaceDir, executable, { trustWorkspace, verify 
     } catch {
       throw new Error(credentialsError);
     }
-    if (verify) await studioStatus(instance);
+    if (verify && (await studioStatus(instance)).restricted !== !trustWorkspace) {
+      throw new Error("Harness backend reported an unexpected workspace trust state");
+    }
     if (exitHandled) throw new Error("Harness 后端已退出。 / Harness backend exited.");
     instance.runningSince = Date.now();
     if (!windows) trackBackendChildren(instance);
@@ -884,18 +886,29 @@ async function closeWorkspace(id) {
   return currentSession();
 }
 
-async function confirmWorkspace(workspaceDir, launcher, needsLauncher) {
+async function confirmWorkspace(workspaceDir, { needsLauncher = false, upgrading = false }) {
+  const launcher = workspaceLauncher(workspaceDir);
+  const exists = file => fs.lstat(path.join(workspaceDir, file)).then(() => true, () => false);
+  const [hasDotenv, hasVenv, hasLauncher] = await Promise.all([
+    exists(".env"), exists(".venv"), !app.isPackaged && isExecutable(launcher),
+  ]);
   const options = {
     type: "warning",
     title: "工作区信任 / Workspace Trust",
     message: "信任此工作区？ / Trust this workspace?",
     detail: [
       workspaceDir,
-      ...(launcher ? ["虚拟环境启动器 / Virtual environment launcher: " + launcher] : []),
-      "受限模式不会加载仓库的 .env 或 .venv。\nRestricted mode skips the workspace .env and .venv.",
+      ...(hasLauncher ? ["虚拟环境启动器 / Virtual environment launcher: " + launcher]
+        : hasVenv ? ["检测到工作区 .venv。 / The workspace contains a .venv directory."] : []),
+      ...(hasDotenv ? ["信任后可以加载工作区的 .env。\nTrust allows loading the workspace .env."] : []),
+      "受限模式下无法运行代码或修改文件。\nRestricted mode blocks code execution and file changes.",
       ...(needsLauncher ? ["受限模式需要独立安装的 coding-harness。\nRestricted mode requires a separate coding-harness installation."] : []),
     ].join("\n\n"),
-    buttons: ["信任该工作区 / Trust Workspace", "以受限模式打开 / Open Restricted", "取消 / Cancel"],
+    buttons: [
+      "信任该工作区 / Trust Workspace",
+      upgrading ? "保持受限 / Keep Restricted" : "以受限模式打开 / Open Restricted",
+      "取消 / Cancel",
+    ],
     defaultId: needsLauncher ? 2 : 1,
     cancelId: 2,
     noLink: true,
@@ -952,16 +965,11 @@ async function setWorkspace(directory, persist) {
     let executable = await findExecutable(workspaceDir, previousExecutable, { allowWorkspaceVenv: trustWorkspace });
     if (app.isPackaged && !executable) throw new Error(bundledBackendError);
     if (persist && !trustWorkspace) {
-      const launcher = workspaceLauncher(workspaceDir);
-      const hasLauncher = await isExecutable(launcher);
-      const hasDotenv = await fs.lstat(path.join(workspaceDir, ".env")).then(() => true, () => false);
-      if (hasDotenv || hasLauncher) {
-        const choice = await confirmWorkspace(workspaceDir, hasLauncher && !app.isPackaged ? launcher : null, !executable);
-        if (choice !== 0 && (choice !== 1 || !executable)) return currentSession();
-        if (choice === 0) {
-          trustWorkspace = true;
-          if (!app.isPackaged) executable = await findExecutable(workspaceDir, previousExecutable, { allowWorkspaceVenv: true });
-        }
+      const choice = await confirmWorkspace(workspaceDir, { needsLauncher: !executable });
+      if (choice !== 0 && (choice !== 1 || !executable)) return currentSession();
+      if (choice === 0) {
+        trustWorkspace = true;
+        if (!app.isPackaged) executable = await findExecutable(workspaceDir, previousExecutable, { allowWorkspaceVenv: true });
       }
     }
     if (!executable) throw new Error("找不到 coding-harness。请指定已安装 Harness 的仓库目录。");
@@ -1000,6 +1008,48 @@ async function setWorkspace(directory, persist) {
   } catch (error) {
     if (next && workspaces.get(next.id) !== next) await stopBackend(next);
     throw error;
+  } finally {
+    changingWorkspace = false;
+  }
+}
+
+async function trustWorkspace(id) {
+  if (workspaceCommit) await workspaceCommit;
+  const opened = workspaces.get(id);
+  if (!opened || quitting || installingUpdate) throw new Error("工作区未打开。");
+  if (opened.trustWorkspace) return currentSession();
+  if (changingWorkspace) throw new Error("工作区正在打开。 / A workspace is opening.");
+  changingWorkspace = true;
+  try {
+    const { workspaceDir } = opened;
+    const choice = await confirmWorkspace(workspaceDir, { upgrading: true });
+    if (choice !== 0 || !workspaces.has(id) || quitting || installingUpdate) return currentSession();
+    const executable = await findExecutable(workspaceDir, opened.executable, { allowWorkspaceVenv: true });
+    if (!executable) throw new Error("找不到 coding-harness。");
+    if (!workspaces.has(id) || quitting || installingUpdate) return currentSession();
+    const { promise, resolve } = Promise.withResolvers();
+    workspaceCommit = promise;
+    try {
+      const saved = workspaceSettings.trustedWorkspaces;
+      workspaceSettings.trustedWorkspaces = [...new Set([...saved, workspaceDir])];
+      try {
+        await persistWorkspaces();
+      } catch (error) {
+        workspaceSettings.trustedWorkspaces = saved;
+        throw error;
+      }
+      await workspaces.get(id).recovery;
+      const instance = workspaces.get(id);
+      instance.trustWorkspace = true;
+      instance.executable = executable;
+      instance.token = null;
+      instance.apiBaseUrl = null;
+      instance.status = "recovering";
+      return await recoverWorkspace(instance, true);
+    } finally {
+      workspaceCommit = undefined;
+      resolve();
+    }
   } finally {
     changingWorkspace = false;
   }
@@ -1718,6 +1768,7 @@ function registerIpc() {
       clipboard.writeText(value);
     },
     "set-workspace": directory => setWorkspace(directory, true),
+    "trust-workspace": id => trustWorkspace(id),
     "select-workspace": id => selectWorkspace(id),
     "close-workspace": id => closeWorkspace(id),
     "restart-workspace": id => restartWorkspace(id),

@@ -231,7 +231,10 @@ def create_desktop_server(
             self._response_error = None
             try:
                 path, query = _target(self.requestline)
-                sensitive = (path in (_CREDENTIALS, _APPROVALS, _HISTORY_CLEAR, _STUDIO + "diagnostics")
+                sensitive = (path in (
+                                 _CREDENTIALS, _APPROVALS, _HISTORY_CLEAR, _STUDIO + "diagnostics",
+                                 _STUDIO + "solve/start", _STUDIO + "mcp/discover", _STUDIO + "pool/gc",
+                             )
                              or path.startswith(_APPROVALS + "/")
                              or (path.startswith(_JOBS + "/") and path.endswith("/rollback")))
                 self._check_host(required=sensitive)

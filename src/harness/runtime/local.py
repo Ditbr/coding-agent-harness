@@ -7,14 +7,25 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
-from contextlib import suppress
-from pathlib import Path
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, suppress
+from pathlib import Path, PureWindowsPath
+from uuid import uuid4
 
 from harness.config import SandboxConfig
 from harness.runtime.base import CommandResult, SandboxRuntime, SearchResult, truncate_head_tail
 from harness.runtime.search import search_files, workspace_files
+
+MAX_READ_BYTES = 10 * 1024 * 1024
+
+
+def _valid_windows_path_part(part: str) -> bool:
+    isreserved = getattr(os.path, "isreserved", None)
+    return (not part.endswith((" ", ".")) and not any(c in '<>:"|?*' or ord(c) < 32 for c in part)
+            and not (isreserved(part) if isreserved else PureWindowsPath(part).is_reserved()))
 
 
 def _resolve_shell_argv(command: str, *, pipefail: bool, login: bool = True) -> list[str]:
@@ -81,40 +92,117 @@ def _resolve_without_reparse_points(path: Path, root: Path) -> Path:
 
 
 def _supports_nofollow_open() -> bool:
-    return hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd
+    return os.name == "posix" and hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd
 
 
-def _open_without_symlinks(path: Path, *, root: Path | None = None) -> int:
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-    if not _supports_nofollow_open():
-        root = root if root is not None else Path(path.anchor)
-        resolved = _resolve_without_reparse_points(path, root)
-        fd = os.open(resolved, flags | getattr(os, "O_BINARY", 0))
-        try:
-            # Reject a substituted path before the caller can read from the descriptor.
-            current = _resolve_without_reparse_points(path, root)
-            if not os.path.samestat(os.fstat(fd), current.stat()):
-                raise PermissionError("Workspace path changed while opening it")
-        except BaseException:
-            os.close(fd)
-            raise
-        return fd
-    if hasattr(os, "O_NOFOLLOW_ANY"):
-        return os.open(path, flags | os.O_NOFOLLOW_ANY)
-
+@contextmanager
+def _open_directory_no_follow(path: Path, *, create: bool = False) -> Iterator[int]:
     # Open each ancestor relative to its parent without following links.
     # O_PATH, where available, also supports execute-only directories.
     directory_flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
     parts = path.parts
     directory = os.open(parts[0], directory_flags)
     try:
-        for part in parts[1:-1]:
+        for part in parts[1:]:
+            if create:
+                with suppress(FileExistsError):
+                    os.mkdir(part, dir_fd=directory)
             child = os.open(part, directory_flags, dir_fd=directory)
             os.close(directory)
             directory = child
-        return os.open(parts[-1], flags | os.O_NOFOLLOW, dir_fd=directory)
+        yield directory
     finally:
         os.close(directory)
+
+
+@contextmanager
+def _pin_windows_directory(path: Path, *, parent_pinned: bool = False) -> Iterator[None]:
+    if sys.platform != "win32":
+        yield
+        return
+    # Keep each directory in place during path-based Windows operations. Opening
+    # the reparse point itself and excluding write/delete sharing prevents swaps.
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel.CreateFileW
+    create_file.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    create_file.restype = wintypes.HANDLE
+    close_handle = kernel.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    with ExitStack() as stack:
+        for directory in (path,) if parent_pinned else (*reversed(path.parents), path):
+            before = directory.lstat()
+            handle = create_file(
+                str(directory), 0x80, 1, None, 3, 0x02200000, None,
+            )  # FILE_READ_ATTRIBUTES, FILE_SHARE_READ, OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+            if handle == ctypes.c_void_p(-1).value:
+                raise ctypes.WinError(ctypes.get_last_error())
+            stack.callback(close_handle, handle)
+            current = directory.lstat()
+            if (
+                not stat.S_ISDIR(current.st_mode)
+                or current.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or not os.path.samestat(before, current)
+            ):
+                raise PermissionError("Workspace directory changed or is a reparse point")
+        yield
+
+
+def _open_without_symlinks(path: Path, *, root: Path | None = None) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if not _supports_nofollow_open():
+        root = root if root is not None else Path(path.anchor)
+        with _pin_windows_directory(path.parent):
+            resolved = _resolve_without_reparse_points(path, root)
+            before = resolved.lstat()
+            if not stat.S_ISREG(before.st_mode):
+                raise FileNotFoundError(path.name)
+            fd = os.open(resolved, flags | getattr(os, "O_BINARY", 0))
+            try:
+                current = _resolve_without_reparse_points(path, root).lstat()
+                opened = os.fstat(fd)
+                if not os.path.samestat(before, opened) or not os.path.samestat(opened, current):
+                    raise PermissionError("Workspace path changed while opening it")
+            except BaseException:
+                os.close(fd)
+                raise
+        return fd
+    if hasattr(os, "O_NOFOLLOW_ANY"):
+        return os.open(path, flags | os.O_NOFOLLOW_ANY)
+    with _open_directory_no_follow(path.parent) as directory:
+        return os.open(path.name or ".", flags | os.O_NOFOLLOW, dir_fd=directory)
+
+
+def _atomic_file_write(
+    path: Path | str, raw: bytes, *, mode: int, parent_fd: int | None = None,
+) -> os.stat_result:
+    temporary = f".harness-write-{uuid4().hex}"
+    if parent_fd is None:
+        temporary = os.path.join(os.path.dirname(path), temporary)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+                 0o600, dir_fd=parent_fd)
+    try:
+        with os.fdopen(fd, "wb") as destination:
+            destination.write(raw)
+            destination.flush()
+            if parent_fd is not None:
+                os.fchmod(fd, mode)
+            elif os.name != "posix" and not mode & stat.S_IWRITE:
+                os.chmod(temporary, mode)
+            os.fsync(fd)
+            info = os.fstat(fd)
+        os.replace(temporary, path, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        return info
+    finally:
+        with suppress(FileNotFoundError):
+            if parent_fd is None and os.name != "posix" and not mode & stat.S_IWRITE:
+                os.chmod(temporary, stat.S_IWRITE)
+            os.unlink(temporary, dir_fd=parent_fd)
 
 
 class LocalWorkspaceRuntime(SandboxRuntime):
@@ -135,7 +223,9 @@ class LocalWorkspaceRuntime(SandboxRuntime):
 
     def _resolve_safe(self, rel_path: str) -> Path:
         relative = Path(rel_path)
-        if relative.anchor or (os.name != "posix" and any(":" in part for part in relative.parts)):
+        if relative.anchor or (os.name != "posix" and any(
+            part != ".." and not _valid_windows_path_part(part) for part in relative.parts
+        )):
             raise PermissionError(f"Expected a workspace-relative path: {rel_path}")
         if os.name != "posix":
             return _resolve_without_reparse_points(self.workspace_root / relative, self.workspace_root)
@@ -191,17 +281,37 @@ class LocalWorkspaceRuntime(SandboxRuntime):
         )
 
     def read_file(self, rel_path: str) -> str:
-        target = self._resolve_safe(rel_path)
-        if os.name != "posix":
-            return self._read_regular_file(self.workspace_root / rel_path)
-        if not target.is_file():
-            raise FileNotFoundError(rel_path)
-        return target.read_text(encoding="utf-8")
+        return self._read_regular_file(self._resolve_safe(rel_path))
 
     def write_file(self, rel_path: str, content: str) -> None:
         target = self._resolve_safe(rel_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        raw = content.encode("utf-8")
+        if _supports_nofollow_open():
+            with _open_directory_no_follow(target.parent, create=True) as parent_fd:
+                mode = 0o600
+                with suppress(FileNotFoundError):
+                    info = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode):
+                        raise ValueError("Expected a regular workspace file")
+                    mode = stat.S_IMODE(info.st_mode)
+                _atomic_file_write(target.name, raw, mode=mode, parent_fd=parent_fd)
+        else:
+            with ExitStack() as stack:
+                # Validate and pin each ancestor before creating the next one.
+                parent = self.workspace_root
+                stack.enter_context(_pin_windows_directory(parent))
+                for part in target.parent.relative_to(parent).parts:
+                    parent = _resolve_without_reparse_points(parent / part, self.workspace_root)
+                    parent.mkdir(exist_ok=True)
+                    stack.enter_context(_pin_windows_directory(parent, parent_pinned=True))
+                target = _resolve_without_reparse_points(target, self.workspace_root)
+                mode = 0o600
+                with suppress(FileNotFoundError):
+                    info = target.lstat()
+                    if not stat.S_ISREG(info.st_mode):
+                        raise ValueError("Expected a regular workspace file")
+                    mode = stat.S_IMODE(info.st_mode)
+                _atomic_file_write(target, raw, mode=mode)
 
     def file_exists(self, rel_path: str) -> bool:
         try:
@@ -216,28 +326,44 @@ class LocalWorkspaceRuntime(SandboxRuntime):
         if (
             type(self).list_files is not LocalWorkspaceRuntime.list_files
             or type(self).read_file is not LocalWorkspaceRuntime.read_file
-            or os.open not in os.supports_dir_fd
         ):
             return super().search(query, path, file_glob, max_matches)
         base = self._resolve_safe(path)
-        paths = workspace_files(self.workspace_root, base, regular_only=True)
+        paths = workspace_files(self.workspace_root, base, regular_only=_supports_nofollow_open())
         return search_files(query, file_glob, paths, self._read_search_file, max_matches)
 
     def _read_search_file(self, rel_path: str) -> str:
         try:
-            return self._read_regular_file(self.workspace_root / rel_path)
-        except OSError:
-            if not _supports_nofollow_open():
-                raise
-            # Resolve links through the same containment check as ordinary reads.
-            return self.read_file(rel_path)
+            try:
+                return self._read_regular_file(self.workspace_root / rel_path)
+            except OSError:
+                if not _supports_nofollow_open():
+                    raise
+                # Resolve links through the same containment check as ordinary reads.
+                return self.read_file(rel_path)
+        except UnicodeDecodeError:
+            raise
+        except ValueError as exc:
+            # Search skips unreadable files, including those above the read limit.
+            raise OSError(str(exc)) from exc
 
     def _read_regular_file(self, path: Path) -> str:
         fd = _open_without_symlinks(path, root=self.workspace_root)
-        with os.fdopen(fd, encoding="utf-8") as file:
-            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
                 raise FileNotFoundError(path.name)
-            return file.read()
+            if info.st_nlink != 1:
+                raise PermissionError("Workspace file has hard links")
+            if info.st_size > MAX_READ_BYTES:
+                raise ValueError("Workspace file exceeds 10 MiB")
+            with os.fdopen(fd, "rb", closefd=False) as file:
+                raw = file.read(MAX_READ_BYTES + 1)
+            if len(raw) > MAX_READ_BYTES:
+                raise ValueError("Workspace file exceeds 10 MiB")
+            return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        finally:
+            os.close(fd)
 
     def _git(self, *args: str, index: Path | None = None, stdin: bytes = b"", required: bool = True) -> str:
         proc = subprocess.run(
