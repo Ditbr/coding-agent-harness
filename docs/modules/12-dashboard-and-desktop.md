@@ -10,21 +10,22 @@
 
 ## 2. 文件地图
 
-| 文件 | 行数约数 | 核心类型/函数 | 职责 |
-| --- | ---: | --- | --- |
-| [`src/harness/dashboard/loader.py`](../../src/harness/dashboard/loader.py) | 1031 | `DashboardStore`、`RunOverview`、`TrajectoryView`、`parse_trajectory_file` | 扫描 Run 目录、聚合指标、按需加载补丁与轨迹。 |
-| [`src/harness/dashboard/exporter.py`](../../src/harness/dashboard/exporter.py) | 178 | `export_dashboard`、`ExportSummary` | 静态导出：暂存目录构建、加锁替换、内嵌 JSON 转义。 |
-| [`src/harness/dashboard/server.py`](../../src/harness/dashboard/server.py) | 161 | `create_dashboard_server`、`serve_dashboard` | 只读 GET/HEAD HTTP 服务，回环绑定与 CSP。 |
-| [`src/harness/dashboard/assets/index.html`](../../src/harness/dashboard/assets/index.html) | 1714 | Overview/Compare/Replay 三视图脚本 | 原生 DOM/SVG 前端，双语、多主题、静态数据引导。 |
-| [`src/harness/desktop/server.py`](../../src/harness/desktop/server.py) | 464 | `create_desktop_server`、`serve_desktop` | Studio + Dashboard 同端口路由、Host/Token 校验、SSE。 |
-| [`src/harness/desktop/service.py`](../../src/harness/desktop/service.py) | 1763 | `DesktopStudioService`、`_Redactor`、`_SolveWorkspaceRuntime` | 设置、Solve 任务、文件边界、终端沙箱、凭据脱敏。 |
-| [`desktop/main.js`](../../desktop/main.js) | 957 | `launchBackend`、`proxyStudio`、`registerIpc` | Electron 主进程：多工作区后端子进程、协议代理、IPC。 |
-| [`desktop/preload.js`](../../desktop/preload.js) | 21 | `contextBridge.exposeInMainWorld` | 唯一的渲染进程桥，8 个 invoke 方法 + 浏览器状态订阅。 |
-| [`desktop/renderer/app.js`](../../desktop/renderer/app.js) | 2405 | `api`、`readEvents`、`applySession` 等 | 渲染器逻辑：会话流、侧栏、设置、工作区切换。 |
-| [`desktop/renderer/i18n.js`](../../desktop/renderer/i18n.js) | 401 | `window.HarnessI18n` | 中英双语字典与 `data-i18n*` DOM 应用。 |
-| [`desktop/renderer/index.html`](../../desktop/renderer/index.html) | 319 | 五个 tab 面板 + 侧栏结构 | 工作台骨架，脚本以 `defer` 加载。 |
+| 文件 | 核心类型或函数 | 职责 |
+| --- | --- | --- |
+| [`src/harness/dashboard/loader.py`](../../src/harness/dashboard/loader.py) | `DashboardStore`、`RunOverview`、`TrajectoryView`、`parse_trajectory_file` | 扫描 Run、聚合指标、按需加载补丁与轨迹。 |
+| [`src/harness/dashboard/exporter.py`](../../src/harness/dashboard/exporter.py) | `export_dashboard`、`ExportSummary` | 构建静态导出、加锁替换、转义内嵌 JSON。 |
+| [`src/harness/dashboard/server.py`](../../src/harness/dashboard/server.py) | `create_dashboard_server`、`serve_dashboard` | 提供只读 GET/HEAD HTTP 服务。 |
+| [`src/harness/dashboard/assets/index.html`](../../src/harness/dashboard/assets/index.html) | Overview、Compare、Replay | 原生 DOM/SVG 前端、双语、多主题。 |
+| [`src/harness/desktop/server.py`](../../src/harness/desktop/server.py) | `create_desktop_server`、`serve_desktop` | 提供 Studio 和 Dashboard 路由，处理 Host、令牌校验和 SSE。 |
+| [`src/harness/desktop/service.py`](../../src/harness/desktop/service.py) | `DesktopStudioService`、`_Redactor`、`_SolveWorkspaceRuntime` | 管理设置、任务、文件、终端与脱敏。 |
+| [`src/harness/desktop/budget.py`](../../src/harness/desktop/budget.py) · [`src/harness/desktop/history.py`](../../src/harness/desktop/history.py) | `BudgetLedger`、`DesktopHistoryStore` | 保存跨工作区预算账本和分区会话历史。 |
+| [`desktop/main.js`](../../desktop/main.js) | `launchBackend`、`proxyStudio`、`registerIpc` | Electron 主进程管理各工作区后端、协议代理与 IPC。 |
+| [`desktop/preload.js`](../../desktop/preload.js) | `contextBridge.exposeInMainWorld` | 暴露主帧 IPC 方法与浏览器、后端会话、更新三类状态订阅。 |
+| [`desktop/renderer/app.js`](../../desktop/renderer/app.js) | `api`、`readEvents`、`applySession` | 管理会话流、侧栏、设置与工作区切换。 |
+| [`desktop/renderer/i18n.js`](../../desktop/renderer/i18n.js) · [`desktop/renderer/index.html`](../../desktop/renderer/index.html) | `window.HarnessI18n`、五个标签面板 | 定义工作台骨架与双语字典。 |
+| [`desktop/updater.js`](../../desktop/updater.js) · [`desktop/diagnostics.js`](../../desktop/diagnostics.js) | `createUpdater`、`makePreview`、`writeDiagnostics` | 处理更新策略、诊断脱敏预览与 ZIP。 |
 
-测试：[`tests/test_dashboard_loader.py`](../../tests/test_dashboard_loader.py)（570 行）、[`tests/test_dashboard_server.py`](../../tests/test_dashboard_server.py)（339 行）、[`tests/test_desktop_server.py`](../../tests/test_desktop_server.py)（1913 行）、[`desktop/test/desktop.test.mjs`](../../desktop/test/desktop.test.mjs)（1822 行，`node --test` 运行：用 `vm.runInNewContext` 注入 Electron 替身，无需 GUI；其中两项集成测试会启动真实后端，分别覆盖单实例握手与多工作区路由）。
+桌面 Node 测试用 `vm.runInNewContext` 注入 Electron 和 DOM 替身。两项集成测试启动真实后端，覆盖单实例握手、父管道回收和多工作区路由。 [桌面 Node 测试](../../desktop/test/desktop.test.mjs) · [服务端测试](../../tests/test_desktop_server.py) · [预算测试](../../tests/test_desktop_budget.py) · [历史测试](../../tests/test_desktop_history.py)
 
 ## 3. 核心数据结构与接口契约
 
@@ -43,14 +44,14 @@
 
 ### 桌面服务契约
 
-`DesktopStudioService(repo=".", runs_dir="runs", *, llm_factory=None, settings_path=None, probe_fn=None, max_concurrent_jobs=4, load_workspace_dotenv=True, restricted=False)`。关键常量：`_FILE_LIMIT=512 KiB`、`_OUTPUT_LIMIT=128 KiB`、`_SEARCH_LIMIT=200`、`_DIFF_INTERVAL=1.0`、`_FINISHED_JOB_LIMIT=50`、`_JOB_EVENT_LIMIT=2000`、`_SETTINGS_LIMIT=256 KiB`、`_PROBE_LIMIT=64 KiB`、`_PROBE_TIMEOUT=15`。`_Job` 记录 `status`（`running`/`cancelling`/`cancelled` 及控制器终态）、步数、三类 Token、`cost_usd`、`patch`、`events` 环形缓冲与 `discarded_events` 计数。设置按 `llm`/`harness`/`context`/`sandbox` 四节校验，`_SETTING_FIELDS` 为每个字段绑定校验器（如 `temperature` 0–2、`max_tokens` 64–200000、`max_steps` 1–100、`thinking` 枚举 `""/disabled/enabled`）。[源码](../../src/harness/desktop/service.py)
+`DesktopStudioService(repo=".", runs_dir="runs", *, llm_factory=None, settings_path=None, probe_fn=None, max_concurrent_jobs=4, load_workspace_dotenv=True, restricted=False, no_persist_secrets=False, approval_timeout=120.0)`。关键常量：`_FILE_LIMIT=512 KiB`、`_OUTPUT_LIMIT=128 KiB`、`_SEARCH_LIMIT=200`、`_DIFF_INTERVAL=1.0`、`_FINISHED_JOB_LIMIT=50`、`_JOB_EVENT_LIMIT=2000`、`_SETTINGS_LIMIT=256 KiB`、`_PROBE_LIMIT=64 KiB`、`_PROBE_TIMEOUT=15`。`_Job` 记录 `status`（`running`/`cancelling`/`cancelled` 及控制器终态）、步数、三类 Token、`cost_usd`、`patch`、`events` 环形缓冲与 `discarded_events` 计数。设置按 `llm`/`harness`/`context`/`sandbox` 四节校验，`_SETTING_FIELDS` 为每个字段绑定校验器（如 `temperature` 0–2、`max_tokens` 64–200000、`max_steps` 1–100、`thinking` 枚举 `""/disabled/enabled`）。[源码](../../src/harness/desktop/service.py)
 
 ### 设置四节与校验范围（`_SETTING_FIELDS`）
 
 | 节 | 代表字段与范围 |
 | --- | --- |
 | `llm` | `base_url`、`model`、`temperature` 0–2；`max_tokens` 64–200000（整数）；`timeout_seconds` 5–600；`thinking` 枚举 `""/disabled/enabled`；`api_key`/`api_keys` 走专用校验；`usd_to_cny` 严格大于 0，三个 `*_cost_per_1m_cny` 费率非负。 |
-| `harness` | `max_steps` 1–100；`max_cost_usd` >0；`max_consecutive_duplicates` ≥1；`recover_tool_loops` 布尔。 |
+| `harness` | `max_steps` 1–100；`max_cost_usd` >0；可选的 `daily_max_cost_usd` 和 `monthly_max_cost_usd`；`max_consecutive_duplicates` ≥1；`recover_tool_loops` 布尔。 |
 | `context` | `keep_recent_observations`/`mask_threshold_chars` ≥0；`compaction_trigger_tokens` ≥1000；`repo_map_max_tokens` 100–20000；`auto_compact` 布尔。 |
 | `sandbox` | `backend` 枚举 `local/docker`；`cpu_cores` >0；`pids_limit`/`cmd_timeout_seconds`/`max_output_chars` ≥1；`docker_image`、`memory_limit` 为非空字符串，`pipefail` 为布尔值，`docker_context` 允许空串。 |
 
@@ -198,7 +199,7 @@ sequenceDiagram
 `currentSession()` 把各工作区的 ID、API 地址、令牌和信任状态交给受信任主帧。`applySession()` 按 ID 保存视图并清理关闭项，后台刷新任务列表时显式传对应令牌。主进程按 **64 位小写十六进制令牌** 选择后端，即使切换了当前标签，旧请求也不会自动改投新工作区。关闭再打开同一目录会生成新令牌，旧令牌返回 401。来源不符返回 403，退出中返回 503。设置同步由 `withBackendSettings()` 串行协调，先写目标，再用各自令牌转发给其他实例，已关闭的同伴不计失败。
 
 - **主进程。** 注册特权协议 `harness-studio`（standard/secure/fetch/stream），`studioRoute` 正则白名单之外的 API 路径一律 404。每个工作区（上限 `MAX_WORKSPACES=6`）spawn 一个后端：`desktop serve --host 127.0.0.1 --port 0 --settings-file <userData>/harness-config.json --token-env HARNESS_DESKTOP_TOKEN --print-ready-json`，非信任模式追加 `--restricted` 与 `--no-workspace-dotenv`。会话 Token 为 `crypto.randomBytes(32)` 的 hex；`handshake` 只接受 10 秒内、换行位置不超过 4096 个 JS 字符串码元的首行 JSON，校验 host/port/pid/url 一致。`proxyStudio` 用 `timingSafeEqual` 按 Token 定位工作区，要求 `initiatorOrigin === studioOrigin`，只转发 GET/POST，响应 Content-Type 限 json/toml/event-stream 并加 sandbox CSP。设置 POST 成功后向所有存活工作区广播同一份已校验更新，任一失败回 `502`。
-- **preload。** 仅当 `process.isMainFrame` 且 URL 恰为 `harness-studio://workbench/index.html` 时暴露 `harnessDesktop`：`getSession`、`pickDirectory`、`pickFile`、`copyText`、`setWorkspace`、`selectWorkspace`、`closeWorkspace`、`browser` 与 `onBrowserState`。主进程 `ipcMain.handle` 再校验 `event.sender`、`senderFrame` 与帧 URL，双重把关。
+- **preload。** 仅当 `process.isMainFrame` 且 URL 恰为 `harness-studio://workbench/index.html` 时暴露 `harnessDesktop`：涵盖工作区、受管凭据、预览、更新和诊断操作，状态订阅为 `onBrowserState`、`onSessionChanged`、`onUpdateState`。主进程 `ipcMain.handle` 再校验 `event.sender`、`senderFrame` 与帧 URL，双重把关。
 - **工作区 `.env` 是数据，不是配置。** 主进程用 Node 内置 `util.parseEnv` 把工作区 `.env` 解析成键值对注入后端子进程环境，但跳过保护键：`PATH`/`PATHEXT`/`SYSTEMROOT`/`COMSPEC`、`NODE_*`/`ELECTRON_*`/`LD_*`/`DYLD_*`/`PYTHON*` 前缀，以及 `HARNESS_BIN`/`HARNESS_REPO`/`HARNESS_DESKTOP_TOKEN`——仓库内容不能劫持可执行文件查找、动态链接器或会话凭据。shell 环境优先于 `.env`（与 dotenv 默认行为一致）；读取失败（非 ENOENT）直接报错而不是静默降级。
 - **看板前端零依赖。** `assets/index.html` 是单文件原生 DOM/SVG 应用：Overview/Compare/Replay 三视图、多主题（含 dark 别名）、中英切换；无 `innerHTML`、无外网 CDN。静态导出时把数据 JSON 写进 `<!-- DASHBOARD_STATIC_DATA -->` 标记处，`file://` 直开即可用。嵌入工作台时通过 `message` 事件接收 `harness:set-lang`/`harness:set-theme`，并校验 `event.source === window.parent` 与 origin（`harness-studio://workbench` 或同源）。[前端](../../src/harness/dashboard/assets/index.html)
 - **渲染器。** 窗口 `webPreferences` 为 `contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true`；导航守卫只放行指向已知后端 origin 的 `/dashboard` 子帧。页面 CSP 限制 `connect-src` 为自身，`frame-src` 只允许 IPv4 回环 HTTP。`app.js` 的 `api()` 同源 fetch 并附 `X-Harness-Token`，SSE 断线用 `Last-Event-ID` 续传；Dashboard iframe 通过 `postMessage`（`harness:set-lang`/`harness:set-theme`）同步语言与主题，看板侧校验 `event.source === window.parent` 且 origin 为工作台或自身。内置浏览器预览是每工作区独立 partition 的沙箱 `WebContentsView`，权限请求全拒、下载拦截、仅 http/https。退出时 `before-quit` 等待设置写入、预览销毁与后端子进程回收：POSIX 按进程组及自建组的后代 `SIGTERM`，2 秒后 `SIGKILL`；Windows 用 `taskkill /T` 升级 `/F`。[主进程](../../desktop/main.js) · [preload](../../desktop/preload.js) · [渲染器](../../desktop/renderer/app.js)
@@ -209,6 +210,54 @@ sequenceDiagram
 - **零泄露边界延伸到展示层。** 跳过 Gold 预测、F2P/P2P 只展示计数、轨迹事件剔除测试细节字段，与评分链路的隔离一致。[学习笔记 Week 7](../../learn.md) · [架构报告](../architecture-and-benchmark-report.md)
 - **真实归档的旗舰展示。** Week 8 从六组真实归档导出 **210** 份逐题详情与轨迹，产出两张 1440×1080 截图：总览图含六组指标与通过率/成本 Pareto 曲线，对比图含 V0.3 与 V0.4 Preflight 的判定矩阵及双侧模型 Diff。[Week 8 开发日志](../devlog-week8.md)
 - **桌面 v1.3.0。** 暗色 Studio 布局、中英切换、模型设置与测试连接、工作区信任对话框均来自该版本的设计；安全边界（回环 + 令牌、`.env` 数据化解析、渲染隔离、退出回收）在指南中有对应描述。[桌面指南](../desktop-guide.md)
+
+### 独立桌面端架构演进（Stage 1–6）
+
+#### Stage 1 · 内嵌后端与父进程退出清理
+
+[后端构建脚本](../../scripts/build_desktop_backend.py) 的 `build_backend()` 在临时目录用 PyInstaller `--onedir` 冻结调用 `harness.__main__.main()` 的薄入口，收集 Dashboard HTML，验证资源后替换 `desktop/build/backend/`。`write_manifest()` 记录版本、平台、架构和入口 SHA-256，`verify_bundle()` 复验入口文件及摘要。[桌面打包配置](../../desktop/package.json) 通过 `build.extraResources` 把整个目录放到应用资源的 `backend/` 下，入口为 `coding-harness`，Windows 为 `coding-harness.exe`。
+
+[主进程](../../desktop/main.js) 的 `findExecutable()` 在打包态只调用 `bundledBackendExecutable()`，检查入口真实路径、可执行性及已有清单中的入口名和平台。构建侧的 `verify_bundle()` 负责 SHA-256 复验。开发态才查外部 CLI，受限工作区排除工作区虚拟环境。每个工作区由 `launchBackend()` 启动独立后端并以 `handshake()` 验证首行回环握手。
+
+`launchBackend()` 打开 stdin 管道并传入 `--parent-watch-stdin`。[桌面服务入口](../../src/harness/desktop/server.py) 的 `serve_desktop()` 启动 `watch_stdin()` 线程，父进程结束导致 EOF 时关闭 HTTP 服务，经 `_DesktopServer.server_close()` 调用 `DesktopStudioService.shutdown()` 取消任务与终端并关闭历史库。主动关闭由 `stopBackend()` 结束管道，并按平台走 `stopPosix()` 的进程组回收或 `stopWindows()` 的进程树清理。
+
+#### Stage 2 · 钥匙串、危险命令审批与防漂移撤销
+
+[主进程](../../desktop/main.js) 在 `withBackendSettings()` 协调的设置与启动流程中执行 `migrateCredentials()`。凭据按规范化模型服务地址绑定，`credentialId()` 生成条目标识，`storeCredentials()` 用 Electron `safeStorage` 写入 `credentials.enc.json`，回读并验证解密内容后才由 `removeLegacyCredentials()` 移除 `harness-config.json` 的旧字段。密钥服务不可用、锁定或 Linux 只提供 `basic_text` 时，新凭据可仅在内存使用。启动后端时用 `HARNESS_DESKTOP_NO_PERSIST_SECRETS` 启用受管凭据模式，通过 `syncCredentials()` 和 `sendCredentials()` 向后端内存同步。
+
+启用 `require_command_approval` 时，[服务层](../../src/harness/desktop/service.py) 的 `_approve_command()` 调用 `classify_command_risk()`，对需审批的命令生成一次性请求。Solve 通过 `approval_required` 和 `approval_resolved` 事件通知渲染器，终端审批通过 `GET /api/studio/approvals` 轮询。决定由 `POST /api/studio/approvals/{id}/decision` 提交给 `decide_approval()`，只接受 `allow_once` 或 `deny`。超时、取消和断连可终止等待。
+
+`DesktopStudioService._run_solve()` 为 Git 工作树创建任务前检查点，`_SolveWorkspaceRuntime.end_snapshot()` 保存任务结束时的 HEAD、暂存区和工作树。`rollback_job()` 通过 `rollback_if_unchanged()` 在锁内重算并核对三者，全部一致时才调用 `LocalWorkspaceRuntime.rollback()`。任务结束后的外部改动会使撤销失效，避免覆盖用户工作。文件恢复范围为 Git 快照所记录的内容。 [服务层](../../src/harness/desktop/service.py) · [本地运行时](../../src/harness/runtime/local.py)
+
+[预算账本](../../src/harness/desktop/budget.py) 的 `BudgetLedger` 让各工作区后端共享设置目录中的 `budget.sqlite`。服务层的 `_SolveBudget` 检查单任务额度，`OpenAICompatibleClient` 在每次模型请求尝试前预留费用。`BudgetLedger.reserve()` 在 `BEGIN IMMEDIATE` 事务中以整数微美元检查 UTC 日、月限额，`settle()` 和 `release()` 通过请求 ID 更新尚未结算的记录。对账标记或账本损坏会阻断模型请求。 [桌面服务](../../src/harness/desktop/service.py) · [模型客户端](../../src/harness/llm/client.py)
+
+#### Stage 3 · 原生包、验签与平台能力
+
+[打包配置](../../desktop/package.json) 定义 macOS `dir`、`dmg`、`zip`，Windows `nsis`，Linux `AppImage` 和 `deb`。[发布工作流](../../.github/workflows/release.yml) 在 macOS arm64、macOS x64、Windows x64、Linux x64 分别构建并核对原生后端及安装包。macOS 作业核对签名、架构、公证票据，Windows 作业核对 Authenticode，Linux 作业核对包内容与校验资产。
+
+Windows 的 `LocalWorkspaceRuntime.run_command()` 经 `_resolve_shell_argv()` 选择可用 Shell，独立的 Studio Files 和 Terminal 面板仍受 POSIX 能力限制。终端的 `_terminal_argv()` 在 macOS 和 Linux 分别走 `sandbox-exec` 和 `bwrap`。平台签名、洁净机安装和各端能力矩阵需用最终候选版实测。 [本地运行时](../../src/harness/runtime/local.py) · [桌面服务](../../src/harness/desktop/service.py) · [发布签核单](../release-signoff-template.md)
+
+#### Stage 4 · 易懂的界面与会话持久化
+
+[渲染器](../../desktop/renderer/app.js) 用 `applyUiMode()` 切换标准与开发者模式，用 `errorNoticeNodes()` 把错误代码映射成双语提示和可点击操作。服务层 `_project_verification()` 根据 Node.js、Go、Rust 或文档目录给出验证指引，Python 项目仍可使用 Python 验证工具。
+
+[历史库](../../src/harness/desktop/history.py) 与预算账本同处设置目录。独立的 `history.sqlite` 由 `DesktopHistoryStore` 管理，`workspace_key()` 对解析后的工作区路径取 SHA-256。`DesktopStudioService._record()` 将脱敏事件交给 `append_event()`，任务快照由 `upsert_job()` 保存，包含最终 Diff 与费用快照。`recover_workspace()` 将此前的运行中任务恢复为 `interrupted`，恢复项只展示历史并禁用旧撤销句柄。`clear_history()` 调用 `clear_workspace()`，保留活跃任务和费用账本。历史库进行支持的版本迁移前以 `_backup()` 保存副本，降级时尝试保留只读历史。 [桌面服务](../../src/harness/desktop/service.py)
+
+#### Stage 5 · 分渠道更新、后端自愈和双重脱敏诊断
+
+[更新器](../../desktop/updater.js) 的 `updatePreferences()` 解析 stable/beta 偏好和设备灰度分桶，主进程负责持久化。`createElectronAdapter()` 把 stable 映射到 `latest`，beta 映射到 `beta`。`createUpdater()` 仅接受更高的有效版本，`rollout()` 根据发布元数据或说明中的比例和暂停标记决定设备资格，安装前重新获取候选并复验摘要。下载验证还包括 Windows 发布者签名和 macOS 原生更新器签名检查。Linux AppImage 支持更新，Debian 包走手动安装。
+
+[主进程](../../desktop/main.js) 的 `prepareUpdateInstall()` 等待写入、检查运行中的任务、提示保存草稿并回收后端，由 `backupUpgradeData()` 保全数据库及剩余 WAL，AppImage 还保留 `previous.AppImage`。`initializeUpdater()` 和 `checkUpdateStartup()` 检测回退、启动或迁移异常，必要时落实对账标记并发出恢复提示。按桌面指南可验签后手动装回上一版，再检查历史和费用。 [桌面指南](../desktop-guide.md#历史恢复与回退)
+
+后端退出后，`backendExited()` 清空当前令牌并广播 `recovering`。`recoverWorkspace()` 先回收旧实例，再尝试重新握手。短期连续故障最多自动重启一次，最终进入 `crashed` 时可通过 `restartWorkspace()` 手动重启。`applySession()` 保存并恢复本窗口的草稿与视图，`clearStaleApprovals()` 清除失效审批，重启会签发新令牌。 [主进程](../../desktop/main.js) · [渲染器](../../desktop/renderer/app.js)
+
+诊断采用两层脱敏。Python 的 `DesktopStudioService.record_diagnostic_stage()` 和 `DesktopStudioService.diagnostics()` 仅汇总预定义阶段与错误，并经 `_Redactor`、`redact_api_keys()`、`redact_diagnostic_text()` 处理摘要。Electron 的 `previewDiagnostics()` 只询问在线后端，由 `makePreview()` 再校验版本、枚举与字段，并用 `diagnosticRedactor()` 处理字符串。离线工作区仅保留受允许的状态和退出信息。用户可在 `#diagnostics-modal` 中预览 `manifest.json`、`summary.json`、`workspaces.json`，确认路径后 `exportDiagnostics()` 调用 `writeDiagnostics()` 局部暂存并写成 ZIP。 [Python 服务](../../src/harness/desktop/service.py) · [通用脱敏](../../src/harness/config.py) · [主进程](../../desktop/main.js) · [ZIP 实现](../../desktop/diagnostics.js)
+
+#### Stage 6 · 标签触发构建、草稿发布与人工签核
+
+[发布工作流](../../.github/workflows/release.yml) 的 `verify` 检查受保护的 `v*` 标签、桌面版本并运行质量门禁。`build-matrix` 在四个原生目标构建与验证后，由 `stage_target()` 暂存允许的资产。`assemble-draft` 通过 `assemble()` 核对提交、架构和更新资产，合并 macOS 更新清单，生成 `SHA256SUMS.txt` 和 `RELEASE_RECORD.json`，再上传 GitHub Releases 草稿。 [发布验证脚本](../../scripts/verify_release_bundle.py) · [校验和脚本](../../scripts/generate_release_checksums.py)
+
+`publish-release` 依赖 `release-approval` 环境。`approval_reviewer()` 要求真人审核意见匹配封存发布记录的 SHA-256，`verify_publish()` 复验草稿下载的资产及发布记录后，工作流再公开草稿。QA 用草稿原包填写签核单，仓库的标签保护、必需审核者和发行不可变设置由发布负责人配置。 [发布验证脚本](../../scripts/verify_release_bundle.py) · [发布签核单](../release-signoff-template.md) · [上线计划](../consumer-launch-plan.md)
 
 ## 7. 关键设计取舍与常见坑
 
@@ -244,7 +293,7 @@ env -i PATH="$PATH" .venv/bin/python -B -c 'from tempfile import TemporaryDirect
 env -i PATH="$PATH" node --test --test-skip-pattern='real Harness|real workspace pool' desktop/test/desktop.test.mjs
 ```
 
-前两条分别通过 38 和 6 项，第三条确认受限模式在调用模型前拒绝 Solve。Node 通过 25 项，覆盖代理白名单、工作区信任、界面联动、IPC 与预览隔离，无需启动 Electron GUI。
+第三条命令验证受限模式在调用模型前拒绝 Solve。全量 `npm --prefix desktop test` 本轮通过 63 项，包含两项真实后端集成测试和 Stage 5 渲染层回归。测试阶段无需 Electron GUI。
 
 ## 9. 思考题
 

@@ -7,8 +7,13 @@ name = "coding-agent-harness"
 version = "0.1.0"
 description = "Repo-level Coding & CI Self-Healing Agent Harness (Sandbox, ACI, Context Engineering & SWE-bench Eval)"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.11"
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Ditbr/coding-agent-harness"
+Repository = "https://github.com/Ditbr/coding-agent-harness.git"
 
 [project.optional-dependencies]
 docker = ["docker>=7.0.0"]

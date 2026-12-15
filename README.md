@@ -10,7 +10,7 @@
 | 输入缓存 | 高通过配置 **95.3%–97.68%**，分别来自 50 题 V0.4 与 30 题全前缀单路 |
 | GitHub Actions 自愈 | **3/3** Draft PR 转绿 · 合计 **¥0.0579** · 受管容器 **0** 残留 |
 | 运行时安全与性能 | `win-docker` 两档各 **6/6**、**0** 残留 · 万文件仓库最高 **10.67×** P50 加速 |
-| 质量门禁 | `mypy --strict` **44 文件、0 错误** · 本地语句覆盖率 **92.71%** |
+| 质量门禁 | mypy 严格模式 **58 个源文件、0 错误** · 本地语句覆盖率 **92.62%** |
 
 [技术白皮书](docs/architecture-and-benchmark-report.md) · [面试 8+2 深挖实证库](docs/interview-prep-evidence.md) · [看板实拍](#真实看板) · [快速开始与复现](#快速开始与复现)
 
@@ -124,7 +124,7 @@ Oracle 在离线评分后合并通过集合，刻画候选互补性。实际选�
 ## 安全、性能与质量
 
 - **实机红队审计。** `win-docker` 使用 `2g` 与 `256m` 内存配额分别通过 **6/6** 项，覆盖内存与 swap、PID 上限、工作区边界、网络隔离、超时进程组和权限降级。两轮均为 **0** 受管容器残留。 [审计记录](docs/devlog-week7.md)
-- **质量门禁。** Ruff、`mypy --strict`（**44 文件、0 错误**）与 pytest **85%** 覆盖率门禁。本地语句覆盖率 **92.71%**，CI 同款环境 **92.68%**。 [CI 工作流](.github/workflows/ci.yml) · [质量记录](docs/devlog-week7.md)
+- **质量门禁。** Ruff 通过，mypy 严格模式检查 **58 个源文件、0 错误**。最近一次本地全仓 pytest **939 项通过、1 项跳过、42 个子测试通过**，语句覆盖率 **92.62%**，达到 **85%** 门禁。 [CI 工作流](.github/workflows/ci.yml)
 
 在固定种子的 **10,000** 文件合成仓库上，六条优化路径的前后输出 SHA-256 **100% 一致**。以下为五轮归档测量的加速比。 [性能对照与环境](docs/architecture-and-benchmark-report.md)
 
@@ -202,8 +202,8 @@ DOCKER_CONTEXT=win-docker .venv/bin/python scripts/run_security_stress.py \
   --out-dir "$(mktemp -d)" --compare-baseline runs/week7/perf-benchmark/baseline/benchmark_report.json
 
 .venv/bin/ruff check src tests scripts
-.venv/bin/mypy --strict src/harness
-.venv/bin/pytest --cov=harness --cov-report=term-missing --cov-fail-under=85 -q
+.venv/bin/mypy src/harness scripts/verify_release_bundle.py scripts/generate_release_checksums.py scripts/build_desktop_backend.py
+.venv/bin/pytest -q --cov=harness --cov-report=term-missing --cov-fail-under=85
 ```
 
 50 题单路生成、三路候选回放、256m 审计复跑与 SHA-256 复核命令见技术白皮书。 [完整复现指引](docs/architecture-and-benchmark-report.md)

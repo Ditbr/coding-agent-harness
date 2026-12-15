@@ -3,6 +3,11 @@
   "productName": "Coding Agent Harness",
   "description": "A desktop workspace for the Coding Agent Harness.",
   "homepage": "https://github.com/Ditbr/coding-agent-harness",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Ditbr/coding-agent-harness.git"
+  },
   "version": "1.3.0",
   "private": true,
   "main": "main.js",

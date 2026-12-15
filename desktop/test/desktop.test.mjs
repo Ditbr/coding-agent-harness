@@ -29,6 +29,12 @@ test("package declares the desktop entry points and macOS, Windows, and Linux ta
   assert.equal(manifest.productName, "Coding Agent Harness");
   assert.ok(requireMain("semver").valid(manifest.version));
   assert.equal(lock.packages[""].version, manifest.version);
+  assert.equal(manifest.license, "MIT");
+  assert.equal(lock.packages[""].license, manifest.license);
+  assert.deepEqual(manifest.repository, {
+    type: "git",
+    url: "https://github.com/Ditbr/coding-agent-harness.git",
+  });
   assert.equal(manifest.main, "main.js");
   assert.deepEqual(manifest.scripts, {
     start: "electron .",
@@ -3250,6 +3256,559 @@ test("Stage 4B interface modes, plain-language errors and restored history work 
     byId("clear-history-confirm-button").listeners.get("click")();
     await delay(0);
     assert.equal(requests.length, 0);
+  });
+});
+
+async function stage5Renderer(sources, session, handlers = {}, respond = () => null) {
+  const nodes = new Map();
+  const elements = [];
+  const storage = new Map();
+  const afterEvents = () => new Promise(setImmediate);
+  const ipc = new EventEmitter();
+  const calls = [];
+  const requests = [];
+  const intervals = [];
+  const window = new EventTarget();
+  const document = Object.assign(new EventTarget(), {
+    documentElement: { dataset: {} },
+    body: { dataset: {} },
+    getElementById: id => nodes.get(id) ?? null,
+    querySelectorAll: selector => selector === "#tabs [role=tab]"
+      ? elements.filter(node => node.getAttribute("role") === "tab" && node.dataset.panel)
+      : elements.filter(node => node.matches(selector)),
+    createElement: tag => new Node(tag),
+    createTextNode: value => Object.assign(new Node("#text"), { textContent: value }),
+    createDocumentFragment: () => new Node("#fragment"),
+  });
+
+  class Node extends EventTarget {
+    constructor(tag) {
+      super();
+      this.tag = tag;
+      this.children = [];
+      this.dataset = {};
+      this.attributes = new Map();
+      this.classList = { add() {}, toggle() {} };
+      this.style = { setProperty() {} };
+      this.value = "";
+      this.checked = false;
+      this.hidden = false;
+      this.disabled = false;
+      this.open = false;
+      this.scrollTop = 0;
+      this.text = "";
+    }
+    set textContent(value) { this.text = String(value ?? ""); this.children = []; }
+    get textContent() { return this.text + this.children.map(node => node.textContent).join(""); }
+    set id(id) { nodes.set(id, this); }
+    setAttribute(name, value) {
+      this.attributes.set(name, String(value));
+      if (name.startsWith("data-")) {
+        const key = name.slice(5).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
+        this.dataset[key] = String(value);
+      }
+    }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    removeAttribute(name) { this.attributes.delete(name); }
+    append(...children) {
+      for (const node of children) this.children.push(...(node.tag === "#fragment" ? node.children : [node]));
+    }
+    replaceChildren(...children) { this.text = ""; this.children = []; this.append(...children); }
+    before() {}
+    contains(node) { return node === this || this.children.some(child => child.contains(node)); }
+    matches(selector) {
+      return /^\[[-\w]+\]$/.test(selector) && this.attributes.has(selector.slice(1, -1));
+    }
+    querySelectorAll(selector) {
+      return this.children.flatMap(node => [...(node.matches(selector) ? [node] : []), ...node.querySelectorAll(selector)]);
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+    focus() { document.activeElement = this; }
+    click() { if (!this.disabled) this.dispatchEvent(new Event("click")); }
+    reset() {
+      for (const id of ["task", "thinking", "explorer", "max-steps", "max-cost", "solve-mcp"]) nodes.get(id).value = "";
+      for (const id of ["repomap", "verification", "compaction", "loop-guard", "solve-strict"]) nodes.get(id).checked = false;
+    }
+  }
+
+  // Build the static controls from the real markup. Renderer-created children keep their DOM hierarchy.
+  for (const [, tag, attributes] of sources.markup.matchAll(/<([\w-]+)\b([^>]*)>/g)) {
+    if (!/\b(?:id|data-[\w-]+)=/.test(attributes)) continue;
+    const node = new Node(tag);
+    elements.push(node);
+    for (const [, name, value] of attributes.matchAll(/([\w-]+)="([^"]*)"/g)) node.setAttribute(name, value);
+    const id = node.getAttribute("id");
+    if (id) node.id = id;
+    node.type = node.getAttribute("type") ?? "";
+    node.value = node.getAttribute("value") ?? "";
+    node.hidden = /(?:^|\s)hidden(?:\s|$)/.test(attributes);
+  }
+
+  const update = { appVersion: "1.3.0", status: "idle", channel: "stable" };
+  const ipcHandlers = {
+    "get-session": () => session,
+    "get-update-state": () => update,
+    browser: () => null,
+    ...handlers,
+  };
+  ipc.invoke = async (channel, ...args) => {
+    const name = channel.replace(/^harness:/, "");
+    calls.push([name, ...args]);
+    return ipcHandlers[name]?.(...args);
+  };
+  runInNewContext(sources.preload, {
+    process: { isMainFrame: true }, location: { href: "harness-studio://workbench/index.html" },
+    require: () => ({
+      ipcRenderer: ipc,
+      contextBridge: { exposeInMainWorld: (key, value) => { window[key] = value; } },
+    }),
+  });
+  const context = {
+    window, document, navigator: { language: "zh-CN" },
+    localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
+    AbortController, URL, URLSearchParams, clearTimeout, setTimeout,
+    setInterval(callback, period) { intervals.push({ callback, period }); },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    fetch: async (route, { method, headers, body }) => {
+      const request = { route, method, token: headers["X-Harness-Token"], body };
+      requests.push(request);
+      const result = respond(request);
+      if (result) return result;
+      const payload = {
+        "/api/studio/status": { git: { status: "ready" } },
+        "/api/studio/settings": { llm: {}, harness: {}, runtime: {}, context: {}, model_presets: [] },
+        "/api/studio/solve/jobs": { jobs: [] },
+        "/api/studio/approvals": { approvals: [] },
+        "/api/studio/terminal/status": { cwd: "synthetic-workspace", running: false },
+      }[route];
+      return { ok: !!payload, status: payload ? 200 : 404, json: async () => payload };
+    },
+  };
+  runInNewContext(sources.i18n, context);
+  runInNewContext(sources.app, context);
+  await afterEvents();
+  assert.deepEqual(intervals.map(({ period }) => period), [3000]);
+  return {
+    byId: id => nodes.get(id), document, window, ipc, calls, requests, afterEvents,
+    click: id => nodes.get(id).click(),
+    tick: intervals[0].callback,
+    emitSession: next => ipc.emit("harness:session-changed", {}, next),
+    emitUpdate: next => ipc.emit("harness:update-state", {}, { ...update, ...next }),
+    i18n: window.HarnessI18n,
+  };
+}
+
+function stage5Workspace(name, status = "running", fields = {}) {
+  return {
+    id: "synthetic-" + name, workspaceDir: "synthetic-" + name, trustWorkspace: true, status,
+    token: status === "running" ? "synthetic-token-" + name : null,
+    ...fields,
+  };
+}
+
+function stage5Session(workspaces, active = workspaces[0]) {
+  return {
+    workspaces, activeWorkspaceId: active.id, workspaceDir: active.workspaceDir, token: active.token,
+    trustWorkspace: active.trustWorkspace, status: active.status, platform: "linux", appVersion: "1.3.0",
+  };
+}
+
+test("Stage 5 renderer recovery, updates and diagnostics work offline through the preload", async t => {
+  const [markup, i18n, app, preload] = await Promise.all([
+    read("renderer/index.html"), read("renderer/i18n.js"), read("renderer/app.js"), read("preload.js"),
+  ]);
+  const alpha = stage5Workspace("alpha");
+  const beta = stage5Workspace("beta");
+  const open = (handlers, respond, session = stage5Session([alpha])) =>
+    stage5Renderer({ markup, i18n, app, preload }, session, handlers, respond);
+  const workspaceButton = (byId, entry) => byId("workspace-list").children
+    .map(row => row.children[0]).find(button => button.dataset.workspace === entry.id);
+  const badge = button => button.children.find(node => node.className === "badge workspace-status");
+
+  await t.test("recovery retains drafts and the selected view, discards old approvals and restarts once per click", async () => {
+    const recovered = stage5Workspace("alpha", "running", { token: "synthetic-token-alpha-restarted" });
+    let restart = Promise.withResolvers();
+    const { byId, click, calls, requests, emitSession, tick, afterEvents, i18n: { t: tr } } = await open({
+      "restart-workspace": () => restart.promise,
+    }, ({ route, token }) => route === "/api/studio/approvals" && token === alpha.token ? {
+      ok: true,
+      json: async () => ({
+        approvals: [{ id: "synthetic-old-approval", source: "solve", command: "synthetic-approval-command" }],
+      }),
+    } : null);
+    const banner = byId("recovery-banner");
+    const restartButton = byId("recovery-restart");
+    const button = () => workspaceButton(byId, alpha);
+    assert.equal(banner.hidden, true);
+    assert.equal(button().children[0].dataset.tone, "good");
+    assert.equal(badge(button()), undefined);
+    click("toggle-terminal");
+    byId("task").value = "synthetic task draft";
+    byId("run-model").value = "synthetic-model";
+    byId("repomap").checked = true;
+    byId("max-steps").value = "7";
+    byId("run-extras").open = true;
+    byId("terminal-input").value = "synthetic terminal draft";
+    click("tab-settings");
+    const expectDraftAndView = () => {
+      assert.equal(byId("task").value, "synthetic task draft");
+      assert.equal(byId("run-model").value, "synthetic-model");
+      assert.equal(byId("repomap").checked, true);
+      assert.equal(byId("max-steps").value, "7");
+      assert.equal(byId("run-extras").open, true);
+      assert.equal(byId("terminal-input").value, "synthetic terminal draft");
+      assert.equal(byId("tab-settings").getAttribute("aria-selected"), "true");
+      assert.equal(byId("side-panel").hidden, false);
+      assert.equal(byId("side-tab-terminal").getAttribute("aria-selected"), "true");
+    };
+    await afterEvents();
+    tick();
+    await afterEvents();
+    expectDraftAndView();
+    assert.equal(byId("approval").hidden, false);
+    assert.equal(byId("approval-command").textContent, "synthetic-approval-command");
+
+    const recovering = stage5Workspace("alpha", "recovering", {
+      lastExitCode: 23, lastExitSignal: "SIGTERM", lastErrorCode: "backend_exited", restartAttempts: 1,
+    });
+    requests.length = 0;
+    emitSession(stage5Session([recovering]));
+    assert.equal(banner.hidden, false);
+    assert.equal(banner.dataset.tone, "warn");
+    assert.equal(byId("recovery-banner-title").textContent, tr("recoveryRecoveringTitle"));
+    assert.equal(byId("recovery-banner-text").textContent, tr("recoveryRecoveringText"));
+    assert.equal(byId("recovery-banner-detail").hidden, false);
+    assert.equal(byId("recovery-banner-detail").textContent, [
+      tr("exitCode", { code: 23 }), tr("recoveryExitSignal", { signal: "SIGTERM" }),
+      tr("recoveryErrorBackendExited"), tr("recoveryAttempts", { count: 1 }),
+    ].join(" · "));
+    assert.equal(restartButton.disabled, true);
+    assert.equal(restartButton.textContent, tr("recoveryRecoveringAction"));
+    assert.equal(badge(button()).textContent, tr("workspaceRecovering"));
+    assert.equal(badge(button()).dataset.tone, "warm");
+    assert.equal(byId("approval").hidden, true);
+    click("approval-allow");
+    click("recovery-restart");
+    tick();
+    await afterEvents();
+    assert.deepEqual(requests, []);
+    assert.equal(calls.some(([name]) => name === "restart-workspace"), false);
+    expectDraftAndView();
+
+    emitSession(stage5Session([{ ...recovering, status: "crashed", lastErrorCode: "backend_restart_failed" }]));
+    assert.equal(banner.hidden, false);
+    assert.equal(banner.dataset.tone, "error");
+    assert.equal(byId("recovery-banner-title").textContent, tr("recoveryCrashedTitle"));
+    assert.equal(byId("recovery-banner-text").textContent, tr("recoveryCrashedText"));
+    assert.ok(byId("recovery-banner-detail").textContent.includes(tr("recoveryErrorRestartFailed")));
+    assert.equal(badge(button()).textContent, tr("workspaceCrashed"));
+    assert.equal(badge(button()).dataset.tone, "bad");
+    assert.equal(restartButton.disabled, false);
+    assert.equal(restartButton.textContent, tr("recoveryRestart"));
+    assert.equal(byId("recovery-banner-error").hidden, true);
+    expectDraftAndView();
+
+    click("recovery-restart");
+    assert.equal(restartButton.disabled, true);
+    assert.equal(restartButton.textContent, tr("recoveryRestarting"));
+    click("recovery-restart");
+    assert.deepEqual(calls.filter(([name]) => name === "restart-workspace"), [["restart-workspace", alpha.id]]);
+    restart.reject(new Error("synthetic-restart-failure"));
+    await afterEvents();
+    assert.equal(restartButton.disabled, false);
+    assert.equal(byId("recovery-banner-error").hidden, false);
+    assert.equal(byId("recovery-banner-error").textContent, tr("recoveryFailed"));
+    expectDraftAndView();
+
+    restart = Promise.withResolvers();
+    click("recovery-restart");
+    assert.equal(byId("recovery-banner-error").hidden, true);
+    restart.resolve(stage5Session([recovered]));
+    await afterEvents();
+    assert.equal(banner.hidden, true);
+    expectDraftAndView();
+    assert.equal(badge(button()), undefined);
+    assert.equal(byId("approval").hidden, true);
+    assert.deepEqual(calls.filter(([name]) => name === "restart-workspace"), [
+      ["restart-workspace", alpha.id], ["restart-workspace", alpha.id],
+    ]);
+    assert.ok(requests.some(request => request.route === "/api/studio/status" && request.token === recovered.token));
+    assert.ok(requests.every(({ method, token }) => method === "GET" && token === recovered.token));
+  });
+
+  await t.test("a healthy workbench remains selectable and polling skips tokenless workspaces", async () => {
+    const crashed = stage5Workspace("alpha", "crashed");
+    const tokenless = stage5Workspace("beta", "running", { token: null });
+    const { byId, click, calls, requests, emitSession, tick, afterEvents } = await open({
+      "select-workspace": () => stage5Session([crashed, beta], beta),
+    }, undefined, stage5Session([crashed, beta]));
+    assert.equal(byId("recovery-banner").hidden, false);
+    assert.equal(workspaceButton(byId, alpha).getAttribute("aria-current"), "true");
+    workspaceButton(byId, beta).click();
+    await afterEvents();
+    assert.deepEqual(calls.filter(([name]) => name === "select-workspace"), [["select-workspace", beta.id]]);
+    assert.equal(byId("recovery-banner").hidden, true);
+    assert.equal(workspaceButton(byId, beta).getAttribute("aria-current"), "true");
+    assert.equal(workspaceButton(byId, alpha).getAttribute("aria-current"), "false");
+    assert.equal(badge(workspaceButton(byId, alpha)).dataset.tone, "bad");
+    assert.equal(badge(workspaceButton(byId, beta)), undefined);
+    assert.equal(workspaceButton(byId, beta).children[0].dataset.tone, "good");
+
+    click("toggle-terminal");
+    await afterEvents();
+    requests.length = 0;
+    tick();
+    await afterEvents();
+    assert.deepEqual(requests.map(({ route, token }) => [route, token]), [
+      ["/api/studio/solve/jobs", beta.token], ["/api/studio/approvals", beta.token],
+      ["/api/studio/terminal/status", beta.token],
+    ]);
+    emitSession(stage5Session([crashed, tokenless], tokenless));
+    await afterEvents();
+    requests.length = 0;
+    tick();
+    await afterEvents();
+    assert.deepEqual(requests, []);
+    assert.equal(byId("side-tab-terminal").getAttribute("aria-selected"), "true");
+  });
+
+  await t.test("updates render every state, channel, block reason, error and recovery notice", async () => {
+    const candidate = "1.4.0-beta.1";
+    const { byId, click, calls, emitUpdate, afterEvents, i18n: { t: tr } } = await open({
+      "set-update-channel": channel => ({ channel, status: "idle", appVersion: "1.3.0" }),
+      "check-updates": () => ({ channel: "beta", status: "downloaded", updateVersion: candidate }),
+      "install-update": () => ({ channel: "beta", status: "blocked", blockedReason: "active_jobs" }),
+    });
+    const banner = byId("update-banner");
+    const card = byId("update-status-text");
+    const stable = byId("update-channel-stable");
+    const betaChannel = byId("update-channel-beta");
+    const expectChannel = channel => {
+      assert.equal(stable.getAttribute("aria-pressed"), String(channel === "stable"));
+      assert.equal(betaChannel.getAttribute("aria-pressed"), String(channel === "beta"));
+    };
+    assert.equal(byId("update-version").textContent, "v1.3.0");
+    click("tab-settings");
+    assert.equal(byId("settings").hidden, false);
+    expectChannel("stable");
+    click("update-channel-beta");
+    await afterEvents();
+    expectChannel("beta");
+    click("update-channel-stable");
+    await afterEvents();
+    expectChannel("stable");
+    click("update-channel-stable");
+    assert.deepEqual(calls.filter(([name]) => name === "set-update-channel"), [
+      ["set-update-channel", "beta"], ["set-update-channel", "stable"],
+    ]);
+
+    for (const [status, suffix, tone, busy] of [
+      ["unsupported", "Unsupported", "", false], ["idle", "Idle", "", false],
+      ["checking", "Checking", "warm", true], ["up_to_date", "UpToDate", "good", false],
+      ["blocked", "Blocked", "bad", false], ["downloading", "Downloading", "warm", true],
+      ["downloaded", "Downloaded", "good", false], ["installing", "Installing", "warm", true],
+      ["error", "Error", "bad", false],
+    ]) {
+      const ready = status === "downloaded";
+      emitUpdate({ status, ...(ready ? { updateVersion: candidate } : {}) });
+      const statusBadge = byId("update-status-badge");
+      assert.equal(statusBadge.textContent, tr("updateBadge" + suffix), status);
+      assert.equal(statusBadge.dataset.tone, tone, status);
+      assert.equal(card.textContent, tr("updateStatus" + suffix)
+        + (ready ? " " + tr("updateAvailableVersion", { version: candidate }) : ""), status);
+      assert.equal(byId("update-check").disabled, busy, status);
+      assert.equal(byId("update-install").hidden, !ready, status);
+      assert.equal(byId("update-install").disabled, !ready, status);
+      assert.equal(byId("update-install-hint").hidden, !ready, status);
+      assert.equal(banner.hidden, !ready, status);
+      if (ready) {
+        assert.equal(banner.dataset.tone, "info");
+        assert.equal(byId("update-banner-title").textContent, tr("updateReadyTitle"));
+        assert.equal(byId("update-banner-text").textContent, tr("updateReadyText", { version: candidate }));
+        assert.equal(byId("update-banner-install").hidden, false);
+        assert.equal(byId("update-banner-install").disabled, false);
+      }
+    }
+    for (const [blockedReason, suffix] of [
+      ["unsigned_dev", "UnsignedDev"], ["linux_deb_manual", "LinuxDebManual"],
+      ["rollout_paused", "RolloutPaused"], ["outside_rollout", "OutsideRollout"],
+      ["release_changed", "ReleaseChanged"], ["active_jobs", "ActiveJobs"],
+      ["workspace_unavailable", "WorkspaceUnavailable"], ["workspace_busy", "WorkspaceBusy"],
+      ["draft_confirmation_canceled", "DraftConfirmationCanceled"],
+    ]) {
+      const status = ["unsigned_dev", "linux_deb_manual"].includes(blockedReason) ? "unsupported" : "blocked";
+      emitUpdate({ status, blockedReason });
+      assert.ok(card.textContent.endsWith(tr("updateBlocked" + suffix)), blockedReason);
+      assert.equal(banner.hidden, true, blockedReason);
+    }
+    for (const [errorCode, suffix] of [
+      ["signature_invalid", "SignatureInvalid"], ["checksum_mismatch", "ChecksumMismatch"],
+      ["network_error", "Network"], ["update_failed", "Failed"],
+    ]) {
+      emitUpdate({ status: "error", errorCode });
+      assert.equal(card.textContent, tr("updateStatusError") + " " + tr("updateError" + suffix), errorCode);
+      assert.equal(banner.hidden, true, errorCode);
+    }
+    for (const [migrationNotice, suffix] of [
+      ["signed_repair_required", "SignedRepairRequired"], ["upgrade_backup_preserved", "UpgradeBackupPreserved"],
+      ["rollback_reconciliation_required", "RollbackReconciliation"],
+      ["migration_reconciliation_required", "MigrationReconciliation"], ["upgrade_start_failed", "UpgradeStartFailed"],
+    ]) {
+      emitUpdate({ migrationNotice });
+      assert.equal(banner.hidden, false, migrationNotice);
+      assert.equal(banner.dataset.tone, "warn", migrationNotice);
+      assert.equal(byId("update-banner-title").textContent, tr("updateAttentionTitle"));
+      assert.equal(byId("update-banner-text").textContent, tr("updateMigration" + suffix), migrationNotice);
+      assert.ok(card.textContent.endsWith(tr("updateMigration" + suffix)), migrationNotice);
+      assert.equal(byId("update-banner-install").hidden, true, migrationNotice);
+      assert.equal(byId("update-banner-install").disabled, true, migrationNotice);
+    }
+    emitUpdate({ rollbackAvailable: true, previousVersion: "1.2.0" });
+    const rollback = tr("updateRollbackAvailable", { version: "1.2.0" });
+    assert.equal(banner.hidden, false);
+    assert.equal(byId("update-banner-text").textContent, rollback);
+    assert.ok(card.textContent.endsWith(rollback));
+    click("tab-solve");
+    click("update-banner-settings");
+    assert.equal(byId("tab-settings").getAttribute("aria-selected"), "true");
+    emitUpdate({ rollbackAvailable: true });
+    assert.equal(byId("update-banner-text").textContent, tr("updateRollbackAvailableUnknown"));
+    assert.ok(card.textContent.endsWith(tr("updateRollbackAvailableUnknown")));
+    emitUpdate({ rollbackAvailable: false, previousVersion: "1.2.0", rolloutPercent: 25 });
+    assert.equal(banner.hidden, true);
+    assert.equal(card.textContent, tr("updateStatusIdle") + " " + tr("updateRolloutPercent", { percent: 25 }));
+    emitUpdate({ rolloutPaused: true, rolloutPercent: 25 });
+    assert.equal(card.textContent, tr("updateStatusIdle") + " " + tr("updateRolloutPaused"));
+
+    click("update-check");
+    await afterEvents();
+    expectChannel("beta");
+    assert.equal(banner.hidden, false);
+    click("update-banner-install");
+    await afterEvents();
+    assert.deepEqual(calls.filter(([name]) => ["check-updates", "install-update"].includes(name)), [
+      ["check-updates"], ["install-update"],
+    ]);
+    assert.equal(banner.hidden, true);
+    assert.ok(card.textContent.endsWith(tr("updateBlockedActiveJobs")));
+  });
+
+  await t.test("budget actions, diagnostic tabs and export results redraw in both languages and unsubscribe on pagehide", async () => {
+    const fileName = "synthetic-diagnostics.zip";
+    const preview = {
+      generatedAt: "2026-01-02T03:04:05.000Z", offline: true,
+      files: [
+        { name: "summary.json", content: '{"fixture":"synthetic-summary"}' },
+        { name: "workspaces.json", content: '{"fixture":"synthetic-workspaces"}' },
+      ],
+    };
+    let exportResult = Promise.withResolvers();
+    const { byId, click, calls, document, window, ipc, emitSession, emitUpdate, afterEvents, i18n: { dictionaries } } =
+      await open({
+        "preview-diagnostics": () => preview,
+        "export-diagnostics": () => exportResult.promise,
+      }, ({ route }) => route === "/api/studio/solve/start" ? {
+        ok: false, status: 409,
+        json: async () => ({ error: "synthetic-internal-detail", error_code: "budget_reconciliation_required" }),
+      } : null);
+
+    byId("task").value = "synthetic reconciliation task";
+    assert.equal(byId("start").disabled, false);
+    byId("solve-form").dispatchEvent(new Event("submit", { cancelable: true }));
+    await afterEvents();
+    const error = byId("solve-message");
+    const actions = () => error.children.filter(node => node.tag === "button");
+    assert.ok(error.textContent.includes(dictionaries["zh-CN"].errorBudgetReconciliation));
+    assert.ok(error.textContent.includes("budget_reconciliation_required"));
+    assert.doesNotMatch(error.textContent, /synthetic-internal-detail/);
+    assert.deepEqual(actions().map(node => node.textContent), [
+      dictionaries["zh-CN"].errorOpenDiagnostics, dictionaries["zh-CN"].errorOpenSettings,
+    ]);
+    click("lang-en");
+    assert.ok(error.textContent.includes(dictionaries.en.errorBudgetReconciliation));
+    assert.deepEqual(actions().map(node => node.textContent), [
+      dictionaries.en.errorOpenDiagnostics, dictionaries.en.errorOpenSettings,
+    ]);
+    click("lang-zh");
+    actions()[1].click();
+    assert.equal(byId("tab-settings").getAttribute("aria-selected"), "true");
+    click("tab-solve");
+    actions()[0].click();
+    const modal = byId("diagnostics-modal");
+    assert.equal(modal.hidden, false);
+    assert.equal(document.activeElement, byId("diagnostics-close"));
+    assert.equal(byId("diagnostics-save").disabled, true);
+    await afterEvents();
+    const tabs = () => byId("diagnostics-tabs").children;
+    assert.deepEqual(tabs().map(node => node.textContent), preview.files.map(file => file.name));
+    assert.equal(tabs()[0].getAttribute("aria-pressed"), "true");
+    assert.equal(tabs()[1].getAttribute("aria-pressed"), "false");
+    assert.equal(byId("diagnostics-content").textContent, preview.files[0].content);
+    tabs()[1].click();
+    assert.equal(tabs()[0].getAttribute("aria-pressed"), "false");
+    assert.equal(tabs()[1].getAttribute("aria-pressed"), "true");
+    assert.equal(byId("diagnostics-content").textContent, preview.files[1].content);
+    assert.equal(byId("diagnostics-offline").hidden, false);
+    assert.equal(byId("diagnostics-offline-note").hidden, false);
+    assert.equal(byId("diagnostics-offline").textContent, dictionaries["zh-CN"].diagnosticsOfflineBadge);
+
+    click("diagnostics-save");
+    assert.equal(byId("diagnostics-save").disabled, true);
+    assert.equal(byId("diagnostics-message").textContent, dictionaries["zh-CN"].diagnosticsSaving);
+    exportResult.resolve({ saved: true, fileName, bytes: 321 });
+    await afterEvents();
+    assert.equal(byId("diagnostics-message").hidden, false);
+    assert.ok(byId("diagnostics-message").textContent.includes(fileName));
+    assert.ok(byId("diagnostics-message").textContent.includes("321"));
+    assert.equal(byId("diagnostics-save").disabled, false);
+    exportResult = Promise.withResolvers();
+    click("diagnostics-save");
+    exportResult.resolve({ canceled: true });
+    await afterEvents();
+    assert.equal(byId("diagnostics-message").textContent, dictionaries["zh-CN"].diagnosticsCanceled);
+    assert.deepEqual(calls.filter(([name]) => ["preview-diagnostics", "export-diagnostics"].includes(name)), [
+      ["preview-diagnostics"], ["export-diagnostics"], ["export-diagnostics"],
+    ]);
+
+    emitSession(stage5Session([stage5Workspace("alpha", "crashed")]));
+    emitUpdate({ channel: "beta", status: "error", migrationNotice: "upgrade_start_failed" });
+    for (const [id, lang] of [["lang-en", "en"], ["lang-zh", "zh-CN"]]) {
+      click(id);
+      const dict = dictionaries[lang];
+      assert.equal(document.documentElement.lang, lang);
+      assert.equal(byId(id).getAttribute("aria-pressed"), "true");
+      assert.equal(byId("recovery-banner-title").textContent, dict.recoveryCrashedTitle);
+      assert.equal(badge(workspaceButton(byId, alpha)).textContent, dict.workspaceCrashed);
+      assert.equal(byId("update-banner-title").textContent, dict.updateAttentionTitle);
+      assert.equal(byId("update-banner-text").textContent, dict.updateMigrationUpgradeStartFailed);
+      assert.equal(byId("update-status-badge").textContent, dict.updateBadgeError);
+      assert.equal(byId("update-channel-beta").textContent, dict.updateChannelBeta);
+      assert.equal(byId("diagnostics-title").textContent, dict.diagnosticsTitle);
+      assert.equal(byId("diagnostics-offline").textContent, dict.diagnosticsOfflineBadge);
+      assert.equal(byId("diagnostics-offline-note").textContent, dict.diagnosticsOfflineNote);
+      assert.equal(byId("diagnostics-message").textContent, dict.diagnosticsCanceled);
+      assert.equal(byId("diagnostics-content").textContent, preview.files[1].content);
+      assert.equal(tabs()[1].getAttribute("aria-pressed"), "true");
+    }
+
+    document.dispatchEvent(Object.assign(new Event("keydown"), { key: "Enter" }));
+    assert.equal(modal.hidden, false);
+    document.dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape" }));
+    assert.equal(modal.hidden, true);
+    click("update-banner-diagnostics");
+    await afterEvents();
+    assert.equal(modal.hidden, false);
+    assert.equal(byId("diagnostics-content").textContent, preview.files[0].content);
+    click("diagnostics-close");
+    assert.equal(modal.hidden, true);
+    const channels = ["harness:session-changed", "harness:update-state", "harness:browser-state"];
+    assert.deepEqual(channels.map(name => ipc.listenerCount(name)), [1, 1, 1]);
+    window.dispatchEvent(new Event("pagehide"));
+    assert.deepEqual(channels.map(name => ipc.listenerCount(name)), [0, 0, 0]);
+    emitSession(stage5Session([alpha]));
+    emitUpdate({ status: "up_to_date" });
+    assert.equal(byId("recovery-banner").hidden, false);
+    assert.equal(byId("update-status-badge").textContent, dictionaries["zh-CN"].updateBadgeError);
   });
 });
 
