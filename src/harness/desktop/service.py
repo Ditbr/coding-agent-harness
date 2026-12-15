@@ -343,7 +343,8 @@ def _terminal_argv(repo: Path, directory: Path, command: str) -> list[str]:
         mounts = [part for path in ("/usr", "/bin", "/lib", "/lib64")
                   if Path(path).exists() for part in ("--ro-bind", path, path)]
         return [bwrap, "--unshare-all", "--die-with-parent", "--dev", "/dev", *mounts,
-                "--bind", str(repo), str(repo), "--chdir", str(directory), "--", *shell]
+                "--bind", str(repo), str(repo), "--remount-ro", "/",
+                "--chdir", str(directory), "--", *shell]
     raise ValueError("Terminal workspace sandbox is unavailable")
 
 

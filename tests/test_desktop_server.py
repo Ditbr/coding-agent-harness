@@ -1948,6 +1948,22 @@ def test_terminal_argv_requires_an_os_sandbox(tmp_path, monkeypatch, platform):
         desktop_service._terminal_argv(tmp_path, tmp_path, "echo fixture")
 
 
+def test_terminal_argv_linux_remounts_root_read_only_after_workspace_bind(tmp_path, monkeypatch):
+    monkeypatch.setattr(desktop_service, "os", SimpleNamespace(name="posix", defpath=os.defpath))
+    monkeypatch.setattr(desktop_service.sys, "platform", "linux")
+    monkeypatch.setattr(desktop_service.shutil, "which", lambda _name, *, path: "/usr/bin/bwrap")
+    repo = tmp_path / "workspace"
+
+    argv = desktop_service._terminal_argv(repo, repo, "echo fixture")
+
+    bind_index = argv.index("--bind")
+    remount_index = argv.index("--remount-ro")
+    assert argv[bind_index:bind_index + 3] == ["--bind", str(repo), str(repo)]
+    assert argv[remount_index:remount_index + 2] == ["--remount-ro", "/"]
+    assert bind_index + 3 <= remount_index
+    assert remount_index + 2 <= argv.index("--")
+
+
 def test_terminal_cwd_and_result(terminal_sandbox, workspace, tmp_path, monkeypatch):
     studio = terminal_sandbox
     monkeypatch.setenv("LLM_API_KEY", KEY)
