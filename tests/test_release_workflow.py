@@ -436,7 +436,6 @@ def test_desktop_preview_native_unsigned_builds(preview_workflow: dict) -> None:
     steps = build["steps"]
     commands = "\n".join(step.get("run", "") for step in steps)
     assert commands.index("scripts/build_desktop_backend.py --verify-only") < commands.index("npm --prefix desktop ci")
-    assert 'config["publish"] = None' in commands
     platform_steps = {step["if"]: step for step in steps if "if" in step}
     mac = platform_steps["runner.os == 'macOS'"]
     windows = platform_steps["runner.os == 'Windows'"]
@@ -451,7 +450,8 @@ def test_desktop_preview_native_unsigned_builds(preview_workflow: dict) -> None:
                    "-c.mac.hardenedRuntime=false", "-c.dmg.sign=false", "lipo -archs"):
         assert option in mac["run"]
     assert windows["shell"] == "pwsh"
-    assert "--win nsis --x64 --publish never -c.win.forceCodeSigning=false" in windows["run"]
+    assert '--win nsis --x64 --publish never "-c.win.forceCodeSigning=false"' in windows["run"]
+    assert not re.search(r"(?<!\S)-c\.win\.forceCodeSigning=false(?=\s|$)", windows["run"])
     assert "--linux AppImage deb --x64" in linux["run"]
     assert "dpkg-deb -x" in linux["run"] and "--appimage-extract" in linux["run"]
     assert [step["with"] for step in steps if step.get("uses", "").startswith("actions/upload-artifact@")] == [
@@ -488,6 +488,23 @@ def run_preview_python(step: dict, cwd: Path) -> subprocess.CompletedProcess[str
     _, script = step["run"].split("python - <<'PY'\n", 1)
     return subprocess.run([sys.executable, "-c", script.split("\nPY\n", 1)[0]],
                           cwd=cwd, check=False, capture_output=True, text=True)
+
+
+def test_desktop_preview_writes_unsigned_builder_config(
+    preview_workflow: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    step = next(step for step in preview_workflow["jobs"]["build-matrix"]["steps"]
+                if step.get("name") == "Write unsigned preview builder config")
+    assert_passed(run_preview_python(step, ROOT))
+
+    config = json.loads((tmp_path / "desktop-preview.json").read_text(encoding="utf-8"))
+    assert config["publish"] is None
+    assert config["mac"]["forceCodeSigning"] is False
+    assert config["mac"]["identity"] is None
+    assert config["mac"]["hardenedRuntime"] is False
+    assert config["dmg"]["sign"] is False
+    assert config["win"]["forceCodeSigning"] is False
 
 
 @pytest.mark.parametrize(("tag", "accepted"), [
