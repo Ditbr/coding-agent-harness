@@ -47,6 +47,22 @@ sha256sum -c SHA256SUMS.txt   # 下载完整资产时
 
 AppImage 可用 `chmod +x` 赋予执行权限；Debian 系发行版可用 `sudo apt install ./Coding-Agent-Harness-1.3.0-amd64.deb`。下载不可变发行资产时，还可用 `gh release verify-asset <标签> <文件> --repo Ditbr/coding-agent-harness` 验证发行证明。 [GitHub 发行证明](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases)
 
+## 未签名预览构建 / Unsigned preview builds
+
+在 GitHub Actions 手动运行 **Desktop unsigned preview**，完成后下载 `desktop-unsigned-preview-<运行编号>`。勾选 `create_draft_release` 可另建标记为 **Unsigned Preview** 的预发布草稿。预览版未经 Apple 公证，未作 Windows Authenticode 签名，应用内自动更新已禁用。更新预览版时请手动下载并校验新安装包。
+
+Run **Desktop unsigned preview** manually in GitHub Actions and download `desktop-unsigned-preview-<run_number>` from the completed run. Enable `create_draft_release` to also create an **Unsigned Preview** prerelease draft. Preview builds have no Apple notarization or Windows Authenticode signing. In-app automatic updates are disabled. Download and verify each new preview manually.
+
+安装前从同一次运行下载 `SHA256SUMS.txt`，将所选安装包的 SHA-256 与清单中的同名条目核对。完整下载时，在解压目录运行 `shasum -a 256 -c SHA256SUMS.txt`（macOS）或 `sha256sum -c SHA256SUMS.txt`（Linux）。
+
+Before installation, compare the package's SHA-256 with its entry in `SHA256SUMS.txt` from the same run. For a complete bundle, run `shasum -a 256 -c SHA256SUMS.txt` on macOS or `sha256sum -c SHA256SUMS.txt` on Linux from the extracted directory.
+
+| 平台 / Platform | 单文件校验 / Single-file check | 首次打开 / First launch |
+| --- | --- | --- |
+| macOS | `shasum -a 256 <file>` | 若 Gatekeeper 拦截，确认来源后在「系统设置 → 隐私与安全性」选择「仍要打开」。 If Gatekeeper blocks the app, confirm the source and choose **Open Anyway** in **System Settings → Privacy & Security**. [Apple Support](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac) |
+| Windows | `Get-FileHash -Algorithm SHA256 -LiteralPath <file>` | 若 SmartScreen 提示，确认来源且系统策略允许时选择「更多信息 → 仍要运行」。 If SmartScreen warns, confirm the source and choose **More info → Run anyway** when policy allows. [Microsoft Learn](https://learn.microsoft.com/en-us/windows/security/operating-system-security/virus-and-threat-protection/microsoft-defender-smartscreen/) |
+| Linux | `sha256sum <file>` | 运行前用 `chmod +x <AppImage>` 赋予执行权限，或用 `sudo apt install ./<file>.deb` 安装。 Make the AppImage executable with `chmod +x <AppImage>` or install the Debian package with `sudo apt install ./<file>.deb`. |
+
 ## 首次启动与日常使用
 
 在「快速开始」配置模型与预算、测试连接，再选一个目录。信任你管理的仓库后，可用 Git 差异、任务修改与撤销。受限模式保留文件浏览。打包版使用安装目录内的后端。内嵌后端异常时，可用同版本已验签安装包修复。左下角可实时切换 `中文` / `EN`。

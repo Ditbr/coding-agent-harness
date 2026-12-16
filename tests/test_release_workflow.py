@@ -368,3 +368,204 @@ def test_compliance_files_and_relative_documentation_links() -> None:
     signoff = (ROOT / "docs/release-signoff-template.md").read_text()
     assert len(re.findall(r"^\| [1-9] \|", signoff, re.MULTILINE)) == 9
     assert len(re.findall(r"^\| Day [1-7] \|", signoff, re.MULTILINE)) == 7
+
+
+PREVIEW_WORKFLOW = ROOT / ".github/workflows/desktop-preview.yml"
+
+
+@pytest.fixture
+def preview_workflow() -> dict:
+    return yaml.load(PREVIEW_WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+
+
+def test_desktop_preview_dispatch_permissions_and_gates(preview_workflow: dict) -> None:
+    assert preview_workflow["name"] == "Desktop unsigned preview"
+    assert set(preview_workflow["on"]) == {"workflow_dispatch"}
+    inputs = preview_workflow["on"]["workflow_dispatch"]["inputs"]
+    assert {key: (value["type"], value["default"]) for key, value in inputs.items()} == {
+        "create_draft_release": ("boolean", "false"), "preview_tag": ("string", ""),
+    }
+    assert preview_workflow["permissions"] == {"contents": "read"}
+    assert preview_workflow["concurrency"] == {
+        "group": "desktop-preview-${{ github.ref }}", "cancel-in-progress": "false",
+    }
+    assert preview_workflow["env"] == {"PYTHON_VERSION": "3.12", "NODE_VERSION": "24", "PYINSTALLER_VERSION": "6.22.3"}
+    assert "secrets." not in PREVIEW_WORKFLOW.read_text(encoding="utf-8").lower()
+
+    jobs = preview_workflow["jobs"]
+    assert set(jobs) == {"verify", "build-matrix", "assemble-preview"}
+    assert {name: job["permissions"] for name, job in jobs.items() if "permissions" in job} == {
+        "assemble-preview": {"contents": "write"},
+    }
+    assert jobs["build-matrix"]["needs"] == "verify"
+    assert jobs["assemble-preview"]["needs"] == ["verify", "build-matrix"]
+    for name, job in jobs.items():
+        ref = "github.sha" if name == "verify" else "needs.verify.outputs.commit"
+        assert job["steps"][0] == {
+            "uses": "actions/checkout@v4", "with": {"ref": f"${{{{ {ref} }}}}", "persist-credentials": "false"},
+        }
+        for step in job["steps"]:
+            assert not re.search(r"\$\{\{[^}]*\binputs\s*[.\[]", step.get("run", ""), re.IGNORECASE)
+
+    verify = jobs["verify"]["steps"]
+    version_step = next(step for step in verify if step.get("id") == "version")
+    assert version_step["env"] == {"PREVIEW_TAG_INPUT": "${{ inputs.preview_tag }}"}
+    commands = "\n".join(step.get("run", "") for step in verify)
+    for command in (
+        ".venv/bin/ruff check src tests scripts",
+        (".venv/bin/mypy src/harness scripts/verify_release_bundle.py "
+         "scripts/generate_release_checksums.py scripts/build_desktop_backend.py"),
+        ".venv/bin/pytest -q tests/test_desktop_server.py tests/test_desktop_history.py tests/test_release_workflow.py",
+        "npm --prefix desktop ci && npm --prefix desktop test",
+    ):
+        assert command in commands
+
+
+def test_desktop_preview_native_unsigned_builds(preview_workflow: dict) -> None:
+    build = preview_workflow["jobs"]["build-matrix"]
+    assert build["runs-on"] == "${{ matrix.runner }}"
+    assert build["timeout-minutes"] == "60"
+    assert build["strategy"]["fail-fast"] == "false"
+    assert [(row["target"], row["runner"], row["arch"], row["runner-arch"])
+            for row in build["strategy"]["matrix"]["include"]] == [
+        ("macos-arm64", "macos-15", "arm64", "ARM64"),
+        ("macos-x64", "macos-15-intel", "x64", "X64"),
+        ("windows-x64", "windows-2025", "x64", "X64"),
+        ("linux-x64", "ubuntu-22.04", "x64", "X64"),
+    ]
+    steps = build["steps"]
+    commands = "\n".join(step.get("run", "") for step in steps)
+    assert commands.index("scripts/build_desktop_backend.py --verify-only") < commands.index("npm --prefix desktop ci")
+    assert 'config["publish"] = None' in commands
+    platform_steps = {step["if"]: step for step in steps if "if" in step}
+    mac = platform_steps["runner.os == 'macOS'"]
+    windows = platform_steps["runner.os == 'Windows'"]
+    linux = platform_steps["runner.os == 'Linux'"]
+    for step in (mac, windows, linux):
+        assert "--publish never" in step["run"]
+        assert "desktop-preview.json" in step["run"]
+        assert "app-update.yml" in step["run"]
+    for step in (mac, windows):
+        assert step["env"]["CSC_IDENTITY_AUTO_DISCOVERY"] == "false"
+    for option in ('--mac dmg zip "--$RELEASE_ARCH"', "-c.mac.forceCodeSigning=false", "-c.mac.identity=null",
+                   "-c.mac.hardenedRuntime=false", "-c.dmg.sign=false", "lipo -archs"):
+        assert option in mac["run"]
+    assert windows["shell"] == "pwsh"
+    assert "--win nsis --x64 --publish never -c.win.forceCodeSigning=false" in windows["run"]
+    assert "--linux AppImage deb --x64" in linux["run"]
+    assert "dpkg-deb -x" in linux["run"] and "--appimage-extract" in linux["run"]
+    assert [step["with"] for step in steps if step.get("uses", "").startswith("actions/upload-artifact@")] == [
+        {"name": "preview-${{ matrix.target }}-${{ github.run_attempt }}", "path": "candidate/",
+         "if-no-files-found": "error", "compression-level": "0"},
+    ]
+
+
+def test_desktop_preview_bundle_checksums_and_optional_draft(preview_workflow: dict) -> None:
+    steps = preview_workflow["jobs"]["assemble-preview"]["steps"]
+    assert [step["with"] for step in steps if step.get("uses", "").startswith("actions/download-artifact@")] == [
+        {"pattern": "preview-*-${{ github.run_attempt }}", "path": "native-artifacts", "merge-multiple": "false"},
+    ]
+    assemble = next(step for step in steps if step.get("name") == "Assemble and verify the preview bundle")
+    checksums = "python scripts/generate_release_checksums.py --dir bundle"
+    assert assemble["run"].strip().splitlines()[-2:] == [
+        f"{checksums} --output bundle/{SUMS} --all-files", f"{checksums} --verify bundle/{SUMS}",
+    ]
+    upload = next(step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@"))
+    assert upload["with"] == {
+        "name": "desktop-unsigned-preview-${{ github.run_number }}", "path": "bundle/",
+        "if-no-files-found": "error", "compression-level": "0",
+    }
+    draft = steps[-1]
+    assert draft["if"] == "${{ inputs.create_draft_release }}"
+    assert steps.index(assemble) < steps.index(upload) < steps.index(draft)
+    assert draft["run"].index('"refs/tags/$PREVIEW_TAG"') < draft["run"].index('gh release create "$PREVIEW_TAG"')
+    assert '--draft --prerelease --title "Coding Agent Harness $PREVIEW_TAG (Unsigned Preview)"' in draft["run"]
+    assert "--notes-file - bundle/*" in draft["run"]
+    assert "gh release edit" not in draft["run"]
+
+
+def run_preview_python(step: dict, cwd: Path) -> subprocess.CompletedProcess[str]:
+    _, script = step["run"].split("python - <<'PY'\n", 1)
+    return subprocess.run([sys.executable, "-c", script.split("\nPY\n", 1)[0]],
+                          cwd=cwd, check=False, capture_output=True, text=True)
+
+
+@pytest.mark.parametrize(("tag", "accepted"), [
+    ("", True), ("v1.4.0-preview.QA-1.2", True), ("v1.4.0", False), ("v1.4.0-beta.1", False),
+    ("v01.4.0-preview.1", False), ("v1.4.0-preview.1..2", False), ("v1.4.0-preview.1\nversion=bad", False),
+    ("v1.4.0-preview.1$(false)", False),
+])
+def test_desktop_preview_validates_tags_offline(
+    preview_workflow: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tag: str, accepted: bool,
+) -> None:
+    output = tmp_path / "outputs"
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    monkeypatch.setenv("GITHUB_SHA", commit)
+    monkeypatch.setenv("GITHUB_RUN_NUMBER", "42")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("PREVIEW_TAG_INPUT", tag)
+    step = next(step for step in preview_workflow["jobs"]["verify"]["steps"] if step.get("id") == "version")
+    result = run_preview_python(step, ROOT)
+    if accepted:
+        assert_passed(result)
+        version = json.loads((ROOT / "desktop/package.json").read_text())["version"]
+        assert output.read_text().splitlines() == [
+            f"commit={commit}", f"version={version}", f"preview-tag={tag or f'v{version}-preview.42'}",
+        ]
+    else:
+        assert result.returncode != 0
+        assert not output.exists()
+
+
+@pytest.mark.parametrize(("case", "error"), [
+    ("complete", ""), ("missing-target", "four native preview artifacts"),
+    ("latest.yml", "Unexpected update metadata"), ("installer.exe.blockmap", "Unexpected update metadata"),
+    ("wrong-commit", "Invalid unsigned preview metadata"), ("wrong-version", "Invalid unsigned preview metadata"),
+    ("signed", "Invalid unsigned preview metadata"), ("notarized", "Invalid unsigned preview metadata"),
+    ("numeric-flag", "Invalid unsigned preview metadata"), ("wrong-assets", "Invalid unsigned preview metadata"),
+])
+def test_desktop_preview_assembles_allowlisted_assets_offline(
+    preview_workflow: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, error: str,
+) -> None:
+    version = "1.4.0"
+    attempt = "2"
+    monkeypatch.setenv("RELEASE_COMMIT", COMMIT)
+    monkeypatch.setenv("RELEASE_VERSION", version)
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", attempt)
+    (tmp_path / NOTICES).write_bytes(b"synthetic notices")
+    expected_bundle = {NOTICES}
+    for target, extensions in TARGETS.items():
+        if target == "macos-x64" and case == "missing-target":
+            continue
+        dist, _ = make_candidate(tmp_path, f"v{version}", target)
+        directory = tmp_path / "native-artifacts" / f"preview-{target}-{attempt}"
+        directory.mkdir(parents=True)
+        assets = sorted(path.name for path in dist.iterdir() if path.suffix[1:] in extensions)
+        for name in assets:
+            (directory / name).write_bytes((dist / name).read_bytes())
+        expected_bundle.update(assets)
+        metadata = {
+            "target": target, "arch": target.rsplit("-", 1)[1], "version": version, "commit": COMMIT,
+            "signed": False, "notarized": False, "unsigned_preview": True, "assets": assets,
+        }
+        if target == "windows-x64":
+            if case.endswith((".yml", ".blockmap")):
+                (directory / case).write_bytes(b"synthetic update metadata")
+            metadata.update({
+                "wrong-commit": {"commit": "b" * 40}, "wrong-version": {"version": "1.4.1"},
+                "signed": {"signed": True}, "notarized": {"notarized": True},
+                "numeric-flag": {"unsigned_preview": 1}, "wrong-assets": {"assets": []},
+            }.get(case, {}))
+        write_json(directory / "preview-metadata.json", metadata)
+
+    step = next(step for step in preview_workflow["jobs"]["assemble-preview"]["steps"]
+                if step.get("name") == "Assemble and verify the preview bundle")
+    result = run_preview_python(step, tmp_path)
+    bundle = tmp_path / "bundle"
+    if error:
+        assert result.returncode != 0
+        assert error in result.stderr
+        assert not bundle.exists()
+    else:
+        assert_passed(result)
+        assert {path.name for path in bundle.iterdir()} == expected_bundle

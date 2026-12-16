@@ -1,0 +1,389 @@
+name: Desktop unsigned preview
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_draft_release:
+        type: boolean
+        default: false
+        description: "Create a GitHub Draft Prerelease labeled Unsigned Preview"
+      preview_tag:
+        type: string
+        default: ""
+        description: "Optional tag for draft release (e.g. v1.4.0-preview.1; defaults to v<version>-preview.<run_number>)"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: desktop-preview-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: "3.12"
+  NODE_VERSION: "24"
+  PYINSTALLER_VERSION: "6.22.3"
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.version.outputs.commit }}
+      version: ${{ steps.version.outputs.version }}
+      preview-tag: ${{ steps.version.outputs.preview-tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Resolve commit, version and preview tag
+        id: version
+        env:
+          PREVIEW_TAG_INPUT: ${{ inputs.preview_tag }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          if not re.fullmatch(r"[0-9a-f]{40}", commit) or commit != os.environ["GITHUB_SHA"]:
+              raise SystemExit("Expected the dispatched 40-character commit SHA")
+          version = json.loads(Path("desktop/package.json").read_text(encoding="utf-8"))["version"]
+          if not isinstance(version, str) or not re.fullmatch(
+              r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?", version
+          ):
+              raise SystemExit("Invalid desktop package version")
+
+          preview_tag = os.environ["PREVIEW_TAG_INPUT"]
+          if preview_tag:
+              pattern = r"^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)-preview\.[0-9A-Za-z][0-9A-Za-z.-]*$"
+              if not re.fullmatch(pattern, preview_tag):
+                  raise SystemExit("Expected a preview tag such as v1.4.0-preview.1")
+          else:
+              preview_tag = f"v{version}-preview.{os.environ['GITHUB_RUN_NUMBER']}"
+          subprocess.run(["git", "check-ref-format", f"refs/tags/{preview_tag}"], check=True)
+
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              output.write(f"commit={commit}\nversion={version}\npreview-tag={preview_tag}\n")
+          PY
+      - name: Run Python release gates
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -e ".[dev,repomap]" PyYAML==6.0.4
+          .venv/bin/ruff check src tests scripts
+          .venv/bin/mypy src/harness scripts/verify_release_bundle.py scripts/generate_release_checksums.py scripts/build_desktop_backend.py
+          .venv/bin/pytest -q tests/test_desktop_server.py tests/test_desktop_history.py tests/test_release_workflow.py
+      - name: Run desktop tests
+        run: npm --prefix desktop ci && npm --prefix desktop test
+
+  build-matrix:
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: macos-arm64, runner: macos-15, arch: arm64, runner-arch: ARM64 }
+          - { target: macos-x64, runner: macos-15-intel, arch: x64, runner-arch: X64 }
+          - { target: windows-x64, runner: windows-2025, arch: x64, runner-arch: X64 }
+          - { target: linux-x64, runner: ubuntu-22.04, arch: x64, runner-arch: X64 }
+    env:
+      RELEASE_ARCH: ${{ matrix.arch }}
+      EXPECTED_RUNNER_ARCH: ${{ matrix.runner-arch }}
+      RELEASE_TARGET: ${{ matrix.target }}
+      RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}
+      RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: ${{ matrix.arch }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          architecture: ${{ matrix.arch }}
+      - name: Freeze and verify the native backend
+        run: |
+          test "$RUNNER_ARCH" = "$EXPECTED_RUNNER_ARCH"
+          test "$(node -p 'process.arch')" = "$RELEASE_ARCH"
+          python -m venv "$RUNNER_TEMP/freeze"
+          frozen_python="$RUNNER_TEMP/freeze/bin/python"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            frozen_python="$RUNNER_TEMP/freeze/Scripts/python.exe"
+          fi
+          "$frozen_python" -m pip install "PyInstaller==$PYINSTALLER_VERSION" .
+          "$frozen_python" scripts/build_desktop_backend.py
+          "$frozen_python" scripts/build_desktop_backend.py --verify-only
+          python -c 'import json, os; from pathlib import Path; assert json.loads(Path("desktop/build/backend/manifest.json").read_text())["arch"] == os.environ["RELEASE_ARCH"]'
+          backend=desktop/build/backend/coding-harness
+          if [[ "$RUNNER_OS" == Windows ]]; then backend+=.exe; fi
+          "$backend" --help > /dev/null
+      - name: Install locked desktop dependencies
+        run: npm --prefix desktop ci
+      - name: Disable the embedded update feed
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          config = json.loads(Path("desktop/package.json").read_text(encoding="utf-8"))["build"]
+          # An explicit null also disables electron-builder's repository-based feed discovery.
+          config["publish"] = None
+          path = Path(os.environ["RUNNER_TEMP"]) / "desktop-preview.json"
+          path.write_text(json.dumps(config), encoding="utf-8")
+          PY
+
+      - name: Build and verify unsigned macOS packages
+        if: runner.os == 'macOS'
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          npm --prefix desktop run dist -- --mac dmg zip "--$RELEASE_ARCH" --publish never \
+            -c.mac.forceCodeSigning=false -c.mac.identity=null -c.mac.hardenedRuntime=false -c.dmg.sign=false \
+            --config "$RUNNER_TEMP/desktop-preview.json"
+          stem="desktop/dist/Coding-Agent-Harness-$RELEASE_VERSION-$RELEASE_ARCH"
+          scratch=$(mktemp -d "$RUNNER_TEMP/mac-verification.XXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+          ditto -x -k "$stem.zip" "$scratch"
+          app="$scratch/Coding Agent Harness.app"
+          resources="$app/Contents/Resources"
+          machine="$RELEASE_ARCH"
+          if [[ "$machine" == x64 ]]; then machine=x86_64; fi
+          for binary in "$app/Contents/MacOS/Coding Agent Harness" "$resources/backend/coding-harness"; do
+            test "$(lipo -archs "$binary")" = "$machine"
+          done
+          cmp "$resources/THIRD_PARTY_NOTICES.txt" THIRD_PARTY_NOTICES.txt
+          cmp "$resources/PRIVACY_POLICY.md" docs/privacy-policy.md
+          test ! -e "$resources/app-update.yml"
+          mkdir candidate
+          cp "$stem.dmg" "$stem.zip" candidate/
+
+      - name: Build and verify unsigned Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          $config = Join-Path $env:RUNNER_TEMP 'desktop-preview.json'
+          npm --prefix desktop run dist -- --win nsis --x64 --publish never -c.win.forceCodeSigning=false --config $config
+          if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed.' }
+          $installer = "desktop/dist/Coding-Agent-Harness-$env:RELEASE_VERSION-x64.exe"
+          $resources = 'desktop/dist/win-unpacked/resources'
+          foreach ($file in @($installer, 'desktop/dist/win-unpacked/Coding Agent Harness.exe',
+              "$resources/backend/coding-harness.exe")) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $file" }
+          }
+          foreach ($pair in @(
+            @{source = 'THIRD_PARTY_NOTICES.txt'; packaged = "$resources/THIRD_PARTY_NOTICES.txt"},
+            @{source = 'docs/privacy-policy.md'; packaged = "$resources/PRIVACY_POLICY.md"}
+          )) {
+            if ((Get-FileHash -Algorithm SHA256 -LiteralPath $pair.source).Hash -ne
+                (Get-FileHash -Algorithm SHA256 -LiteralPath $pair.packaged).Hash) {
+              throw 'Packaged legal resource differs from source.'
+            }
+          }
+          if (Test-Path -LiteralPath "$resources/app-update.yml") { throw 'Unexpected embedded update feed.' }
+          New-Item -ItemType Directory -Path candidate | Out-Null
+          Copy-Item -LiteralPath $installer -Destination candidate/
+
+      - name: Build and verify Linux x64 packages
+        if: runner.os == 'Linux'
+        run: |
+          npm --prefix desktop run dist -- --linux AppImage deb --x64 --publish never \
+            --config "$RUNNER_TEMP/desktop-preview.json"
+          prefix="$PWD/desktop/dist/Coding-Agent-Harness-$RELEASE_VERSION"
+          deb="$prefix-amd64.deb"
+          appimage="$prefix-x86_64.AppImage"
+          test "$(dpkg-deb -f "$deb" Architecture)" = amd64
+          scratch=$(mktemp -d "$RUNNER_TEMP/linux-verification.XXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+          dpkg-deb -x "$deb" "$scratch/deb"
+          (cd "$scratch" && "$appimage" --appimage-extract > /dev/null)
+          for package in "$scratch/deb" "$scratch/squashfs-root"; do
+            backend=$(find "$package" -type f -path '*/resources/backend/coding-harness' -print)
+            test -x "$backend"
+            cmp "$backend" desktop/build/backend/coding-harness
+            resources=$(dirname "$(dirname "$backend")")
+            cmp "$resources/THIRD_PARTY_NOTICES.txt" THIRD_PARTY_NOTICES.txt
+            cmp "$resources/PRIVACY_POLICY.md" docs/privacy-policy.md
+            test ! -e "$resources/app-update.yml"
+          done
+          mkdir candidate
+          cp "$appimage" "$deb" candidate/
+
+      - name: Record unsigned preview metadata
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          candidate = Path("candidate")
+          metadata = {
+              "target": os.environ["RELEASE_TARGET"],
+              "arch": os.environ["RELEASE_ARCH"],
+              "version": os.environ["RELEASE_VERSION"],
+              "commit": os.environ["RELEASE_COMMIT"],
+              "signed": False,
+              "notarized": False,
+              "unsigned_preview": True,
+              "assets": sorted(path.name for path in candidate.iterdir()),
+          }
+          (candidate / "preview-metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+          PY
+      - name: Upload allowlisted preview packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: preview-${{ matrix.target }}-${{ github.run_attempt }}
+          path: candidate/
+          if-no-files-found: error
+          compression-level: 0
+
+  assemble-preview:
+    needs: [verify, build-matrix]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}
+      RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: preview-*-${{ github.run_attempt }}
+          path: native-artifacts
+          merge-multiple: false
+      - name: Assemble and verify the preview bundle
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import shutil
+          from pathlib import Path
+
+          commit = os.environ["RELEASE_COMMIT"]
+          version = os.environ["RELEASE_VERSION"]
+          attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+          archive_suffixes = {
+              "macos-arm64": ("arm64.dmg", "arm64.zip"),
+              "macos-x64": ("x64.dmg", "x64.zip"),
+              "windows-x64": ("x64.exe",),
+              "linux-x64": ("x86_64.AppImage", "amd64.deb"),
+          }
+          root = Path("native-artifacts")
+          artifacts = {target: root / f"preview-{target}-{attempt}" for target in archive_suffixes}
+          if set(root.iterdir()) != set(artifacts.values()):
+              raise SystemExit("Expected exactly the four native preview artifacts")
+
+          assets = []
+          for target, directory in artifacts.items():
+              if directory.is_symlink() or not directory.is_dir():
+                  raise SystemExit(f"Invalid artifact directory for {target}")
+              expected = {f"Coding-Agent-Harness-{version}-{suffix}" for suffix in archive_suffixes[target]}
+              files = {path.name: path for path in directory.iterdir()}
+              if any(path.suffix.lower() in {".yml", ".yaml", ".blockmap"} for path in files.values()):
+                  raise SystemExit(f"Unexpected update metadata for {target}")
+              if set(files) != expected | {"preview-metadata.json"} or any(
+                  path.is_symlink() or not path.is_file() for path in files.values()
+              ):
+                  raise SystemExit(f"Unexpected preview files for {target}")
+
+              metadata = json.loads(files["preview-metadata.json"].read_text(encoding="utf-8"))
+              if (
+                  metadata.get("target") != target or metadata.get("arch") != target.rsplit("-", 1)[1]
+                  or metadata.get("commit") != commit or metadata.get("version") != version
+                  or metadata.get("signed") is not False or metadata.get("notarized") is not False
+                  or metadata.get("unsigned_preview") is not True or metadata.get("assets") != sorted(expected)
+              ):
+                  raise SystemExit(f"Invalid unsigned preview metadata for {target}")
+              assets.extend(files[name] for name in sorted(expected))
+
+          bundle = Path("bundle")
+          bundle.mkdir()
+          for asset in assets:
+              shutil.copyfile(asset, bundle / asset.name)
+          shutil.copyfile("THIRD_PARTY_NOTICES.txt", bundle / "THIRD_PARTY_NOTICES.txt")
+          PY
+          python scripts/generate_release_checksums.py --dir bundle --output bundle/SHA256SUMS.txt --all-files
+          python scripts/generate_release_checksums.py --dir bundle --verify bundle/SHA256SUMS.txt
+      - name: Upload the desktop preview bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-unsigned-preview-${{ github.run_number }}
+          path: bundle/
+          if-no-files-found: error
+          compression-level: 0
+      - name: Summarize preview downloads and verification
+        run: |
+          {
+            printf '### Desktop unsigned preview\n\n'
+            for asset in bundle/*; do
+              printf -- '- `%s`\n' "${asset##*/}"
+            done
+            printf '\nVerify the complete bundle with `shasum -a 256 -c SHA256SUMS.txt` (macOS) or `sha256sum -c SHA256SUMS.txt` (Linux).\n'
+            printf 'For a single package, compare its SHA-256 with the matching entry in `SHA256SUMS.txt`. On Windows use `Get-FileHash -Algorithm SHA256 -LiteralPath <file>`.\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Create an unsigned draft prerelease and upload the bundle
+        if: ${{ inputs.create_draft_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIEW_TAG: ${{ needs.verify.outputs.preview-tag }}
+        run: |
+          status=0
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            ls-remote --exit-code --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" \
+            "refs/tags/$PREVIEW_TAG" > /dev/null || status=$?
+          case "$status" in
+            0) echo '::error::The preview tag already exists on the remote.'; exit 1 ;;
+            2) ;;
+            *) exit "$status" ;;
+          esac
+          release_tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq -- "$PREVIEW_TAG" <<< "$release_tags"; then
+            echo '::error::A release or draft already uses this preview tag.'
+            exit 1
+          fi
+          gh release create "$PREVIEW_TAG" --repo "$GITHUB_REPOSITORY" --target "$RELEASE_COMMIT" \
+            --draft --prerelease --title "Coding Agent Harness $PREVIEW_TAG (Unsigned Preview)" \
+            --notes-file - bundle/* <<'NOTES'
+          ## 未签名预览版 / Unsigned Preview Build
+
+          此版本未经 Apple 公证，未作 Windows Authenticode 签名，应用内自动更新已禁用。
+          This build has no Apple notarization or Windows Authenticode signing. In-app automatic updates are disabled.
+
+          安装前，将下载文件的 SHA-256 与 `SHA256SUMS.txt` 中的同名条目核对。先校验，再按平台提示打开。
+          Before installation, compare the SHA-256 of the downloaded file with its matching entry in `SHA256SUMS.txt`.
+
+          - **macOS**：用 `shasum -a 256 <文件>` 校验。首次打开若被 Gatekeeper 拦截，确认来源后在「系统设置 → 隐私与安全性」选「仍要打开」。
+            Verify with `shasum -a 256 <file>`. If Gatekeeper blocks the first launch, confirm the source and choose **Open Anyway** in **System Settings → Privacy & Security**.
+          - **Windows**：用 `Get-FileHash -Algorithm SHA256 -LiteralPath <文件>` 校验。若首次运行出现 SmartScreen 提示，确认来源且系统策略允许时，选「更多信息 → 仍要运行」。
+            Verify with `Get-FileHash -Algorithm SHA256 -LiteralPath <file>`. If SmartScreen warns on first run, confirm the source and choose **More info → Run anyway** when policy allows.
+          - **Linux**：用 `sha256sum <文件>` 校验。首次启动前用 `chmod +x <AppImage>` 赋予执行权限，或用 `sudo apt install ./<文件>.deb` 安装 Debian 包。
+            Verify with `sha256sum <file>`. Before first launch, make the AppImage executable with `chmod +x <AppImage>` or install the Debian package with `sudo apt install ./<file>.deb`.
+          NOTES
